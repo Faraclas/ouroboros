@@ -95,7 +95,7 @@ def test_chat_document_card_uses_dialog_and_safe_download_fallbacks():
     assert "createDocumentReader({ actions: fileActions" in chat
     # Host-bridge calls prefer the launcher-compatible address for the same
     # bytes and fall back to the canonical one; the browser keeps the canonical.
-    assert "await openViaHostBridge(file.source.bridge || file.source.durable, file.filename," in chat
+    assert "await openViaHostBridge(file.source.bridge || file.source.durable, file.downloadName || file.filename," in chat
     assert 'data-file-action="download"' in chat
     assert "await downloadViaHostBridge(source.bridge || source.durable, filename, { browserUrl: source.durable, streaming: true });" in chat
     assert "URL.createObjectURL(blob)" in chat
