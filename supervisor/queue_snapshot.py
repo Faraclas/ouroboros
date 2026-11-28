@@ -263,7 +263,7 @@ def persist_queue_snapshot(reason: str = "") -> bool:
         state = _queue().QUEUE_SNAPSHOT_PATH.parent
         try:
             if changed:
-                # A partial publish must not certify the old no-fence document.
+                # Revoke the freshness stamp before rewriting snapshot/direct_roots; queue_dispatch.json certifies itself.
                 for attempt in range(3):
                     try:
                         (state / "queue.alive").unlink(missing_ok=True)
