@@ -108,3 +108,23 @@ def test_supervisor_usage_summaries_use_shared_cost_normalizer(tmp_path, monkeyp
     assert state.budget_breakdown({}) == {"task": 1.25, "review": 0.5}
     assert state.model_breakdown({})["m2"]["cost"] == 0.5
     assert [item["task_id"] for item in state.per_task_cost_summary(max_tasks=2)] == ["a", "b"]
+
+
+def test_structured_log_round_trips_posix_name_bytes_without_reencoding_normal_unicode(tmp_path):
+    import pytest
+    from ouroboros import utils
+
+    raw_names = [b"fixture-\x80.txt", b"fixture-\xff.txt"]
+    names = [name.decode("utf-8", "surrogateescape") for name in raw_names]
+    row = {"paths": [*names, r"fixture-\udcff.txt", "файл🪶.txt"], names[0]: "name as key"}
+    assert utils.machine_json(row) == (
+        r'{"paths":["fixture-\udc80.txt","fixture-\udcff.txt","fixture-\\udcff.txt","файл🪶.txt"],'
+        r'"fixture-\udc80.txt":"name as key"}'
+    )
+    path = tmp_path / "events.jsonl"
+    assert utils.append_jsonl(path, row)
+    [restored] = utils.iter_jsonl_objects(path)
+    assert restored == row
+    assert [name.encode("utf-8", "surrogateescape") for name in restored["paths"][:2]] == raw_names
+    with pytest.raises(UnicodeEncodeError):
+        utils.json_dumps_utf8({"bad": "\ud800"}, ensure_ascii=False).encode("utf-8")

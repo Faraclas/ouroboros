@@ -28,10 +28,11 @@ from ouroboros.process_logging import log_observation_gap
 from ouroboros.pricing import estimate_cost_optional
 from ouroboros._usage_response import (
     _normalized_input_token_usage, _reported_token_count, processing_receipt, observed_processing_mode, usage_from_response,
-    _plain, _provider_exception_facts, physical_failure_evidence, provider_failure_payload, provider_cost_value,
+    _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence,
+    provider_cost_value, provider_usage_evidence, refusal_conflicts, refusal_failure_payload,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
-from ouroboros.transport_custody import release_pre_dispatch_attempt
+from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _named_lock, _number, _TERMINAL,
@@ -285,6 +286,7 @@ class AttemptRequest:
     # The local serving tokenizer's observation of this candidate, never a density forecast.
     prompt_tokens_exact: Optional[int] = None
     context_window_tokens_exact: Optional[int] = None
+    provider_reported_cost_only: bool = False
 @dataclass(frozen=True)
 class AttemptReservation:
     attempt_id: str
@@ -296,6 +298,7 @@ class AttemptReservation:
     submitted_processing_mode: str = ""
     processing_basis: Optional[Dict[str, Any]] = None
     scope: Optional[UsageScope] = None
+    provider_reported_cost_only: bool = False
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
 POSITIVE_PHYSICAL_ATTEMPT_STATES = frozenset({"settled", "dispatched", "unresolved"})
@@ -322,6 +325,7 @@ class PhysicalAttemptCapture:
     submitted_processing_mode: str = ""
     processing_basis: Optional[Dict[str, Any]] = None
     effort: Optional[Dict[str, Any]] = None
+    provider_reported_cost_only: bool = False
 
 
 @contextlib.contextmanager
@@ -761,6 +765,7 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                         "physical_context": asdict(request.physical_context) if request.physical_context else None,
                         **({"provider_receipt_binding": copy.deepcopy(request.provider_receipt_binding)}
                            if request.provider_receipt_binding else {}),
+                        **({"provider_reported_cost_only": True} if request.provider_reported_cost_only else {}),
                         **({"effort": copy.deepcopy(request.effort)} if request.effort is not None else {}),
                         **({"processing_preference": request.processing_preference,
                             "submitted_processing_mode": request.submitted_processing_mode,
@@ -790,7 +795,8 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
         bucket.append(attempt_id)
     return AttemptReservation(attempt_id, root, request.model, request.provider, bound,
                               request.processing_preference, request.submitted_processing_mode,
-                              copy.deepcopy(request.processing_basis), scope=scope)
+                              copy.deepcopy(request.processing_basis), scope=scope,
+                              provider_reported_cost_only=request.provider_reported_cost_only)
 
 
 def record_unmetered_external_dispatch(
@@ -1228,7 +1234,7 @@ def _retain_physical_failure(reservation, *, exc=None, response=None):
     With ``exc`` only once the answer path ended: ``ended_unbound_model_request`` reads that."""
     payload = None
     try:
-        payload = provider_failure_payload(exc) if exc is not None else _plain(response)
+        payload = refusal_failure_payload(exc) if exc is not None else _plain(response)
         stream_receipt = (getattr(exc, "stream_receipt", None) if exc is not None else
                           payload.get("_stream_receipt") if isinstance(payload, dict) else None)
         stream_receipt = stream_receipt if isinstance(stream_receipt, dict) else {}
@@ -1348,68 +1354,58 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     """Route a raised provider send to its honest terminal ledger state."""
     if getattr(exc, "receiver_abandoned", False):  # owner Pause: the sender settles it late; still dispatched
         return "dispatched"
+    if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
+        exc.processing_refusal_conflict = True
     payload = _retain_physical_failure(reservation, exc=exc)
+    tier_conflict = getattr(exc, "processing_refusal_conflict", False)
     if release_pre_dispatch_attempt(reservation, exc):
         _return_physical_claim(reservation.attempt_id)
         return "released"
-    provider = str(reservation.provider or "").strip().lower()
-    stream_usage = getattr(exc, "stream_usage", None)
-    claims_body = getattr(exc, "provider_claims", payload)  # stream metadata, not a received whole body
-    for evidence in ({"usage": stream_usage}, payload):
-        if isinstance(evidence, dict):
-            evidence = {key: value for key, value in evidence.items() if key != "error"}
-        usage, cost, final = usage_from_response(evidence, provider_payload=claims_body)
+    provider, stream_usage, claims_body = (
+        str(reservation.provider or "").strip().lower(), getattr(exc, "stream_usage", None),
+        getattr(exc, "provider_claims", payload))
+    priced = failure_settlement_price(exc, payload, provider, provider_payload=claims_body)
+    if isinstance(exc, ProcessingNotStarted) and not tier_conflict:
+        _transition(reservation, "settled", cost_usd=priced[1] if priced else None,
+                    cost_final=priced is not None, settle_reason="processing_not_started")
+        return "settled"
+    if priced:
+        usage, cost, final = priced
         if provider == "openai-compatible":
             from ouroboros.llm_observability import record_cache_ttl_evidence
             record_cache_ttl_evidence(usage, exc, request.prompt_cache_ttl if request else None)
-        if final and cost is not None:
-            settle_attempt(reservation, usage, cost_usd=cost, cost_final=True)
-            return "settled"
-    if provider == "openrouter":
+        settle_attempt(reservation, usage, cost_usd=cost, cost_final=final)
+        return "settled"
+    if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
         for reason, predicate in (("pre_routing_rejection", _is_pre_routing_rejection), ("tos_rejection", _is_tos_rejection)):
-            if predicate(exc):
+            if predicate(exc) and not refusal_conflicts(exc, retained_payload=payload):
                 _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason)
                 return "settled"
-    if isinstance(stream_usage, dict) and stream_usage:
-        # The usage frame was read before the body was judged unusable: money is
-        # known, so settle through the success path's extractor and cost derivation
-        # from that frame alone (no assembled-body facts such as service_tier, no
-        # applied-retention inference or density). Outer provider claims stay attributed.
-        usage, cost, final = usage_from_response({"usage": stream_usage}, provider_payload=claims_body)
-        if provider == "openai-compatible":
-            from ouroboros.llm_observability import record_cache_ttl_evidence
-            record_cache_ttl_evidence(usage, exc, request.prompt_cache_ttl if request else None)
-        settle_attempt(reservation, dict(usage or {}), cost_usd=cost, cost_final=final)
-        return "settled"
-    else:
-        from ouroboros.transport_custody import attempt_custody_event_fields
-        cause = attempt_custody_event_fields(exc).get("transport_cause_type")
-        suffix = f" [cause: {cause}]" if cause else ""
-        # Suffix leads: a verbose provider body must not truncate it away (mark_unresolved keeps 500 chars).
-        mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", provider_usage=usage.get("provider_usage"))
-        return "unresolved"
+    if not tier_conflict and isinstance(stream_usage, dict) and stream_usage:
+        usage, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, provider_payload=claims_body)
+        if not billed:
+            if provider == "openai-compatible":
+                from ouroboros.llm_observability import record_cache_ttl_evidence
+                record_cache_ttl_evidence(usage, exc, request.prompt_cache_ttl if request else None)
+            settle_attempt(reservation, usage)
+            return "settled"
+    from ouroboros.transport_custody import attempt_custody_event_fields
+    cause = attempt_custody_event_fields(exc).get("transport_cause_type")
+    claims = provider_usage_evidence(claims_body) if claims_body is not None else {}
+    mark_unresolved(reservation, f"{type(exc).__name__}{f' [cause: {cause}]' if cause else ''}: {exc}", provider_usage=claims or None)
+    return "unresolved"
 
 
-def _record_attempt_capture(
-    reservation: AttemptReservation,
-    request: AttemptRequest,
-    state: str,
-    *,
-    candidate_manifest_ref: Optional[Dict[str, Any]] = None,
-    exc: Optional[BaseException] = None,
-) -> PhysicalAttemptCapture:
+def _record_attempt_capture(reservation: AttemptReservation, request: AttemptRequest, state: str, *,
+                            candidate_manifest_ref: Optional[Dict[str, Any]] = None,
+                            exc: Optional[BaseException] = None) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
     capture = PhysicalAttemptCapture(
-        attempt_id=reservation.attempt_id,
-        model=reservation.model,
-        provider=reservation.provider,
-        state=state,  # type: ignore[arg-type]
-        candidate_measurement_kind=request.candidate_measurement_kind,
+        attempt_id=reservation.attempt_id, model=reservation.model, provider=reservation.provider,
+        state=state, candidate_measurement_kind=request.candidate_measurement_kind,  # type: ignore[arg-type]
         max_completion_tokens=max(0, int(request.max_completion_tokens or 0)),
-        candidate_raw_sha256=request.candidate_raw_sha256,
-        candidate_raw_size_bytes=request.candidate_raw_size_bytes,
-        candidate_context_sha256=request.candidate_context_sha256,
-        candidate_context_size_bytes=request.candidate_context_size_bytes,
+        candidate_raw_sha256=request.candidate_raw_sha256, candidate_raw_size_bytes=request.candidate_raw_size_bytes,
+        candidate_context_sha256=request.candidate_context_sha256, candidate_context_size_bytes=request.candidate_context_size_bytes,
         candidate_manifest_ref=dict(candidate_manifest_ref) if candidate_manifest_ref else None,
         physical_context=request.physical_context,
         provider_status_code=status,
@@ -1417,6 +1413,7 @@ def _record_attempt_capture(
         provider_error_type=error_type,
         provider_error=error,
         route_is_loopback=bool(request.route_is_loopback),
+        provider_reported_cost_only=request.provider_reported_cost_only,
         processing_preference=request.processing_preference,
         submitted_processing_mode=request.submitted_processing_mode,
         processing_basis=copy.deepcopy(request.processing_basis),
@@ -1509,7 +1506,8 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     payload = _retain_physical_failure(reservation, response=response)
     terminal_state = "settled"
     try:
-        usage, cost, final = extractor(response, payload=payload) if extractor is usage_from_response else extractor(response)
+        usage, cost, final = (extractor(response, payload=payload, provider=request.provider, provider_reported_cost_only=request.provider_reported_cost_only)
+                              if extractor is usage_from_response else extractor(response))
         usage = dict(usage or {})
         if request.provider == "openai-compatible":
             from ouroboros.llm_observability import record_cache_ttl_evidence

@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
-from ouroboros.utils import append_jsonl, iter_jsonl_objects, utc_now_iso, write_text_atomic
+from ouroboros.utils import append_jsonl, iter_jsonl_objects, json_dumps_utf8, utc_now_iso, write_text_atomic
 
 log = logging.getLogger(__name__)
 
@@ -293,7 +293,7 @@ def _payload(record: Any) -> Dict[str, Any]:
 
 
 def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any]) -> None:
-    write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
     _rotate_index_if_needed(drive_root)
     append_jsonl(index_path(drive_root), index_row(drive_root, payload))
 
@@ -474,8 +474,8 @@ def _rotate_index_if_needed(drive_root: Any) -> None:
     while target.exists():
         suffix += 1
         target = ledger_dir(drive_root) / f"index.{_stamp()}_{suffix}.jsonl"
-    write_text_atomic(target, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in archive))
-    write_text_atomic(hot, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in keep))
+    for path, rows in ((target, archive), (hot, keep)):
+        write_text_atomic(path, "".join(json_dumps_utf8(row, ensure_ascii=False) + "\n" for row in rows))
 
 
 def _newest_rows(paths: Iterable[pathlib.Path]) -> Iterator[Dict[str, Any]]:

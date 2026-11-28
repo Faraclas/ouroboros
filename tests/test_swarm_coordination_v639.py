@@ -57,6 +57,54 @@ def test_provision_genesis_collision_counts_up(tmp_path):
     assert h1.task_id == "t1" and h2.task_id == "t2"
 
 
+def test_child_artifact_pointers_stat_the_exact_registered_path(tmp_path):
+    """A registered path is the file's identity: padding is part of the name, so the stat reads that very file,
+    never its trimmed sibling, which is another file of another size."""
+    import os
+    import pytest
+
+    if os.name == "nt":
+        pytest.skip("a Windows name cannot end in a space")
+    padded = tmp_path / "note.txt "
+    padded.write_text("hello", encoding="utf-8")
+    (tmp_path / "note.txt").write_text("the trimmed sibling is longer", encoding="utf-8")
+    assert _child_artifact_pointers({"artifact_bundle": {"artifacts": [{"name": "kept", "abs_path": str(padded)}]}}) == [
+        f"kept -> {padded} [✓ present, 5 bytes]"]
+
+
+def test_child_artifact_pointers_keep_a_valid_unicode_name_as_it_is(tmp_path):
+    present = tmp_path / "отчёт-雪.txt"
+    present.write_text("данные", encoding="utf-8")
+    pointers = _child_artifact_pointers({"artifact_bundle": {"artifacts": [{"name": present.name, "abs_path": str(present)}]}})
+    assert pointers == [f"{present.name} -> {present} [✓ present, {len('данные'.encode())} bytes]"]
+
+
+def test_a_finished_handoff_names_a_registered_byte_artifact_by_an_exact_literal(tmp_path):
+    """The parent reads a child's artifact pointer as UTF-8 text: a POSIX byte name is a JSON string literal there,
+    distinct from a real name that spells the same escape. The marker is the stat of the registered path, whatever
+    this volume answers for a name it cannot hold."""
+    import json
+    import os
+    import pytest
+    from ouroboros.task_status import format_subagent_absorption_message
+
+    if os.name != "posix":
+        pytest.skip("native POSIX filename bytes")
+    byte_name = b"report-\xff.txt".decode("utf-8", "surrogateescape")
+    spelled = r"report-\udcff.txt"
+    child = {"task_id": "c1", "parent_task_id": "P", "status": "completed", "role": "a", "result": "Report written.",
+             "artifact_bundle": {"artifacts": [{"name": byte_name, "abs_path": str(tmp_path / byte_name)},
+                                               {"name": spelled, "abs_path": str(tmp_path / spelled)}]}}
+    handoff = format_subagent_absorption_message([child], parent_task_id="P")
+    handoff.encode("utf-8")
+    [line] = [row for row in handoff.splitlines() if row.startswith("artifacts: ")]
+    decoder, body = json.JSONDecoder(), line.removeprefix("artifacts: ")
+    shown_name, end = decoder.raw_decode(body)
+    shown_path, end = decoder.raw_decode(body, end + len(" -> "))
+    assert (shown_name, shown_path) == (byte_name, str(tmp_path / byte_name))
+    assert f"; {spelled} -> {tmp_path / spelled} " in line
+
+
 def test_artifact_stat_marker_relative_existing_is_unresolved(tmp_path, monkeypatch):
     # A relative pointer that HAPPENS to exist under the parent's cwd must still read as
     # unresolved (the absorbing parent's cwd is not the child's) — never a false ✓ present.

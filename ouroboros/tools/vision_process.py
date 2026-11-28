@@ -67,6 +67,7 @@ _CAPTURE = _object({
     "submitted_processing_mode": _STRING,
     "processing_basis": {"type": ["object", "null"]},
     "effort": {"type": ["object", "null"]},
+    "provider_reported_cost_only": {"type": "boolean"},
 })
 _CUSTODY = _object({
     "operation_id": _STRING, "invocation_id": {"type": "string", "minLength": 1},

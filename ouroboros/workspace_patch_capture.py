@@ -76,6 +76,7 @@ def write_workspace_patch_artifacts(
     artifact_dir: pathlib.Path,
     *,
     task: Dict[str, Any],
+    scratch_dir: Optional[pathlib.Path] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Stream workspace patch and manifest artifacts into ``artifact_dir``."""
 
@@ -139,7 +140,7 @@ def write_workspace_patch_artifacts(
     untracked = [rel for rel in untracked if rel not in file_baseline]
     # v6.52.2: exclude declared ephemeral scratch (run_command/run_script `scratch=[...]`) so a
     # throwaway verification file the agent forgot to delete never leaks into the workspace patch.
-    scratch = _declared_scratch(artifact_dir, root)
+    scratch = _declared_scratch(scratch_dir or artifact_dir, root)
     base_sizes = baseline_blob_sizes(root, base_ref, errors=errors)
     # A delegated copy's named evidence folder: its owner retains those files beside this
     # capture, so one NEW since the recorded baseline (untracked, staged or committed in the

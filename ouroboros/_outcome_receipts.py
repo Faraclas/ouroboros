@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.shell_parse import canonical_command_text
-from ouroboros.utils import truncate_review_artifact
+from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
 
 # How many observed paths one reviewer projection carries inline. The bound stays;
 # what may never happen is bounding SILENTLY — `receipt_identity_projection` always
@@ -307,8 +307,11 @@ class ReceiptIdentity:
             return ""
         # Old writers retained only the first 20 inputs. Keep their key unchanged,
         # but never let a complete current set clear an unknowably truncated red.
+        # Escape POSIX byte names in the JSON so the same source is safe to hash as UTF-8.
+        # The wire bytes of Unicode path sets are unchanged, and a literal backslash in a
+        # path remains distinct from an escaped byte.
         source = ["complete", list(self.paths)] if self.paths_complete else list(self.paths)
-        return json.dumps(source, ensure_ascii=False)
+        return json_dumps_utf8(source, ensure_ascii=False)
 
 
 # THE closed set of reconciliation identity KINDS, in precedence order (most specific

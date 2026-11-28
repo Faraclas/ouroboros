@@ -567,6 +567,7 @@ def test_task_result_row_publishes_the_runtime_reason_alongside_the_adapter_stag
 # enforces — a new runtime code with no row here fails the suite, which is the only thing
 # that stops the vocabulary from being hand-copied beside the check again.
 _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
+    "provider_response_failed": (False, "tools/search.py: search tool failed after provider response; not task truncation"),
     "invalid_cleanup": (False, "gateway/projects.py: malformed cleanup input refused with HTTP 400 before Close or file removal; no task attempt truncated"),
     "managed_project": (False, "gateway/projects.py: generic Close/cleanup excluded for managed habitat Projects with HTTP 403 before effects; no task attempt truncated"),
     "invalid_project_authorization": (False, "gateway/task_project_recovery.py: malformed exact saved-scope authorization refused with HTTP400 before any record or Resume; not a task terminal or truncated attempt"),

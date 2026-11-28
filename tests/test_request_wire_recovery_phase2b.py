@@ -684,7 +684,7 @@ def test_physical_attempt_rail_wins_and_commits_nothing(evidence_root, tmp_path)
 def test_exact_openrouter_parameter_404_keeps_existing_zero_settlement(
     evidence_root, tmp_path,
 ):
-    target = _target()
+    target = {**_target(), "base_url": "https://openrouter.ai/api/v1"}
     client = LLMClient(api_key="unused")
     sent = []
 

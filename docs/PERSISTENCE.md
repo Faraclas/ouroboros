@@ -46,6 +46,13 @@
 - **Atomic writes** — `utils.atomic_write_json`: compact JSON (`settings.json`: indent 2),
   tmp+rename; orphan temps wait for `temp_sweep`. `json_update_lock` owns the sidecar shared by
   `update_json_locked` and stores with custom load/save. `append_jsonl`: O_APPEND plus sidecar lock unless noted.
+- **POSIX name bytes** — JSON is UTF-8, a file name need not be. `utils.json_dumps_utf8` serves the seams that carry
+  paths (`machine_json` rows and state, dialogue rows, task, review and log responses (`UTF8JSONResponse`), history pages,
+  retained Presence reentry snapshots and source pages, result views with their digests and Continue hashes,
+  review and receipt records with path-set hashes, completion snapshots, the CLI): it escapes each such byte (`\udc80`–`\udcff`)
+  as `\udcXX` after serializing, so a literal backslash text stays distinct and ordinary UTF-8 text and hashes are unchanged;
+  any other lone surrogate still fails a strict encoder. In UTF-8 prose (`utils.path_for_prose`) such a name, or one starting
+  with `"`, is quoted as a JSON string literal; structured records and lookups keep the original value.
 - **Evidence pack** — `ouroboros/evidence_packs.py`: a task is PACKABLE once its row is
   terminal and no review of it is open (`task_packable`: the row's `review_collection_pending`
   fact, 1 for an open review operation of any surface or an uncollected acceptance, whose

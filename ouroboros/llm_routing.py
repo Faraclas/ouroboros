@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.request_wire_recovery import request_wire_scoped
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
+from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS, OPENROUTER_BASE_URL
 from ouroboros.provider_connections import connection_rows, connection_values
 from ouroboros.provider_models import (
     CONNECTIONS_KEY,
@@ -37,7 +37,6 @@ from ouroboros.provider_models import (
 )
 from ouroboros.config import runtime_setting
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Asks OpenRouter to report its upstream attempts, so a router's final status
 # cannot hide the cause an upstream returned (the attribution headers stay their own SSOT).
 OPENROUTER_METADATA_HEADERS = {"X-OpenRouter-Metadata": "enabled"}

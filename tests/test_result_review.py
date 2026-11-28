@@ -92,6 +92,97 @@ def test_task_review_off_refuses_a_result_review_before_any_seat(tmp_path, monke
     assert change["aggregate"] != "NOT_DISPATCHED" and sends, "change review stays available in Off"
 
 
+def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text():
+    import json
+    from ouroboros.tools.review_result import answer_text
+
+    names = ["/report-\udcff.txt", r"/report-\udcff.txt", "report-雪.txt"]
+    rows = [{"path": name, "kind": "artifact", "size": 12, "sha256": "digest"} for name in names]
+    reply = r"My spelling is \udcff."
+    text = answer_text(reply=reply, produced={"files": rows, "issues": ["unreadable /report-\udcff.txt"]},
+                       verification="none")
+    text.encode("utf-8")
+    labels = [r'"/report-\udcff.txt"', names[1], names[2]]
+    assert reply in text
+    for label in labels:
+        assert f"- {label} (artifact;" in text
+    assert r'- not captured: "unreadable /report-\udcff.txt"' in text
+    assert json.loads(labels[0]) == names[0] and rows[0]["path"] == names[0]
+
+
+@pytest.mark.parametrize("name, retained_paths", [
+    ("report-雪.txt", ()),
+    ("report-\udcff.txt", ()),
+    ("report-雪.txt", ("earlier-\udcff.txt", r"earlier-\udcff.txt", "earlier-雪.txt")),
+], ids=["utf8", "byte-name", "retained-byte-receipts"])
+def test_required_review_retains_exact_subject_of_named_artifact(tmp_path, monkeypatch, name, retained_paths):
+    import errno
+    import hashlib
+    import json
+    import os
+
+    from ouroboros.artifacts import store_task_artifact_bytes, task_artifact_dir_path
+    from ouroboros.outcome_receipt_store import (
+        append_verification_receipt,
+        publish_verification_receipt_union,
+        read_verification_receipts,
+        verification_receipts_path,
+    )
+    from ouroboros.tools import review_result as rr
+    from ouroboros.tools.verify import _verify_and_record
+
+    if "\udcff" in name and os.name != "posix":
+        pytest.skip("POSIX byte filename")
+    ctx, _project = _foreign_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "required")
+    data = "Findings: 雪.\n".encode("utf-8")
+    try:
+        store_task_artifact_bytes(ctx.drive_root, ctx.task_id, name, data)
+    except OSError as exc:
+        if "\udcff" in name and exc.errno in {errno.EILSEQ, errno.EINVAL}:
+            pytest.skip("fixture filesystem does not create non-UTF-8 names")
+        raise
+    source = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / name
+    named = json.dumps(str(source), ensure_ascii=False).replace("\udcff", r"\udcff") if "\udcff" in name else str(source)
+    observation = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(source)])
+    assert "OBSERVED" in observation and "Host-attested receipt recorded" in observation
+    if retained_paths:
+        replica = tmp_path / "receipt-replica"
+        for path in retained_paths:
+            assert append_verification_receipt(replica, ctx.task_id, {
+                "status": "observed", "contract_kind": "artifact_observation", "paths": [path],
+                "summary": f"observed 1 artifact(s): {path}",
+            })
+        assert publish_verification_receipt_union(ctx.drive_root, ctx.task_id, replica)
+        canonical = verification_receipts_path(ctx.drive_root, ctx.task_id)
+        saved = read_verification_receipts(ctx.drive_root, ctx.task_id)
+        assert canonical.read_bytes() == "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in saved).encode(
+            "utf-8", "backslashreplace")
+    sends: list[dict] = []
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
+    trace, shown, answer = {"tool_calls": []}, [], r"The report is ready; \udcff is literal here."
+    assert not rr.result_review_at_delivery(ctx, answer, trace, shown.append)
+    assert len(sends) == 3
+    record = review_ledger.load_record(review_ledger.ledger_root(ctx), trace["review_runs"][0]["record_id"])
+    assert record["verdict"]["aggregate"] == "PASS"
+    digest = record["subject"]["diff_sha"]
+    text = rr._retained_subject_text(ctx, digest)
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
+    assert f"## The reply\n\n{answer}\n" in text
+    assert f"- {named} (artifact;" in text
+    assert source.read_bytes() == data
+    verification = text.split("## Host-attested verification\n\n", 1)[1].strip()
+    evidence = json.loads(verification)
+    assert verification.encode("utf-8") == json.dumps(evidence, ensure_ascii=False, indent=1).encode(
+        "utf-8", "backslashreplace")
+    rows = evidence["receipts"]
+    paths = [*retained_paths, str(source)]
+    assert [row["paths"] for row in rows] == [[path] for path in paths]
+    assert all(row["status"] == "observed" and row["reconciliation_identity"] == "artifact_paths" for row in rows)
+    hashes = [row["paths_identity_sha256"] for row in rows]
+    assert len(set(hashes)) == len(paths)
+
+
 def test_result_reviews_keep_their_own_paid_cycle_count(tmp_path, monkeypatch):
     """Two kinds of review, two counts: a change review that used the per-task ceiling never refuses an
     owed result review, and result reviews meet their own ceiling."""

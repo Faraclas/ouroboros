@@ -5,19 +5,36 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
+from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 from ouroboros.process_logging import log_observation_gap
 
 log = logging.getLogger(__name__)
 
 
 class ProviderNotDispatched(RuntimeError):
-    """A transport owner's positive receipt that generation never started.
+    """A transport owner's positive receipt that no provider request was dispatched.
 
     A local control-plane HTTP failure cannot mint this fact: an accepted
     remote operation may already have sent its provider request.
     """
+
+
+class ProcessingNotStarted(RuntimeError):
+    """The provider received this request and refused its tier before generation."""
+
+    def __init__(self, error: BaseException, *, reason: str):
+        super().__init__(str(error))
+        self.processing_reason = reason
+        for name in ("body", "code", "type", "status_code", "response", "stream_usage", "response_body_error"):
+            if hasattr(error, name):
+                setattr(self, name, getattr(error, name))
+
+
+def is_processing_refusal(error: Any) -> bool:
+    """Only the tier retry may handle these refusals, and only with proof of no work."""
+    return isinstance(error, ProcessingNotStarted) or getattr(error, "processing_refusal_conflict", False)
 
 
 def is_loopback_base_url(base_url: Any) -> bool:
@@ -58,6 +75,8 @@ def is_loopback_base_url(base_url: Any) -> bool:
 
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     """Return true only for exceptions raised before request bytes can be sent."""
+    if is_processing_refusal(exc):
+        return False
     if isinstance(exc, ProviderNotDispatched):
         return True
     try:
@@ -75,6 +94,8 @@ def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     current: BaseException | None = exc
     while isinstance(current, BaseException) and id(current) not in seen:
         seen.add(id(current))
+        if is_processing_refusal(current):
+            return False
         if isinstance(current, safe_types):
             return True
         # Only an explicit ``raise ... from ...`` chain carries transport
@@ -354,3 +375,14 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
             break
         current = current.__cause__
     return fields
+
+
+def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
+    """A compatible endpoint does not share the public provider's free-rejection rules."""
+    provider = target.get("provider")
+    public_base = {
+        "openrouter": OPENROUTER_BASE_URL, "openai": "https://api.openai.com/v1",
+        "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
+    }.get(provider)
+    base = str(target.get("base_url") or "").rstrip("/")
+    return provider == "openai-compatible" or (public_base is not None and bool(base) and base != public_base)

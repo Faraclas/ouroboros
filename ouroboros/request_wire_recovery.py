@@ -1217,12 +1217,12 @@ def plan_wire_retry_from_body_error(error: Any) -> Optional[Dict[str, Any]]:
 
 def _processing_retry(payload: Mapping[str, Any], error: Any,
                       target: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """One ordinary-speed retry after a released, typed no-start receipt."""
-    from ouroboros.llm_attempt import ProcessingNotStarted
+    """One ordinary-speed retry after a settled, typed no-start receipt."""
+    from ouroboros.transport_custody import ProcessingNotStarted
     from ouroboros.request_wire_receipts import rebind_processing_candidate
 
     capture = getattr(error, "physical_attempt_capture", None)
-    if not isinstance(error, ProcessingNotStarted) or getattr(capture, "state", None) != "released":
+    if not isinstance(error, ProcessingNotStarted) or getattr(capture, "state", None) != "settled":
         return None
     registered = _WIRE_CALL_STATE.get().current
     route = registered.target if registered is not None else target or {}
@@ -1265,10 +1265,11 @@ def plan_next_wire_retry(
     *,
     error: Any,
     body_error: bool = False,
+    processing_only: bool = False,
     target: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """One exception/body-parity entrypoint for the bounded transport drivers."""
-    if getattr(error, "stream_incomplete", False):
+    if getattr(error, "stream_incomplete", False) or getattr(error, "processing_refusal_conflict", False):
         return None
     state = _WIRE_CALL_STATE.get()
     registered, physical = state.current, state.physical_payload
@@ -1282,9 +1283,9 @@ def plan_next_wire_retry(
     if capture is not None and (not digest or getattr(capture, "candidate_raw_sha256", None) != digest):
         return None
     current = physical if physical is not None else payload
-    processing = _processing_retry(current, error, target)
-    if processing is not None:
-        return processing
+    from ouroboros.transport_custody import is_processing_refusal
+    if processing_only or is_processing_refusal(error):
+        return _processing_retry(current, error, target)
     planned = (
         plan_wire_retry_from_body_error(error)
         if body_error else

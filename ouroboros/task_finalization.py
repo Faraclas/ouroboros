@@ -32,7 +32,7 @@ import pathlib
 import stat
 from typing import Any, Dict, List
 
-from ouroboros.utils import json_dumps, sanitize_tool_result_for_log, truncate_review_artifact
+from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
 from ouroboros.observability import stamp_finalization_enqueue
 
 log = logging.getLogger(__name__)
@@ -489,7 +489,7 @@ def build_completion_observations(drive_root: Any, task: Dict[str, Any], trace: 
                   "skill_state_omitted": max(0, len(skills) - _COMPLETION_SKILL_PREVIEW_ROWS)}
     if not deliveries and not skills:
         return projection  # no full action record to store for an ordinary empty turn
-    raw = json_dumps(snapshot, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    raw = json_dumps_utf8(snapshot, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     try:
         projection["source_ref"] = store_actor_source_bytes(
             task.get("budget_drive_root") or drive_root, str(task.get("id") or ""),
@@ -707,7 +707,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
         limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
     ).strip() or "(empty final message)"
     rows = [
-        f"- {item.get('name')} ({item.get('size_bytes')} bytes)"
+        f"- {path_for_prose(str(item.get('name')))} ({item.get('size_bytes')} bytes)"
         + (f" [{item.get('status')}]" if item.get("status") not in ("", "ready", None) else "")
         for item in (sealed_final.get("artifact_manifest") or [])
         if isinstance(item, dict) and item.get("name")
@@ -716,8 +716,8 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
     if omitted:
         rows.append(f"- ... {omitted} more file(s) exist in the store (list bounded)")
     manifest_text = "\n".join(rows) if rows else "(no files in the artifact store)"
-    observations = json.dumps(sealed_final.get("completion_observations") or {"status": "unavailable"},
-                              ensure_ascii=False, default=str)
+    observations = json_dumps_utf8(sealed_final.get("completion_observations") or {"status": "unavailable"},
+                                   ensure_ascii=False, default=str)
     host_notice = truncate_review_artifact(
         str(sealed_final.get("terminal_host_notice") or ""), limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
     )

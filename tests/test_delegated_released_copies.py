@@ -111,10 +111,11 @@ def test_a_capture_row_that_did_not_land_keeps_the_checkout(tmp_path, monkeypatc
             broken.setattr(custody, "emit", lambda drive, kind, payload: (
                 False if kind == custody.PATCH_CAPTURED else emit(drive, kind, payload)))
             capture = _capture_terminal_patch(ctx, entry)
-        assert capture["status"] == "ready_with_changes" and entry.patch_captured is False
+        assert (capture["status"], capture["retry"]) == ("failed", "transient") and entry.patch_captured is False
         assert "checkout_released" not in capture and copy.is_dir()  # the only proof of capture did not land
         healthy = _capture_terminal_patch(ctx, entry)
-        assert entry.patch_captured is True and healthy["checkout_released"] is True and not copy.exists()
+        assert healthy["status"] == "ready_with_changes" and entry.patch_captured is True
+        assert healthy["checkout_released"] is True and not copy.exists()
     finally:
         custody._CUSTODY.clear()
 
@@ -130,11 +131,30 @@ def test_a_lost_capture_row_heals_from_the_saved_result_when_the_checkout_is_gon
     healed = capture_terminal_patch_for_drive(drive, lost)
     assert healed["status"] == "ready_with_changes" and healed["result_commit"] == capture["result_commit"]
     assert lost.patch_captured is True and len(rows()) == before + 1 and not copy.exists()
-    # The other direction: a saved manifest that names another result is no proof; the run is "missing".
+    # The other direction: a saved manifest that names another result is no proof of this run's own
+    # pinned attempt. The bytes stay readable and unchanged, but the run is never handed a ready
+    # result it cannot prove: no capture row, no checkout, nothing applied.
+    manifest_bytes = pathlib.Path(capture["manifest_artifact"]).read_bytes()
+    patch_bytes = pathlib.Path(capture["patch_artifact"]).read_bytes()
     subagent_worktrees._update_record(handle.path, lambda row: {**row, "result_sha": "0" * 40}, op="test")
     stranger = dataclasses.replace(entry, patch_captured=False)
-    assert capture_terminal_patch_for_drive(drive, stranger)["status"] == "missing"
-    assert stranger.patch_captured is False
+    block = capture_terminal_patch_for_drive(drive, stranger)
+    assert block["status"] == "failed", block
+    assert "does not name the run's baseline and pinned result commit" in block["note"], block
+    assert "neither published nor captured over" in block["note"], block
+    assert not block.get("retry"), block  # a proven mismatch, not an unreadable fact to retry
+    assert stranger.patch_captured is False  # an unproven result is never captured
+    assert len(rows()) == before + 1  # and no second capture row is published for it
+    assert block["patch_artifact"] == capture["patch_artifact"]
+    assert block["manifest_artifact"] == capture["manifest_artifact"]
+    assert pathlib.Path(capture["manifest_artifact"]).read_bytes() == manifest_bytes
+    assert pathlib.Path(capture["patch_artifact"]).read_bytes() == patch_bytes
+    assert not copy.exists()  # the released checkout is not recreated for an unproven result
+    assert (target / "tracked.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+    assert not (target / "new.txt").exists()  # nothing reached the shared tree
+    record = find_execution_snapshot(handle.snapshot_id)
+    assert sorted(_pins(target)) == sorted([record["baseline_ref"], record["result_ref"]])
+    assert _ref(target, record["result_ref"]) == capture["result_commit"]  # the pins are kept
 
 
 # --------------------------------------------------------------------------- no changes

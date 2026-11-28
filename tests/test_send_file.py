@@ -129,6 +129,26 @@ class TestSendFile:
         assert ctx.pending_events[0]["download_url_compat"] == ""
 
 
+    def test_missing_document_message_identifies_the_byte_name(self, tmp_path):
+        import json
+        from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
+
+        ctx = _make_ctx(drive_root=tmp_path)
+        setattr(ctx, _TOOL_RESULT_ATTR, None)
+        raw_name = b"notes-\xff.txt"
+        name = raw_name.decode("utf-8", "surrogateescape")
+        missing_path = str(tmp_path / name)
+        text = _send_file(ctx, file_path=missing_path)
+        result = getattr(ctx, _TOOL_RESULT_ATTR)
+        assert (result.status, result.code, result.text) == ("error", "LEGACY_TOOL_ERROR", text)
+        prefix = "⚠️ File not found: "
+        assert text.encode("utf-8").decode("utf-8").startswith(prefix)
+        assert json.loads(text.removeprefix(prefix)) == missing_path
+        literal = str(tmp_path / r"notes-\udcff.txt")
+        assert _send_file(ctx, file_path=literal) == f"{prefix}{literal}"
+        assert ctx.pending_events == []
+
+
 class TestDownloadUrlForLocalFile:
     def test_inside_root_returns_relative_url(self, tmp_path, monkeypatch):
         monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))

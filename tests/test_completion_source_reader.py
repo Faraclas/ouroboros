@@ -13,13 +13,14 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests.test_completion_observations import _trace
 
 
-def source_reader(tmp_path, monkeypatch, mode):
+def source_reader(tmp_path, monkeypatch, mode, *, trace=None):
     canonical, execution, repo = [tmp_path / name for name in ('canonical', 'execution', 'repo')]
     for path in (canonical, execution, repo):
         path.mkdir()
     monkeypatch.setattr('ouroboros.skill_readiness.acceptance_skill_lifecycle', lambda *_a, **_k: [])
-    trace = _trace()
-    trace['tool_calls'][1]['result'] = 'Полный исходный ответ 🙂'
+    if trace is None:
+        trace = _trace()
+        trace['tool_calls'][1]['result'] = 'Полный исходный ответ 🙂'
     source = build_completion_observations(execution,
         {'id': 'source-task', 'budget_drive_root': str(canonical)}, trace)
     row = {'completion_observations': source}
@@ -67,6 +68,27 @@ def test_native_selector_retains_source_task_and_canonical_drive(tmp_path, monke
         }))['completion_source']
         assert result['text'] == text
     assert path.read_bytes() == raw
+
+
+def test_completion_source_keeps_byte_names(tmp_path, monkeypatch):
+    raw_name = b'notes-\xff.txt'
+    name = raw_name.decode('utf-8', 'surrogateescape')
+    delivery = {'tool': 'send_file', 'status': 'error', 'code': 'LEGACY_TOOL_ERROR',
+                'result': f'Not delivered: {name}', 'is_error': True}
+    reg, ref, path, _, _, row = source_reader(tmp_path, monkeypatch, 'split_readonly',
+        trace={'tool_calls': [delivery]})
+    raw = path.read_bytes()
+    text = raw.decode('utf-8')
+    snapshot = json.loads(text)
+    assert snapshot['delivery_results'] == [delivery]
+    assert snapshot['delivery_results'][0]['result'].removeprefix('Not delivered: ').encode(
+        'utf-8', 'surrogateescape') == raw_name
+    observations = row['completion_observations']
+    assert observations['delivery_counts']['send_file'] == {'calls': 1, 'reported_ok': 0, 'status_unknown': 0}
+    result = json.loads(reg.execute('get_task_result', {**ref['reader']['arguments'],
+        'source_start_char': 0, 'source_end_char': len(text)}))['completion_source']
+    assert result['text'] == text
+    assert result['complete_sha256'] == ref['sha256'] == hashlib.sha256(raw).hexdigest()
 
 
 @pytest.mark.parametrize('start,end', [(None, 1), (0, None), (True, 2), (0, False), (-1, 2), (2, 2), (0, 1000000)])

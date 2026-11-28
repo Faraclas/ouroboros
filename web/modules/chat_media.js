@@ -12,6 +12,7 @@ import { isFileDrag } from './chat_activity.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
 import { createDocumentReader, documentReaderKind } from './document_reader.js';
 import { createChatCards } from './chat_cards.js';
+import { artifactNameText } from './result_files.js';
 
 // Player controls draw the house stroke vectors; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -60,8 +61,8 @@ function humanSize(value) {
     return `${size >= 10 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
 }
 
-function fileExtension(filename) {
-    const match = String(filename || '').match(/\.([^.\s]+)$/);
+function fileExtension(filename) {  // a raw POSIX name byte is no type: it reads as a plain file
+    const match = String(filename || '').match(/\.([^.\s\uD800-\uDFFF]+)$/u);
     return match ? match[1].slice(0, 10).toUpperCase() : 'FILE';
 }
 
@@ -122,6 +123,14 @@ export async function cleanupUploadedAttachments(uploaded) {
     if (failed.length) {
         console.warn('Failed to clean up uploaded chat attachments after send failure', failed);
     }
+}
+
+/** A delivered file's name for type detection, display/search, and the existing download suggestion.
+ *  Display quotes bytes and literal backslashes like the Files row. */
+export function fileNames(msg) {
+    const full = String(msg?.filename || 'file').replace(/[\r\n]+/g, ' ');
+    const shown = artifactNameText(full).slice(0, 200);
+    return { full, shown, download: /[\uD800-\uDFFF]/u.test(full) ? shown : full.slice(0, 200) };
 }
 
 export function safeHttpUrl(value) {
@@ -445,7 +454,7 @@ export function createChatMedia({
         async open(file) {
             if (file.display) return openImage(file.source, file.display, file.filename);
             try {
-                await openViaHostBridge(file.source.bridge || file.source.durable, file.filename, { browserUrl: file.source.durable });
+                await openViaHostBridge(file.source.bridge || file.source.durable, file.downloadName || file.filename, { browserUrl: file.source.durable });
                 return true;
             } catch (error) {
                 showToast(`Could not open file: ${error?.message || error}`, 'error');
@@ -454,7 +463,7 @@ export function createChatMedia({
         },
         async download(file) {
             try {
-                await downloadSource(file.source, file.filename, file.mime);
+                await downloadSource(file.source, file.downloadName || file.filename, file.mime);
                 return true;
             } catch (error) {
                 showToast(`Could not download file: ${error?.message || error}`, 'error');
@@ -755,13 +764,16 @@ export function createChatMedia({
         return bubble;
     }
 
-    function buildDocumentBubble(msg) {
+    function buildDocumentBubble(msg, { displayName, saveAs } = {}) {
         if (destroyed) return null;
         const mime = cleanMime(msg.mime, 'application/octet-stream');
         const source = fileSource(msg, mime);
-        // The type is read from the whole name; only its display is cut.
-        const fullName = String(msg.filename || 'file').replace(/[\r\n]+/g, ' ');
-        const filename = fullName.slice(0, 200);
+        // The type is read from the whole name; only its display is cut. `msg.filename` stays the retained
+        // copy's name — the reader's type and the canonical address; `displayName` is display text and
+        // `saveAs` the explicit safe save suggestion, falling back to the name's own download spelling.
+        const { full: fullName, shown, download } = fileNames(msg);
+        const filename = displayName?.slice(0, 200) ?? shown;
+        const saveName = saveAs?.slice(0, 200) ?? download;
         const caption = String(msg.caption || '');
         const explicitSize = msg.size_bytes !== null && msg.size_bytes !== undefined
             && msg.size_bytes !== '' && Number.isFinite(Number(msg.size_bytes));
@@ -793,14 +805,14 @@ export function createChatMedia({
         const bubble = bubbleFrame(msg, body);
         if (mime.startsWith('audio/') && source.src) {
             wirePlayer(bubble, bubble.querySelector('audio'), {
-                audio: true, source, filename, mime,
+                audio: true, source, filename: download, mime,
             });
         } else {
             const card = bubble.querySelector('.chat-file-card');
             // The item, not the bubble: a grouped file moves into an earlier bubble's grid.
             const item = bubble.querySelector('.chat-file-item');
             const file = { source, filename, mime, meta, kind: readable, reader: source.reader, src: source.src, size,
-                canOpen: Boolean(source.durable) };
+                canOpen: Boolean(source.durable), downloadName: saveName };
             if (card && source.src) listen(card, 'click', (event) => (readable
                 ? openReader(file, item, card, event)
                 : openFileDialog(file, item)));

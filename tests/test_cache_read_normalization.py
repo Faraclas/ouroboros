@@ -265,12 +265,11 @@ def test_late_cache_receipt_replaces_unknown_and_survives_journal(tmp_path, mode
 @pytest.mark.parametrize('raw', [{'cached_tokens': 'bad', 'prompt_cache_hit_tokens': 7},
     {'prompt_tokens_details': {'cache_write_tokens': True, 'cache_creation_tokens': 7}}])
 def test_zero_usage_body_error_projection_follows_final_free_counters(raw):
+    # #3913 zero-bill custody: non-zero or malformed raw cache counters must not invent a $0 free error.
     normalized, cost, final = usage_from_response({'error': {'code': 429},
         'usage': {'prompt_tokens': 0, 'completion_tokens': 0, **raw}})
-    assert normalized['cached_tokens'] == normalized['cache_write_tokens'] == 0
-    assert cost == 0. and final is True
-    assert event_token_counts(normalized) == dict.fromkeys(
-        ('prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens'), 0)
+    assert normalized['cached_tokens'] is None and normalized['cache_write_tokens'] is None
+    assert cost is None and final is False
 
 
 @pytest.mark.parametrize('details,expected', [({'cache_creation_tokens': 0}, 0),

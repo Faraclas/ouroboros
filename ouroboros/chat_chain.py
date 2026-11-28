@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 from ouroboros import dialogue_store as ds, dialogue_positions as dp
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.utils import json_dumps_utf8
 
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
@@ -51,7 +52,7 @@ def source_row_id(row: Dict[str, Any]) -> str:
     from ouroboros.place_arrivals import SourceProjection
     if isinstance(row, SourceProjection):
         row = row.source_body
-    payload = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    payload = json_dumps_utf8(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

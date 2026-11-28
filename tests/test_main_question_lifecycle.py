@@ -323,6 +323,97 @@ def test_materials_capture_explicit_registered_bytes_before_ask(tmp_path):
     assert ctx.pending_events[0]["materials"] == block["materials"]
 
 
+# Built without asking the fixture volume to store files of these names (APFS refuses non-UTF-8 names).
+BYTE_NAMES = [b"report-\xff.txt".decode("utf-8", "surrogateescape"), b"report-\xfe.txt".decode("utf-8", "surrogateescape")]
+# What a card shows for them: the Unicode escape path_for_prose spells, without its quotes. A name with a backslash
+# is refused, so the two labels stay distinct from each other and from every admitted name.
+BYTE_LABELS = [r"report-\udcff.txt", r"report-\udcfe.txt"]
+
+
+def registered_byte_named_materials(monkeypatch, tmp_path, owner):
+    """Synthetic metadata for two already registered artifacts named by distinct POSIX bytes, and the retained
+    records the immutable copy mints for them (host-minted: sanitized stem, sha256, suffix); returns the records."""
+    import hashlib
+
+    from ouroboros import artifacts
+
+    store = artifacts.task_artifact_dir_path(tmp_path, owner, create=True)
+    registered, retained = {}, {}
+    for name, data in zip(BYTE_NAMES, (b"Exact decision evidence", b"A second, longer piece of decision evidence")):
+        digest = hashlib.sha256(data).hexdigest()
+        registered[name] = {"kind": "task_artifact", "name": name, "path": str(store / name), "size": len(data),
+                            "sha256": digest, "status": "ready", "errors": [], "immutable": True}
+        retained[str(store / name)] = {"name": f"report-_-{digest}.txt", "size": len(data), "sha256": digest}
+    monkeypatch.setattr(artifacts, "registered_task_artifact",
+                        lambda _drive, task, name: dict(registered[name]) if task == owner and name in registered else None)
+    monkeypatch.setattr(artifacts, "copy_file_to_task_artifacts",
+                        lambda _ctx, source, **_kwargs: dict(retained[source]) if source in retained else None)
+    return [retained[str(store / name)] for name in BYTE_NAMES]
+
+
+def test_a_registered_byte_name_labels_the_card_as_text_while_the_retained_copy_keeps_identity(tmp_path, monkeypatch):
+    import json
+    import os
+    from urllib.parse import quote
+
+    from ouroboros.tools.core_artifacts import _escalate
+
+    if os.name != "posix":
+        pytest.skip("native POSIX filename bytes")
+    retained = registered_byte_named_materials(monkeypatch, tmp_path, "root-1")
+    ctx = _tool_ctx(tmp_path)
+    receipt = _escalate(ctx, question="Choose?", options=["A"], assumption="Research",
+                        materials=[{"name": name} for name in BYTE_NAMES], request_id="ask-1")
+    assert receipt.startswith("OK:"), receipt
+    receipt.encode("utf-8")
+    [block] = quiz_states(tmp_path, "root-1").values()
+    assert block["materials"] == [
+        {"task_id": "root-1", "name": item["name"], "label": label, "size": item["size"], "sha256": item["sha256"],
+         "download_url": f"/api/tasks/root-1/artifacts/{quote(item['name'], safe='')}"}
+        for item, label in zip(retained, BYTE_LABELS)]
+    assert len({row["label"] for row in block["materials"]}) == 2 == len({item["name"] for item in retained})
+    assert block["request_fingerprint"] and ctx.pending_events[0]["materials"] == block["materials"]
+    json.dumps({"quiz": block, "events": ctx.pending_events}, ensure_ascii=False).encode("utf-8")
+
+
+def test_a_childs_decision_material_reaches_its_parent_as_text_with_the_retained_name(tmp_path, monkeypatch):
+    import os
+
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.tools.core_artifacts import _escalate
+
+    if os.name != "posix":
+        pytest.skip("native POSIX filename bytes")
+    monkeypatch.setattr("ouroboros.task_status.load_effective_task_result",
+                        lambda _root, _tid: {"status": "running", "drive_root": str(tmp_path)})
+    retained = registered_byte_named_materials(monkeypatch, tmp_path, "child-9")
+    ctx = _tool_ctx(tmp_path, task_id="child-9", parent="root-1")
+    receipt = _escalate(ctx, question="Keep these reports?", options=[{"label": "keep"}], assumption="Keep them",
+                        materials=[{"name": name} for name in BYTE_NAMES])
+    assert receipt.startswith("OK: escalated to parent task root-1"), receipt
+    [entry] = drain_owner_entries(tmp_path, "root-1", set())
+    entry["text"].encode("utf-8")
+    for item, label in zip(retained, BYTE_LABELS):
+        assert f"Decision material: task_id=child-9, name={item['name']} ({label})" in entry["text"]
+
+
+@pytest.mark.parametrize("name", ["choice.txt", "отчёт-雪.txt", '"quoted" notes.md'])
+def test_an_ordinary_registered_name_stays_its_own_label_and_the_ask_keeps_its_fingerprint(tmp_path, name):
+    import os
+    from ouroboros.artifacts import store_task_artifact_bytes
+    from ouroboros.tools.core_artifacts import _escalate
+
+    if '"' in name and os.name == "nt":
+        pytest.skip("NTFS refuses a quote in a name")
+    ctx = _tool_ctx(tmp_path)
+    store_task_artifact_bytes(tmp_path, "root-1", name=name, data=b"Exact decision evidence")
+    ask = dict(question="Choose?", options=["A"], assumption="Research", materials=[{"name": name}], request_id="ask-1")
+    assert _escalate(ctx, **ask).startswith("OK:")
+    [block] = quiz_states(tmp_path, "root-1").values()
+    assert [item["label"] for item in block["materials"]] == [name]
+    assert "QUIZ_REQUEST_CONFLICT" not in _escalate(ctx, **ask) and len(quiz_states(tmp_path, "root-1")) == 1
+
+
 def test_material_reference_uses_descendant_inventory_and_rejects_forged_path(tmp_path):
     from ouroboros.artifacts import store_task_artifact_bytes
     from ouroboros.task_results import write_task_result

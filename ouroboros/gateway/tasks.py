@@ -920,7 +920,7 @@ def api_task_artifact(request: Request):
         task_id = validate_task_id(request.path_params.get("task_id"))
     except ValueError as exc:
         return json_error(str(exc), 400)
-    name = str(request.path_params.get("name") or "").strip()
+    name = str(request.path_params.get("name") or "")
     if plain_segments(name) != [name]:
         return json_error("artifact name must be a simple filename", 400)
     source, relpath = request.query_params.get("source"), request.query_params.get("relpath")

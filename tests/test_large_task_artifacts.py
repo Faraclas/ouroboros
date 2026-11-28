@@ -604,6 +604,42 @@ def test_immutable_child_copy_back_retains_name_bytes_and_original_identity(tmp_
             record["path"], immutable=True, expected=record)
 
 
+def test_immutable_copy_name_keeps_every_ordinary_carrier_and_spells_a_raw_name_byte_in_the_suffix(tmp_path):
+    """The carrier is built from a source name's stem and suffix, never its identity: a name that had a carrier keeps
+    it, and a raw POSIX byte (no UTF-8 spelling) in the suffix is ``_`` as in the stem, so a registered or sent file
+    so named gets a copy instead of a refusal. Names are built without asking this volume to hold them (APFS refuses them)."""
+    from pathlib import PurePosixPath
+    from urllib.parse import quote
+
+    digest = sha256(b"bytes").hexdigest()
+
+    def carrier(name):
+        return artifacts._immutable_artifact_name(PurePosixPath(name), digest)
+
+    def raw(data):  # what POSIX os.fsdecode reads back
+        return data.decode("utf-8", "surrogateescape")
+
+    for name, expected in {
+        "report.pdf": f"report-{digest}.pdf",
+        "Q3 report (final).PDF": f"Q3_report__final_-{digest}.PDF",
+        "notes.tar.gz": f"notes.tar-{digest}.gz",
+        ".env": f"_.env-{digest}",
+        "архив-雪.txt": f"архив-雪-{digest}.txt",
+        "x." + "é" * 30: f"x-{digest}." + "é" * 9,  # the suffix stays bounded at 20 bytes, on a character
+        raw(b"report-\xff.txt"): f"report-_-{digest}.txt",  # a byte in the stem was already spelled
+        raw(b"report.t\xffxt"): f"report-{digest}.t_xt",
+        raw(b"archive.\xfe"): f"archive-{digest}._",
+    }.items():
+        assert carrier(name) == expected, name
+        # One plain, UTF-8 component the download route can address.
+        assert PurePosixPath(carrier(name)).name == carrier(name) and quote(carrier(name), safe="") and carrier(name).encode("utf-8")
+    # The copy a real call makes is that name: an ordinary file keeps the carrier it always had.
+    source = tmp_path / "Q3 report.final.pdf"
+    source.write_bytes(b"bytes")
+    record = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=tmp_path / "data", task_id="carrier"), source, immutable=True)
+    assert record["name"] == f"Q3_report.final-{digest}.pdf" and Path(record["path"]).read_bytes() == b"bytes"
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize("method", ["GET", "HEAD"])
 @pytest.mark.parametrize("registered", [True, False])

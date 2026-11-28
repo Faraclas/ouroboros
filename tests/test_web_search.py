@@ -139,7 +139,8 @@ def test_responses_flex_refusal_reprices_standard_and_keeps_original_intent(ctx,
     with ua._locked(holds[0].drive_root):
         records = ledger_rows(holds[0].drive_root)
     matching = [row for row in records if row.get("candidate_raw_sha256") == prepared[0].candidate_raw_sha256]
-    assert matching[-1]["state"] == "released"
+    assert (matching[-1]["state"], matching[-1]["settle_reason"]) == ("settled", "processing_not_started")
+    assert (matching[-1]["cost_usd"], matching[-1]["cost_final"]) == (None, False)
     for request in prepared:
         assert request.effort == {
             "requested": "high", "sent": {"reasoning": {"effort": "high"}},
@@ -212,19 +213,10 @@ def test_web_search_falls_back_to_openrouter_server_tool(monkeypatch):
 
     calls: dict = {}
 
-    class _Usage:
-        def model_dump(self):
-            return {"prompt_tokens": 11, "completion_tokens": 7}
-
-    class _Message:
-        content = "fresh answer from openrouter"
-
-    class _Choice:
-        message = _Message()
-
     class _Response:
-        choices = [_Choice()]
-        usage = _Usage()
+        def model_dump(self):
+            return {"choices": [{"message": {"content": "fresh answer from openrouter"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
 
     class _Completions:
         def create(self, **kwargs):
@@ -722,7 +714,7 @@ def test_web_search_rechecks_owner_deadline_after_client_preparation(
     assert calls == []
 
 
-def _captured_provider_error(*, provider="openrouter", status=None):
+def _captured_provider_error(*, provider="openrouter", status=None, error_type=""):
     from ouroboros.usage_accounting import PhysicalAttemptCapture
 
     exc = RuntimeError("provider transport ended")
@@ -733,11 +725,13 @@ def _captured_provider_error(*, provider="openrouter", status=None):
         state="unresolved",
         candidate_measurement_kind="opaque",
         provider_status_code=status,
+        provider_error_type=error_type,
     )
     return exc
 
 
-def test_openrouter_ambiguous_outcome_stops_cross_provider_cascade(ctx, monkeypatch):
+@pytest.mark.parametrize("status", [None, 503])
+def test_openrouter_ambiguous_outcome_stops_cross_provider_cascade(ctx, monkeypatch, status):
     from ouroboros import llm
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -746,7 +740,7 @@ def test_openrouter_ambiguous_outcome_stops_cross_provider_cascade(ctx, monkeypa
     monkeypatch.delenv("OUROBOROS_WEBSEARCH_BACKEND", raising=False)
     monkeypatch.setattr(
         llm, "openrouter_web_search_server_tool",
-        lambda **_kwargs: (_ for _ in ()).throw(_captured_provider_error()),
+        lambda **_kwargs: (_ for _ in ()).throw(_captured_provider_error(status=status)),
     )
     monkeypatch.setattr(
         search_module, "_web_search_anthropic",
@@ -807,7 +801,7 @@ def test_terminal_openrouter_status_allows_next_backend(ctx, monkeypatch):
     monkeypatch.setattr(
         llm, "openrouter_web_search_server_tool",
         lambda **_kwargs: (_ for _ in ()).throw(
-            _captured_provider_error(status=503)
+            _captured_provider_error(status=503, error_type="overloaded_error")
         ),
     )
     monkeypatch.setattr(
@@ -823,18 +817,25 @@ def test_terminal_openrouter_status_allows_next_backend(ctx, monkeypatch):
     assert [leg["outcome"] for leg in result["legs_tried"]] == ["failed", "succeeded"]
 
 
-def test_explicit_web_503_allows_one_safe_retry(ctx, patch_env, monkeypatch):
+@pytest.mark.parametrize("connect_timeout", [False, True], ids=["typed-rate-limit", "unsent-timeout"])
+def test_known_search_outcome_allows_one_safe_retry(ctx, patch_env, monkeypatch, tmp_path, connect_timeout):
+    import httpx
+
+    ctx.task_metadata["budget_drive_root"] = str(tmp_path)
     calls = 0
 
-    class _Terminal503(Exception):
-        status_code = 503
+    class _RateLimited(Exception):
+        status_code = 429
+        body = {"error": {"code": "rate_limit_exceeded"}, "usage": {"cost": 0, "output_tokens": 0}}
 
     class _Responses:
         def create(self, **_kwargs):
             nonlocal calls
             calls += 1
             if calls == 1:
-                raise _Terminal503("service unavailable")
+                if connect_timeout:
+                    raise httpx.ConnectTimeout("no connection")
+                raise _RateLimited("rate limit")
             return _FakeStream([
                 _make_event("response.output_text.delta", delta="recovered"),
                 _make_completed_event(),
@@ -849,9 +850,14 @@ def test_explicit_web_503_allows_one_safe_retry(ctx, patch_env, monkeypatch):
 
     assert calls == 2
     assert result["answer"] == "recovered"
+    rows = ledger_rows(tmp_path)
+    assert [row["state"] for row in rows] == ["released" if connect_timeout else "settled", "settled"]
+    if not connect_timeout:
+        assert (rows[0]["cost_usd"], rows[0]["cost_final"]) == (0, True)
+    assert result["legs_tried"][0]["ledger_attempt_ids"] == [row["attempt_id"] for row in rows]
 
 
-def test_streamed_web_503_preserves_status_for_one_safe_retry(ctx, patch_env, monkeypatch):
+def test_streamed_typed_overload_before_work_allows_one_retry(ctx, patch_env, monkeypatch):
     calls = 0
 
     class _Responses:
@@ -862,7 +868,8 @@ def test_streamed_web_503_preserves_status_for_one_safe_retry(ctx, patch_env, mo
                 return _FakeStream([
                     _make_event(
                         "response.failed",
-                        error=types.SimpleNamespace(message="service unavailable", status_code=503),
+                        response=types.SimpleNamespace(error=types.SimpleNamespace(
+                            message="service unavailable", status_code=503, type="overloaded_error")),
                     )
                 ])
             return _FakeStream([

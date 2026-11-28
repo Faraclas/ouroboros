@@ -21,6 +21,7 @@ from ouroboros.delegate_reply import REPLY_TO_SCHEMA, validate_reply_target, rep
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+from ouroboros.utils import path_for_prose
 
 
 _MAX_PHOTO_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -52,7 +53,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     if file_path:
         fp = pathlib.Path(file_path).expanduser().resolve()
         if not fp.exists():
-            return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {file_path}"))
+            return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {path_for_prose(file_path)}"))
         if fp.stat().st_size > _MAX_PHOTO_FILE_BYTES:
             return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes."))
         try:
@@ -111,7 +112,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
 
     fp = pathlib.Path(file_path).expanduser().resolve()
     if not fp.exists():
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {file_path}"))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {path_for_prose(file_path)}"))
     if fp.stat().st_size > _MAX_VIDEO_FILE_BYTES:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_VIDEO_FILE_BYTES} bytes."))
 
@@ -156,7 +157,7 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
         from ouroboros.evidence_packs import materialize_path
         materialize_path(fp)  # a packed checkpoint handle is written back beside its name first
     if not fp.exists() or not fp.is_file():
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {file_path}"))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File not found: {path_for_prose(file_path)}"))
     mime = _detect_document_mime(str(fp))
     # Capture immutable, task-owned bytes before publishing a link. File delivery
     # stays available above the old inline limit without placing the file in RAM.
@@ -214,8 +215,9 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
         "download_url_compat": compat_url,
         "file_ref": file_ref,
     })
-    text = (f"OK: file '{fp.name}' accepted for delivery to owner chat." if mode == "live"
-            else f"OK: file '{fp.name}' queued for delivery to owner.")
+    shown_name = path_for_prose(fp.name)
+    text = (f"OK: file '{shown_name}' accepted for delivery to owner chat." if mode == "live"
+            else f"OK: file '{shown_name}' queued for delivery to owner.")
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text))
 
 
@@ -918,7 +920,7 @@ def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_
 
 
 def _question_materials(ctx: ToolContext, root: pathlib.Path, task_id: str, materials: Any) -> list:
-    """Retain explicitly named existing artifacts under this question author's custody."""
+    """Retain explicitly named existing artifacts under this question author's custody. ``label`` is display text: a POSIX name byte shows as its unquoted ``path_for_prose`` escape (distinct, since a backslash name is refused above); valid names, quote-leading included, stay as they are. Identity: the retained name, size and sha256."""
     if materials in (None, []):
         return []
     from types import SimpleNamespace
@@ -963,12 +965,12 @@ def _question_materials(ctx: ToolContext, root: pathlib.Path, task_id: str, mate
                        and pathlib.Path(str(item["path"])).name == name and any(
             pathlib.Path(str(item["path"])).resolve().parent == store for store in stores)), None)
         if not record or record.get("status") not in (None, "", "ready") or record.get("errors"):
-            raise ValueError(f"material {source_id}/{name} is not an available registered task artifact")
+            raise ValueError(f"material {source_id}/{path_for_prose(name)} is not an available registered task artifact")
         retained = copy_file_to_task_artifacts(SimpleNamespace(drive_root=root, task_id=task_id),
                                               record["path"], immutable=True, expected={key: record[key] for key in ("size", "sha256", "immutable") if key in record})
         if not retained:
-            raise ValueError(f"material {source_id}/{name} could not be retained")
-        selected.append({"task_id": task_id, "name": retained["name"], "label": name,
+            raise ValueError(f"material {source_id}/{path_for_prose(name)} could not be retained")
+        selected.append({"task_id": task_id, "name": retained["name"], "label": name.encode("utf-8", "backslashreplace").decode("utf-8"),
                          "size": retained["size"], "sha256": retained["sha256"],
                          "download_url": f"/api/tasks/{quote(task_id, safe='')}/artifacts/{quote(retained['name'], safe='')}"})
     return selected

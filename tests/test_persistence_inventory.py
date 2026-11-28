@@ -874,7 +874,10 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 425 -> 426: ``state/openrouter_models.json``, the OpenRouter catalogue every process adopts.
 # 427 -> 429: ``observability/calls/*/*``, scanned on the target before this pin moved, and
 # ``state/claudexor_route_health.json``, the engine's newest per-route failure shares (its section-2 row).
-EXPECTED_SCAN_PATHS = 437  # +observability/pruned_manifest.json (WI-3.2)
+# 437 -> 436: an immutable artifact copy's name is built by ``_immutable_artifact_name`` (``ouroboros/artifacts.py``), no
+# longer by an f-string at its writer, so the scan loses the family spelling ``task_results/artifacts/*/*-*``; the writer
+# and its ``task_results/artifacts/<id>/**`` row are unchanged.
+EXPECTED_SCAN_PATHS = 436
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

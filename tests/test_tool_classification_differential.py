@@ -584,6 +584,14 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # after the retired oracle; a refused tool never ran, as for its subagent peers.
     "DIAGNOSTIC_CAPABILITY_BLOCKED": (True, "blocked"),
     "native:ACCESS_BLOCKED:DIAGNOSTIC_CAPABILITY_BLOCKED": (True, "blocked"),
+    # The delegated Git lane's own refusals: a busy target check (INTEGRATE_NOT_STARTED),
+    # an unreceipted disposition (INTEGRATE_DISPOSITION_UNWRITTEN) and an incomplete,
+    # unreversed staging (INTEGRATE_APPLIED_UNSTAGED) are the INTEGRATE_ family's texts.
+    "INTEGRATE_NOT_STARTED": (True, "integration_blocked"),
+    "INTEGRATE_DISPOSITION_UNWRITTEN": (True, "integration_blocked"),
+    "INTEGRATE_APPLIED_UNSTAGED": (True, "integration_blocked"),
+    "native:INTEGRATION_BLOCKED:INTEGRATE_DISPOSITION_UNWRITTEN": (True, "integration_blocked"),
+    "native:INTEGRATION_BLOCKED:INTEGRATE_APPLIED_UNSTAGED": (True, "integration_blocked"),
 }
 
 

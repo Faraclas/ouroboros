@@ -636,6 +636,30 @@ def task_artifact_dir_path(drive_root: Union[pathlib.Path, str], task_id: str, *
     return task_artifacts_dir(pathlib.Path(drive_root), validate_task_id(task_id), create=create)
 
 
+def actor_source_reference(
+    *,
+    category: str,
+    source_id: str,
+    data: bytes,
+    extension: str,
+) -> Dict[str, Any]:
+    """Deterministic ref of an actor source handle, without touching disk."""
+
+    normalized_category = str(category or "").strip()
+    if normalized_category not in _SOURCE_HANDLE_CATEGORIES:
+        raise ValueError(f"unsupported source-handle category: {normalized_category}")
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(source_id or "source")).strip("._")
+    safe_id = safe_id[:160] or "source"
+    safe_extension = re.sub(r"[^A-Za-z0-9]+", "", str(extension or "bin"))[:12] or "bin"
+    digest = sha256(data).hexdigest()
+    relative = pathlib.PurePosixPath(
+        _SOURCE_HANDLES_SUBDIR, normalized_category, f"{safe_id}-{digest}.{safe_extension}",
+    )
+    read = {"root": "artifact_store", "path": relative.as_posix(), "start_line": 1, "max_lines": 2000, "start_char": 0}
+    return {"kind": "task_source", "root": "artifact_store", "path": relative.as_posix(), "size": len(data),
+            "sha256": digest, "read": {"tool": "read_file", "arguments": read}}
+
+
 def store_actor_source_bytes(
     drive_root: Union[pathlib.Path, str],
     task_id: str,
@@ -647,19 +671,9 @@ def store_actor_source_bytes(
 ) -> Dict[str, Any]:
     """Persist exact bytes inside this task's existing actor-readable artifact root."""
 
-    normalized_category = str(category or "").strip()
-    if normalized_category not in _SOURCE_HANDLE_CATEGORIES:
-        raise ValueError(f"unsupported source-handle category: {normalized_category}")
-    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(source_id or "source")).strip("._")
-    safe_id = safe_id[:160] or "source"
-    safe_extension = re.sub(r"[^A-Za-z0-9]+", "", str(extension or "bin"))[:12] or "bin"
-    digest = sha256(data).hexdigest()
+    ref = actor_source_reference(category=category, source_id=source_id, data=data, extension=extension)
     artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    relative = pathlib.PurePosixPath(
-        _SOURCE_HANDLES_SUBDIR,
-        normalized_category,
-        f"{safe_id}-{digest}.{safe_extension}",
-    )
+    relative = pathlib.PurePosixPath(ref["path"])
     target = artifact_dir.joinpath(*relative.parts)
     # WRITE-ONCE. The name carries the digest, so an existing file (loose or a pack member) with
     # these bytes IS this handle: rewriting would republish identical content while racing another
@@ -672,9 +686,7 @@ def store_actor_source_bytes(
     if not already_stored:
         fence_publication()  # a closed publication generation writes no new source
         write_bytes_atomic(target, bytes(data))
-    read = {"root": "artifact_store", "path": relative.as_posix(), "start_line": 1, "max_lines": 2000, "start_char": 0}
-    return {"kind": "task_source", "root": "artifact_store", "path": relative.as_posix(), "size": len(data),
-            "sha256": digest, "read": {"tool": "read_file", "arguments": read}}
+    return ref
 
 
 def read_actor_source_bytes(
@@ -1198,6 +1210,14 @@ def _archive_previous_artifact_version(drive_root: pathlib.Path, task_id: str, d
             continue
 
 
+def _immutable_artifact_name(source: pathlib.Path, digest: str) -> str:
+    """The name of an immutable copy: bounded stem, content digest, bounded suffix. A raw POSIX name byte has no
+    UTF-8 spelling, so the suffix spells it ``_`` as the stem does; every other source name keeps its carrier."""
+    stem = _safe_attachment_name(source.stem).removesuffix("-" + digest).encode("utf-8")[:120].decode("utf-8", errors="ignore")
+    suffix = re.sub(r"[\ud800-\udfff]", "_", source.suffix).encode("utf-8")[:20].decode("utf-8", errors="ignore")
+    return f"{stem}-{digest}{suffix}"
+
+
 def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str], *, kind: str = "user_file", immutable: bool = False, expected: Any = None) -> Dict[str, Any] | None:
     """Copy a generated file, preserving an immutable rebase's original identity."""
 
@@ -1225,10 +1245,7 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
         dest = artifact_dir / name
     elif immutable:
         source_identity = stream_artifact_file(source, expected=expected)
-        stem = _safe_attachment_name(source.stem).removesuffix("-" + source_identity["sha256"])
-        stem = stem.encode("utf-8")[:120].decode("utf-8", errors="ignore")
-        suffix = source.suffix.encode("utf-8")[:20].decode("utf-8", errors="ignore")
-        dest = artifact_dir / f"{stem}-{source_identity['sha256']}{suffix}"
+        dest = artifact_dir / _immutable_artifact_name(source, source_identity["sha256"])
     for existing in ([] if immutable else manifest.values()):
         if existing.get("immutable"):
             continue
@@ -1251,10 +1268,8 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
             and not reused_existing_source and not immutable
         )
     ):
-        suffix = source.suffix
-        stem = source.name[: -len(suffix)] if suffix else source.name
         digest = sha256(str(source.resolve(strict=False)).encode("utf-8", errors="replace")).hexdigest()[:8]
-        dest = artifact_dir / f"{stem}.{digest}{suffix}"
+        dest = artifact_dir / f"{source.stem}.{digest}{source.suffix}"
     if kind in {"user_file", "process_output"} and reused_existing_source and dest.resolve(strict=False) != source.resolve(strict=False):
         _archive_previous_artifact_version(pathlib.Path(getattr(ctx, "drive_root")), task_id, dest, source)
     if immutable and dest.exists() and not dest.is_symlink() and (not source.exists() or not dest.samefile(source)):

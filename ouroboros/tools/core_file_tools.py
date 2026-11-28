@@ -738,24 +738,20 @@ def _profile_roots_hint(ctx: ToolContext, operation: str) -> str:
         return ""
 
 
-def _access_or_block(ctx: ToolContext, root: str, operation: str) -> tuple[str, str]:
+def _access_refusal(ctx: ToolContext, root: str, operation: str) -> tuple[str, ToolResult | None]:
     try:
         normalized = normalize_root(root)
     except ValueError as exc:
-        return "", _publish_tool_result(ctx, ToolResult(
-            status="error",
-            code="TOOL_ARG_ERROR",
-            text=f"⚠️ TOOL_ARG_ERROR: {exc}{_profile_roots_hint(ctx, operation)}",
-        ))
-    profile = active_tool_profile(ctx)
-    decision = decide_tool_access(profile=profile, root=normalized, operation=operation)  # type: ignore[arg-type]
+        return "", ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}{_profile_roots_hint(ctx, operation)}")
+    decision = decide_tool_access(profile=active_tool_profile(ctx), root=normalized, operation=operation)  # type: ignore[arg-type]
     if not decision.allow:
-        return "", _publish_tool_result(ctx, ToolResult(
-            status="blocked",
-            code="ACCESS_BLOCKED",
-            text=f"⚠️ TOOL_ACCESS_BLOCKED: {str(decision.reason).rstrip('.')}.",
-        ))
-    return normalized, ""
+        return "", ToolResult(status="blocked", code="ACCESS_BLOCKED", text=f"⚠️ TOOL_ACCESS_BLOCKED: {str(decision.reason).rstrip('.')}.")
+    return normalized, None
+
+
+def _access_or_block(ctx: ToolContext, root: str, operation: str) -> tuple[str, str]:
+    normalized, refusal = _access_refusal(ctx, root, operation)
+    return (normalized, "") if refusal is None else ("", _publish_tool_result(ctx, refusal))
 
 
 def _root_display_path(root: str, path: str) -> str:
@@ -836,52 +832,54 @@ def _stamp_read_view(ctx: ToolContext, target: Any, opened: str, opened_root: st
     return rendered
 
 
+def read_admission(
+    ctx: ToolContext, root: str | None, path: str, *,
+    bucket: str = "", skill_name: str = "", _resolved_binding: ResolvedResourceBinding | None = None,
+) -> tuple[str, ResolvedResourceBinding | None, ToolResult | str | None]:
+    """Check read_file admission without publishing to ctx: root, profile, binding, Presence grants, runtime-data and protected paths."""
+    from ouroboros.tools.registry import _presence_binding_allowed
+
+    if not root:
+        from ouroboros.tools.tool_resolution import _root_containing_absolute_path
+        root = _root_containing_absolute_path(ctx, "read_file", path) or "active_workspace"
+    normalized, refusal = _access_refusal(ctx, root, "read")
+    if refusal is not None:
+        return "", None, refusal
+    try:
+        binding = _direct_resource_binding(ctx, _resolved_binding, root=normalized, operation="read", path=path, bucket=bucket, skill_name=skill_name)
+    except UserFilesPathBlockedError as exc:
+        return normalized, None, ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}")
+    except Exception as exc:
+        return normalized, None, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ READ_FILE_ERROR: {type(exc).__name__}: {exc}")
+    if not _presence_binding_allowed(ctx, binding):
+        return normalized, binding, "⚠️ PRESENCE_RESOURCE_BLOCKED: the resolved target is outside this presence task's positive resource ceiling."
+    if runtime_block := _runtime_data_read_block(ctx, binding.target_path, root=binding.root):
+        return normalized, binding, ToolResult(status="blocked", code="DATA_BLOCKED", text=runtime_block)
+    if protected_block := block_reason_for_path(ctx, binding.target_path, "read_bytes", binding):
+        return normalized, binding, protected_block
+    return normalized, binding, None
+
+
 @completed_local_read
 def _read_file(
-    ctx: ToolContext,
-    path: str,
-    root: str | None = None,
-    max_lines: int = 2000,
-    start_line: int = 1,
-    start_char: int = 0,
-    bucket: str = "",
-    skill_name: str = "",
-    _resolved_binding: ResolvedResourceBinding | None = None,
-    max_chars: Optional[int] = None,
+    ctx: ToolContext, path: str, root: str | None = None, max_lines: int = 2000,
+    start_line: int = 1, start_char: int = 0, bucket: str = "", skill_name: str = "",
+    _resolved_binding: ResolvedResourceBinding | None = None, max_chars: Optional[int] = None,
 ) -> str:
     # Reset first: a blocked or missing read must never inherit the previous
     # read's extent (the renderer fills `extent` only when it rendered).
     ctx.last_read_view = None
     extent: Dict[str, Any] = {}
-    if not root:
-        from ouroboros.tools.tool_resolution import _root_containing_absolute_path
-
-        root = _root_containing_absolute_path(ctx, "read_file", path) or "active_workspace"
-    normalized, block = _access_or_block(ctx, root, "read")
-    if block:
-        return block
-    try:
-        binding = _direct_resource_binding(
-            ctx, _resolved_binding, root=normalized, operation="read", path=path,
-            bucket=bucket, skill_name=skill_name,
-        )
-    except UserFilesPathBlockedError as exc:
-        return _publish_tool_result(ctx, ToolResult(
-            status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"))
-    except Exception as exc:
-        return _publish_tool_result(ctx, ToolResult(
-            status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ READ_FILE_ERROR: {type(exc).__name__}: {exc}"))
+    normalized, binding, refusal = read_admission(ctx, root, path, bucket=bucket, skill_name=skill_name, _resolved_binding=_resolved_binding)
+    if refusal is not None:
+        return _publish_tool_result(ctx, refusal) if isinstance(refusal, ToolResult) else refusal
+    assert binding is not None
     target = binding.target_path
     try:
         opened = target.relative_to(binding.base_path).as_posix()  # what is read, relative to its root
     except ValueError:
         opened = str(target)
     opened_root = str(binding.root)  # the NORMALIZED root the binding used, not the model's spelling
-    if runtime_block := _runtime_data_read_block(ctx, target, root=binding.root):
-        return _publish_tool_result(ctx, ToolResult(status="blocked", code="DATA_BLOCKED", text=runtime_block))
-    protected_block = block_reason_for_path(ctx, target, "read_bytes", binding)
-    if protected_block:
-        return protected_block
     if target.is_dir():  # admitted, but no file here: the read becomes the listing call to make
         call = f"list_files(root={json.dumps(normalized)}, path={json.dumps(str(target))}" + (  # preserve canonical/physical identity
             f", bucket={json.dumps(bucket or binding.source)}, skill_name={json.dumps(skill_name or binding.skill_name)}"

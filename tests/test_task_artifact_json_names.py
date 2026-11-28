@@ -91,16 +91,18 @@ def test_json_representation_distinguishes_literal_escape_and_native_name(tmp_pa
 
 
 def test_directory_zip_refuses_unrepresentable_member_without_losing_files(tmp_path):
-    from ouroboros.gateway.task_archive import serve_directory_archive
+    from ouroboros.gateway.task_archive import directory_archives, serve_directory_archive
     store, name = _store(tmp_path)
     nested = store / "evidence"
     nested.mkdir()
     (store / name).rename(nested / name)
     rows = artifacts.collect_task_artifact_records(tmp_path, "names")
     write_task_result(tmp_path, "names", "completed", result="done", artifacts=rows)
+    archives = directory_archives([store], rows, anchor=tmp_path)
+    assert archives["evidence"] == {"name": "evidence.zip", "files": 0, "size": 0, "excluded": 1, "available": False}
     response = serve_directory_archive(tmp_path, "names", "evidence.zip", "evidence", other_selectors=False)
-    assert response.status_code == 503
-    assert json.loads(response.body)["reason_code"] == "artifact_archive_unavailable"
+    assert response.status_code == 404
+    assert json.loads(response.body)["reason_code"] == "artifact_archive_empty"
     assert (nested / name).read_bytes() == b"retained evidence"
 
 

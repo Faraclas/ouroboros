@@ -23,6 +23,8 @@ import pathlib
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.utils import json_dumps_utf8, path_for_prose
+
 log = logging.getLogger(__name__)
 
 RESULT_LAYER = "result"
@@ -202,8 +204,8 @@ def _verification(ctx: Any) -> str:
         return f"(verification receipts unreadable: {type(exc).__name__}: {exc})"
     if not receipts:
         return "(no host-attested verification receipts)"
-    return json.dumps({"summary": _accept_verification_summary(receipts), "receipts": _accept_receipt_exhibits(receipts)},
-                      ensure_ascii=False, indent=1, default=str)
+    return json_dumps_utf8({"summary": _accept_verification_summary(receipts), "receipts": _accept_receipt_exhibits(receipts)},
+                           ensure_ascii=False, indent=1, default=str)
 
 
 _SUBJECT_HEAD = "# Task result under review\n\n## What was asked\n\n"
@@ -212,13 +214,13 @@ _SUBJECT_HEAD = "# Task result under review\n\n## What was asked\n\n"
 def answer_text(*, reply: str, produced: Dict[str, Any], verification: str) -> str:
     """The answer half of a result subject (the reply, what the task produced, the verification): its digest
     is the subject's ``tree_sha``, the answer's own identity apart from what was asked."""
-    files = [f"- {item['path']} ({item['kind']}; sha256 {item['sha256']}; {item['size']} bytes)"
+    files = [f"- {path_for_prose(item['path'])} ({item['kind']}; sha256 {item['sha256']}; {item['size']} bytes)"
              for item in produced.get("files") or []]
     effects = [f"- effect declared by {item['tool']}: {item['receipt']}"
-               + (f"\n  host notes on this call: {json.dumps(item['host_notes'], ensure_ascii=False)}"
+               + (f"\n  host notes on this call: {json_dumps_utf8(item['host_notes'], ensure_ascii=False)}"
                   if item.get("host_notes") else "")
                for item in produced.get("effects") or []]
-    gaps = [f"- not captured: {issue}" for issue in produced.get("issues") or []]
+    gaps = [f"- not captured: {path_for_prose(str(issue))}" for issue in produced.get("issues") or []]
     return "\n".join([
         "## The reply", "", reply.strip() or "(no reply text)", "",
         "## What the task produced", "",

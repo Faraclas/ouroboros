@@ -42,7 +42,7 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tu
 
 from ouroboros import store, store_empty
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -150,8 +150,9 @@ def present(root: Any) -> bool:
 
 
 def encode(row: Dict[str, Any]) -> str:
-    """The exact text a chain line held: ``append_jsonl``'s own encoding, without the newline."""
-    return json.dumps(row, ensure_ascii=False)
+    """The dialogue line's JSON without the newline, with its original spacing for byte coordinates.
+    Escape POSIX name bytes so typed document rows also have a UTF-8 representation."""
+    return json_dumps_utf8(row, ensure_ascii=False)
 
 
 def decode(body: str) -> Dict[str, Any]:

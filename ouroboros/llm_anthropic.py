@@ -685,4 +685,4 @@ def anthropic_web_search_server_tool(
         return client.messages.create(**kwargs)
     scope = replace(accounting_scope or current_usage_scope() or UsageScope(), source="web_search.anthropic")
     with usage_scope(scope):
-        return _recovery(send, payload, target)
+        return _recovery(send, payload, target, search_server_tool=True)

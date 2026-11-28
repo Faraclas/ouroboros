@@ -1118,7 +1118,14 @@ def write_call_manifest(
     }
 
 
-def _redact_text(text: str, records: List[RedactionRecord], path: str) -> str:
+def _rule_sub(pattern, repl, text: str, walk) -> str:
+    """One rule application: this module's own ``pattern.sub``, or the walk's span-keeping substitute."""
+    return pattern.sub(repl, text) if walk is None else walk.substitute(pattern, repl, text)
+
+
+def _redact_text(text: str, records: List[RedactionRecord], path: str, *, walk=None) -> str:
+    """``text`` with every rule applied in this order. ``walk`` (an internal ``secret_masking.MaskWalk``) runs the
+    same rules with the selected Settings values' occurrences kept in view; None is the established single walk."""
     out = text
     for rule, pattern in _TOKEN_PATTERNS:
         if rule == "url_credentials":
@@ -1126,13 +1133,13 @@ def _redact_text(text: str, records: List[RedactionRecord], path: str) -> str:
                 records.append(RedactionRecord(path=path, rule=rule))
                 return f"{match.group(1)}***REDACTED***:***REDACTED***@"
 
-            out = pattern.sub(_url_repl, out)
+            out = _rule_sub(pattern, _url_repl, out, walk)
             continue
         def _repl(match: re.Match[str], _rule: str = rule) -> str:
             records.append(RedactionRecord(path=path, rule=_rule))
             return "***REDACTED***"
 
-        out = pattern.sub(_repl, out)
+        out = _rule_sub(pattern, _repl, out, walk)
 
     def _query_param_repl(match: re.Match[str]) -> str:
         if not _is_secret_key_name(match.group("key")):
@@ -1143,7 +1150,7 @@ def _redact_text(text: str, records: List[RedactionRecord], path: str) -> str:
             f"{match.group('separator')}***REDACTED***"
         )
 
-    out = _SECRET_QUERY_PARAM_RE.sub(_query_param_repl, out)
+    out = _rule_sub(_SECRET_QUERY_PARAM_RE, _query_param_repl, out, walk)
 
     def _literal_repl(match: re.Match[str]) -> str:
         prefix = match.group("prefix")
@@ -1153,7 +1160,7 @@ def _redact_text(text: str, records: List[RedactionRecord], path: str) -> str:
         records.append(RedactionRecord(path=path, rule="secret_literal_assignment"))
         return f"{prefix}***REDACTED***{match.group('suffix')}"
 
-    out = _SECRET_LITERAL_RE.sub(_literal_repl, out)
+    out = _rule_sub(_SECRET_LITERAL_RE, _literal_repl, out, walk)
 
     def _generic_kv_repl(match: re.Match[str]) -> str:
         # Mask ONLY when the key itself signals a credential (provider name / secret
@@ -1166,7 +1173,7 @@ def _redact_text(text: str, records: List[RedactionRecord], path: str) -> str:
         records.append(RedactionRecord(path=path, rule="secret_generic_kv"))
         return f"{match.group('prefix')}***REDACTED***{match.group('suffix')}"
 
-    out = _SECRET_GENERIC_KV_RE.sub(_generic_kv_repl, out)
+    out = _rule_sub(_SECRET_GENERIC_KV_RE, _generic_kv_repl, out, walk)
     return out
 
 
@@ -1184,7 +1191,7 @@ def _secret_value_fingerprint(value: Any) -> str:
     return f"***REDACTED[{type(value).__name__}:len={len(raw)}:sha256_8={digest}]***"
 
 
-def _redact_any(value: Any, records: List[RedactionRecord], path: str) -> Any:
+def _redact_any(value: Any, records: List[RedactionRecord], path: str, *, walk=None) -> Any:
     if isinstance(value, dict):
         out: Dict[str, Any] = {}
         for key, item in value.items():
@@ -1204,13 +1211,13 @@ def _redact_any(value: Any, records: List[RedactionRecord], path: str) -> Any:
     if isinstance(value, tuple):
         return [_redact_any(item, records, f"{path}[{idx}]") for idx, item in enumerate(value)]
     if isinstance(value, str):
-        return _redact_text(value, records, path)
+        return _redact_text(value, records, path, walk=walk)
     return value
 
 
-def redact_projection(value: Any) -> RedactionResult:
+def redact_projection(value: Any, *, walk=None) -> RedactionResult:
     records: List[RedactionRecord] = []
-    return RedactionResult(_redact_any(value, records, "$"), records)
+    return RedactionResult(_redact_any(value, records, "$", walk=walk), records)
 
 
 def persist_call(

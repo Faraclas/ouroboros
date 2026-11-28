@@ -235,8 +235,16 @@ def test_owner_continue_sends_two_local_notes_review_readers_and_exact_dialogue(
     assert f"get_task_result(task_id={ctx.task_id!r}, include_authority=True)" in note["content"]
     payload = json.loads(_get_task_result(successor, ctx.task_id, include_authority=True))
     assert payload["authority"][review_history_view.SELECTED_VIEW_FIELD] == pointer
-    assert payload["authority"]["task_contract"] and payload["authority"]["plan_review_state"]
-    assert CURRENT in json.dumps(payload["authority"]["plan_review_state"])
+    assert payload["authority"]["task_contract"]
+    if "plan_review_state" in payload["authority"]:
+        plan_state = payload["authority"]["plan_review_state"]
+    else:
+        assert any(item.get("field") == "plan_review_state" for item in payload["omitted_fields"])
+        plan_state = json.loads(_get_task_result(
+            successor, ctx.task_id, include_authority=True, authority_fields=["plan_review_state"]
+        ))["authority"]["plan_review_state"]
+    assert plan_state
+    assert CURRENT in json.dumps(plan_state)
     covered = [read_actor_source_bytes(ctx.drive_root, ctx.task_id, item["source_ref"]).decode("utf-8")
                for item in selected["covered"]]
     assert covered and any(RATIONALE in source for source in covered), "the exact decision source stays readable"

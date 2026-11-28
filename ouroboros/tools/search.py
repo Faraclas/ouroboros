@@ -10,7 +10,12 @@ from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 from ouroboros.pricing import normalize_usage_cost
+from ouroboros._usage_response import (
+    failed_chat_completion, provider_cost_value, refusal_conflicts, refusal_failure_payload,
+    search_failure_usage, typed_search_refusal,
+)
 from ouroboros.tools.registry import ToolContext, ToolEntry
+from ouroboros.transport_custody import _capture_on_chain, is_processing_refusal, release_pre_dispatch_attempt
 from ouroboros.usage_accounting import (
     PhysicalAttemptCapture,
     UsageAccountingError,
@@ -40,25 +45,18 @@ def _wrapped_provider_error(provider: str, exc: Exception) -> RuntimeError:
     detail = sanitize_tool_result_for_log(str(exc))[:500]
     wrapped = RuntimeError(f"{provider} web search failed ({type(exc).__name__}): {detail}")
     wrapped.ledger_attempt_ids = list(getattr(exc, "ledger_attempt_ids", []) or [])
-    capture = getattr(exc, "physical_attempt_capture", None)
+    capture = _capture_on_chain(exc)
     if isinstance(capture, PhysicalAttemptCapture):
         setattr(wrapped, "physical_attempt_capture", capture)
     return wrapped
 
 
 def _provider_outcome_is_unknown(exc: Exception) -> bool:
-    """Whether paid work started without a typed terminal provider outcome."""
-    from ouroboros.transport_custody import outcome_unknown_on_chain
-
-    capture = getattr(exc, "physical_attempt_capture", None)
-    return bool(
-        isinstance(capture, PhysicalAttemptCapture)
-        and outcome_unknown_on_chain(exc)
-        and capture.provider_status_code is None
-    )
+    """Whether another leg might repeat a search. Settlement alone says nothing about that."""
+    return refusal_conflicts(exc)
 
 
-def _unknown_provider_outcome(backend: str) -> str:
+def _unknown_provider_outcome(backend: str, attempt_ids=()) -> str:
     return json.dumps({
         "error": (
             f"{backend} web search was dispatched but its provider outcome is unknown; "
@@ -66,7 +64,17 @@ def _unknown_provider_outcome(backend: str) -> str:
         ),
         "backend": backend,
         "reason_code": "provider_outcome_unknown",
+        "ledger_attempt_ids": list(attempt_ids),
     }, ensure_ascii=False, indent=2)
+
+
+def _unusable_reply(backend: str, error: BaseException, attempt_ids) -> str:
+    return json.dumps({
+        "backend": backend,
+        "error": sanitize_tool_result_for_log(str(error))[:500],
+        "reason_code": "provider_response_failed",
+        "ledger_attempt_ids": list(attempt_ids),
+    })
 
 
 def _web_search_transport_timeout(ctx: Any) -> float:
@@ -269,6 +277,7 @@ def _emit_simple_usage(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     usage: Dict[str, Any] | None = None,
+    reported: tuple[Optional[float], bool] | None = None,
 ) -> None:
     if not hasattr(ctx, "pending_events"):
         return
@@ -278,12 +287,21 @@ def _emit_simple_usage(
     try:
         from ouroboros.event_usage import event_token_counts
 
-        # Price the same normalized split as settlement. Host identity wins on
-        # the ephemeral pricing copy; raw diagnostic facts remain unchanged.
-        priced = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                  **(usage or {}), "provider": provider,
-                  "resolved_model": model if "/" in str(model) else f"{provider}/{model}"}
-        cost, _, _, estimated = normalize_usage_cost(priced, model=model, provider=provider, use_local=False)
+        if reported is not None:
+            cost = provider_cost_value(reported[0])
+            final: Optional[bool] = bool(reported[1]) and cost is not None
+            estimated = False
+            event_usage = {**(usage or {}), "cost": cost, "cost_final": final, "cost_estimated": False}
+        else:
+            # Price the same normalized split as settlement. Host identity wins on
+            # the ephemeral pricing copy; raw diagnostic facts remain unchanged.
+            priced = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                      **(usage or {}), "provider": provider,
+                      "resolved_model": model if "/" in str(model) else f"{provider}/{model}"}
+            cost, _, _, estimated = normalize_usage_cost(priced, model=model, provider=provider, use_local=False)
+            final = None
+            event_usage = {**(usage or {}), **{key: priced[key] for key in
+                           ("cost", "cost_estimated", "cost_final", "cost_invalid") if key in (usage or {})}}
         ctx.pending_events.append({
             "type": "llm_usage",
             "task_id": str(getattr(ctx, "task_id", "") or ""),
@@ -296,10 +314,10 @@ def _emit_simple_usage(
             "model_category": "websearch",
             # #1578: an unreported counter stays null, never a measured zero.
             **event_token_counts(usage, {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}),
-            "usage": {**(usage or {}), **{key: priced[key] for key in
-                      ("cost", "cost_estimated", "cost_final", "cost_invalid") if key in (usage or {})}},
+            "usage": event_usage,
             "cost": cost,
             "cost_estimated": estimated,
+            **({"cost_final": final} if final is not None else {}),
             "source": "web_search",
             "ts": utc_now_iso(),
             "category": "task",
@@ -318,8 +336,10 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
     if not api_key:
         raise RuntimeError(f"OpenRouter connection {connection} is not configured" if connection
                            else "OPENROUTER_API_KEY is not configured")
+    response = None
+    attempt_ids: list[str] = []
     try:
-        from ouroboros.llm import openrouter_web_search_server_tool
+        from ouroboros.llm import LLMClient, openrouter_web_search_server_tool
 
         active_model = _openrouter_model(model)
         if getattr(ctx, "emit_progress_fn", None):
@@ -334,18 +354,13 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
                 timeout=_web_search_transport_timeout(ctx),
                 processing_preference=processing_preference,
             )
-        message = response.choices[0].message if getattr(response, "choices", None) else None
-        text = str(getattr(message, "content", "") or "").strip()
         from ouroboros._usage_response import usage_from_response
         from ouroboros.llm_attempt import attach_processing_receipt
 
-        usage, reported_cost, reported_cost_final = usage_from_response(response)
-        usage.update(cost=reported_cost, cost_final=reported_cost_final,
-                     cost_estimated=reported_cost is not None and not reported_cost_final)
+        body = _obj_to_plain(response)
+        usage, reported_cost, reported_cost_final = usage_from_response(
+            response, payload=body, provider="openrouter", provider_reported_cost_only=True)
         attach_processing_receipt({"provider": "openrouter", "usage_model": active_model}, usage)
-        # Guard: an exotic (non-dict) usage object must not crash the leg with a
-        # successful paid answer in hand — mirror the Anthropic leg's isinstance
-        # check (a `.get` on a non-dict would raise and discard the result).
         if not isinstance(usage, dict):
             usage = {}
         usage["ledger_attempt_ids"] = list(attempt_ids)
@@ -356,17 +371,36 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
             prompt_tokens=(usage or {}).get("prompt_tokens") if isinstance(usage, dict) else None,
             completion_tokens=(usage or {}).get("completion_tokens") if isinstance(usage, dict) else None,
             usage=usage if isinstance(usage, dict) else {},
+            reported=(reported_cost, reported_cost_final) if (reported_cost_final or (isinstance(usage, dict) and (usage.get("cost_invalid") or usage.get("is_byok") is True))) else None,
         )
+        error = LLMClient._provider_body_error(body)
+        if error is not None:
+            if (typed_search_refusal(error.get("status_code", error.get("code")), error.get("code"), error.get("type"))
+                    and not refusal_conflicts(body, reported_cost=reported_cost)):
+                return json.dumps({"error": sanitize_tool_result_for_log(str(error.get("message") or "Search refused"))[:500],
+                                   "ledger_attempt_ids": list(attempt_ids)})
+            return _unknown_provider_outcome("openrouter_server_tool", attempt_ids)
+        if failed_chat_completion(body):
+            return _unknown_provider_outcome("openrouter_server_tool", attempt_ids)
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            text = str((message or {}).get("content") or "").strip()
+        else:
+            raw_msg = response.choices[0].message if getattr(response, "choices", None) else None
+            text = str(getattr(raw_msg, "content", "") or "").strip()
         return json.dumps({
             "answer": text or "(no answer)",
             "answer_type": "summary",
-            "sources": _extract_sources_from_response(response),
+            "sources": _extract_sources_from_response(body),
             "backend": "openrouter_server_tool",
             "model": active_model, "reported_model": getattr(response, "model", None), "ledger_attempt_ids": list(attempt_ids),
         }, ensure_ascii=False, indent=2)
     except UsageAccountingError:
         raise
     except Exception as exc:
+        if response is not None:
+            return _unusable_reply("openrouter_server_tool", exc, attempt_ids)
         raise _wrapped_provider_error("OpenRouter", exc) from exc
 
 
@@ -378,6 +412,8 @@ def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
     if not api_key:
         raise RuntimeError(f"Anthropic connection {connection} is not configured" if connection
                            else "ANTHROPIC_API_KEY is not configured")
+    response = None
+    attempt_ids: list[str] = []
     try:
         import anthropic  # noqa: F401 — the SDK's own import failure precedes any attempt claim
         from ouroboros.llm import anthropic_web_search_server_tool
@@ -431,6 +467,8 @@ def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
     except UsageAccountingError:
         raise
     except Exception as exc:
+        if response is not None:
+            return _unusable_reply("anthropic_server_tool", exc, attempt_ids)
         raise _wrapped_provider_error("Anthropic", exc) from exc
 
 
@@ -506,15 +544,14 @@ def _provider_status_code(exc: Exception) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def _stream_failure_error(event_type: str, error: Any, response: Any) -> RuntimeError:
-    """Preserve a terminal Responses-event status for the safe retry policy."""
-    detail = sanitize_tool_result_for_log(
-        str(getattr(error, "message", None) or error or "no detail")
-    )[:300]
+def _stream_failure_error(event_type: str, error: dict, response: dict) -> RuntimeError:
+    """Retain the event's native error fields, including any reported HTTP status."""
+    detail = sanitize_tool_result_for_log(str(error.get("message") or "no detail"))[:300]
     exc = RuntimeError(f"OpenAI web search {event_type}: {detail}")
-    for obj in (error, getattr(response, "error", None), response):
+    exc.body = response
+    for obj in (error, response):
         for field in ("status_code", "http_status", "status", "code"):
-            value = obj.get(field) if isinstance(obj, dict) else getattr(obj, field, None)
+            value = obj.get(field)
             try:
                 status = int(value)
             except (TypeError, ValueError):
@@ -584,9 +621,14 @@ def _web_search_openai(
     reservation = None
     dispatched = False
     send_started = False
-    explicit_provider_failure = False
+    stream = None
+    refused_before_work = work_seen = False
+    terminal = False
+    terminal_response = None
+    failure_usage = None
     manifest = None
     try:
+        from ouroboros._usage_response import processing_receipt, usage_from_response
         from ouroboros.config import get_finalization_grace_sec
         from ouroboros.net_transport import web_search_openai_client
         transport_timeout = _web_search_transport_timeout(ctx)
@@ -619,28 +661,41 @@ def _web_search_openai(
             from ouroboros.llm_attempt import processing_refusal
 
             refusal = processing_refusal(target, candidate, error)
-            if refusal is error:
+            if refusal is not error:
+                raise refusal from error
+            if is_processing_refusal(error):
                 raise
-            raise refusal from error
+            terminal_response = refusal_failure_payload(error)
+            work_seen = refusal_conflicts(error)
+            if work_seen:
+                raise
+            native = terminal_response.get("error", terminal_response) if isinstance(terminal_response, dict) else {}
+            if isinstance(native, dict):
+                refused_before_work = typed_search_refusal(_provider_status_code(error), native.get("code"), native.get("type"))
+            raise
         text_parts: list[str] = []
         usage: dict = {}
         sources: List[Dict[str, str]] = []
         progress_sent = False
-        response_completed = False
         reported_cost, reported_cost_final = None, False
 
         for event in stream:
             etype = getattr(event, "type", "")
 
-            # Provider-side failure events must NOT be swallowed: an errored or
-            # incomplete response would otherwise fall through to the "(no
-            # answer)" success return below, so the OpenAI leg "succeeds" empty
-            # and the OpenRouter/Anthropic/ddgs cascade never engages.
             if etype in ("response.failed", "error", "response.incomplete"):
-                explicit_provider_failure = True
                 resp_obj = getattr(event, "response", None)
-                err = getattr(event, "error", None) or (getattr(resp_obj, "error", None) if resp_obj else None)
-                raise _stream_failure_error(etype, err, resp_obj)
+                received = resp_obj if resp_obj is not None else event
+                body = _obj_to_plain(received)
+                terminal_response = body if isinstance(body, dict) else {}
+                terminal = etype != "error" and resp_obj is not None and isinstance(body, dict)
+                err = terminal_response.get("error") or _obj_to_plain(getattr(event, "error", None)) or terminal_response
+                native = err if isinstance(err, dict) else {}
+                failure = _stream_failure_error(etype, native, terminal_response)
+                failure_usage = usage_from_response(received, payload=terminal_response, provider="openai", provider_reported_cost_only=True)
+                if (terminal and etype == "response.failed" and not work_seen
+                        and not refusal_conflicts(failure, reported_cost=failure_usage[1])):
+                    refused_before_work = typed_search_refusal(_provider_status_code(failure), native.get("code"), native.get("type"))
+                raise failure
 
             # Web search lifecycle — emit progress so the user sees activity
             if etype in (
@@ -663,22 +718,24 @@ def _web_search_openai(
 
             # Final event — extract usage for cost tracking
             elif etype == "response.completed":
-                response_completed = True
                 resp_obj = getattr(event, "response", None)
-                if resp_obj:
-                    from ouroboros._usage_response import processing_receipt, usage_from_response
-
+                terminal = resp_obj is not None
+                if terminal:
+                    terminal_response = resp_obj
                     usage, reported_cost, reported_cost_final = usage_from_response(resp_obj)
                     receipt = processing_receipt("openai", usage,
                         requested=request.processing_preference, submitted_native=request.submitted_processing_mode)
                     if receipt is not None:
                         usage["processing"] = receipt
                     sources = _extract_sources_from_response(resp_obj)
+                break
+            if etype not in ("response.created", "response.queued", "response.in_progress"):
+                work_seen = True
 
         text = "".join(text_parts)
         usage["ledger_attempt_ids"] = [reservation.attempt_id]
         try:
-            if response_completed:
+            if terminal:
                 settle_attempt(reservation, usage, cost_usd=reported_cost,
                                cost_final=reported_cost_final)
             else:
@@ -700,16 +757,8 @@ def _web_search_openai(
             except Exception:
                 log.exception("Failed to mark Responses settlement unresolved")
 
-        if not response_completed:
-            return json.dumps({
-                "error": (
-                    "OpenAI web search ended without a terminal provider outcome; "
-                    "no retry or paid fallback was sent."
-                ),
-                "backend": "openai_responses",
-                "reason_code": "provider_outcome_unknown",
-                "ledger_attempt_ids": attempt_ids,
-            }, ensure_ascii=False, indent=2)
+        if not terminal:
+            return _unknown_provider_outcome("openai_responses", attempt_ids)
 
         usage.update(cost=reported_cost, cost_final=reported_cost_final,
                      cost_estimated=reported_cost is not None and not reported_cost_final)
@@ -718,24 +767,38 @@ def _web_search_openai(
         if text.strip() or sources:
             return json.dumps({"answer": text or "(no answer)", "answer_type": "summary", "sources": sources, "backend": "openai_responses", "model": active_model, "reported_model": getattr(resp_obj, "model", None), "ledger_attempt_ids": attempt_ids}, ensure_ascii=False, indent=2)
     except Exception as e:
-        from ouroboros.llm_attempt import ProcessingNotStarted
-
-        processing_refused = isinstance(e, ProcessingNotStarted)
         proven_not_started = False
-        if dispatched:
-            from ouroboros.transport_custody import release_pre_dispatch_attempt
+        processing_refused = False
+        if dispatched and stream is None and is_processing_refusal(e):
+            from ouroboros.usage_accounting import _terminalize_failed_attempt
 
+            try:
+                state = _terminalize_failed_attempt(reservation, e)
+            except Exception:
+                log.exception("Failed to record the processing refusal")
+                return _unknown_provider_outcome("openai_responses", attempt_ids)
+            if state != "settled" or getattr(e, "processing_refusal_conflict", False):
+                return _unknown_provider_outcome("openai_responses", attempt_ids)
+            dispatched = False
+            processing_refused = refused_before_work = True
+        elif dispatched and stream is None and not work_seen:
             proven_not_started = release_pre_dispatch_attempt(reservation, e)
             dispatched = not proven_not_started
         was_dispatched = send_started and not proven_not_started
         if reservation is not None and dispatched:
             from ouroboros.usage_accounting import _retain_physical_failure
 
+            if terminal_response is None:  # SDK iterators can raise with a received error envelope.
+                terminal_response = refusal_failure_payload(e)
             _retain_physical_failure(reservation, exc=e)  # this send's receive path ended raising
             try:
-                mark_unresolved(reservation, f"{type(e).__name__}: {e}")
+                usage, cost, final = search_failure_usage(e, terminal_response, failure_usage, work_seen=work_seen)
+                if terminal or refused_before_work or cost is not None:
+                    settle_attempt(reservation, usage, cost_usd=cost, cost_final=final)
+                else:
+                    mark_unresolved(reservation, f"{type(e).__name__}: {e}")
             except Exception:
-                log.exception("Failed to mark OpenAI Responses search unresolved")
+                log.exception("Failed to record OpenAI Responses search failure")
         if reservation is not None and (not send_started or proven_not_started):
             from ouroboros.usage_accounting import _pre_dispatch_failure
 
@@ -746,24 +809,14 @@ def _web_search_openai(
             raise
         detail = sanitize_tool_result_for_log(str(e))[:500]
         status = _provider_status_code(e)
-        terminal_provider_failure = explicit_provider_failure or status is not None
-        if was_dispatched and not terminal_provider_failure:
-            return json.dumps({
-                "error": (
-                    "OpenAI web search was dispatched but its provider outcome is "
-                    "unknown; no retry or paid fallback was sent."
-                ),
-                "backend": "openai_responses",
-                "reason_code": "provider_outcome_unknown",
-                "ledger_attempt_ids": attempt_ids,
-            }, ensure_ascii=False, indent=2)
-        retryable_terminal = status == 408 or status == 429 or (
-            status is not None and 500 <= status <= 599
-        )
-        # One retry is safe only before dispatch or after an explicit terminal
-        # provider response. An ambiguous dispatched outcome stops the cascade.
+        if was_dispatched and not refused_before_work:
+            if terminal:
+                return json.dumps({"error": detail, "backend": "openai_responses",
+                                   "reason_code": "provider_response_failed", "ledger_attempt_ids": attempt_ids})
+            return _unknown_provider_outcome("openai_responses", attempt_ids)
+        retryable_refusal = refused_before_work and status in (429, 503, 529)
         if _attempt == 0 and (
-            (_is_timeout_error(e) and not was_dispatched) or retryable_terminal or processing_refused
+            (_is_timeout_error(e) and not was_dispatched) or retryable_refusal or processing_refused
         ):
             from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
 
@@ -825,7 +878,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
         except Exception as exc:
             result = (json.loads(_unknown_provider_outcome(leg["backend"])) if _provider_outcome_is_unknown(exc)
                       else {"error": sanitize_tool_result_for_log(str(exc))[:500]})
-            capture = getattr(exc, "physical_attempt_capture", None)
+            capture = _capture_on_chain(exc)
             if capture and getattr(capture, "attempt_id", None):
                 ids.append(capture.attempt_id)
             ids.extend(getattr(exc, "ledger_attempt_ids", []) or [])
@@ -835,7 +888,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
         tried.append({**leg, "outcome": result.get("reason_code") or ("failed" if "error" in result else "succeeded"),
                       "ledger_attempt_ids": list(dict.fromkeys([*ids, *result.get("ledger_attempt_ids", [])])),
                       **({"error": result["error"]} if "error" in result else {})})
-        if "error" not in result or result.get("reason_code") in {"provider_outcome_unknown", "deadline_exhausted"}:
+        if "error" not in result or result.get("reason_code") in {"provider_outcome_unknown", "provider_response_failed", "deadline_exhausted"}:
             break
     last = _SOURCE_LABELS.get(tried[-1]["source"], "") if tried else ""
     if "error" not in result and len(tried) > 1:

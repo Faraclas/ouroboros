@@ -110,6 +110,7 @@ def test_accounting_output_cost_and_tier_split_remain_exact():
            'cache_write_tokens': 7, 'prompt_tokens_details': {'cache_write_tokens': 0},
            'cache_creation': {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 4}}
     extracted, cost, final = usage_from_response({'usage': copy.deepcopy(raw)})
-    assert extracted == {**raw, 'cached_tokens': None, 'cache_write_tokens': 0,
-                         'cache_write_tokens_by_ttl': {'1h': 4}}
+    assert {k: v for k, v in extracted.items() if k != '_reported_token_usage'} == {
+        **raw, 'cached_tokens': None, 'cache_write_tokens': 0,
+        'cache_write_tokens_by_ttl': {'1h': 4}}
     assert cost == .25 and final is True

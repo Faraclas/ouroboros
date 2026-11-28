@@ -26,13 +26,17 @@ from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Set
 
 from ouroboros.anthropic_native_custody import is_replayed_native_content
+from ouroboros._usage_response import _plain, processing_refusal_reason, provider_failure_payload, refusal_conflicts
 from ouroboros.llm_observability import physical_activity_scoped
 from ouroboros.context_budget import (
     CONTEXT_OVERFLOW_CODES, HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, context_overflow_message,
 )
 from ouroboros.request_wire_contract import physical_candidate_bytes as _canonical_candidate_bytes
 from ouroboros.request_wire_recovery import _wire_rejection, prepare_wire_payload_for_send
-from ouroboros.transport_custody import ProviderNotDispatched, is_loopback_base_url
+from ouroboros.transport_custody import (
+    ProcessingNotStarted, ProviderNotDispatched, is_loopback_base_url,
+    is_processing_refusal, provider_reported_cost_only,
+)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
@@ -397,63 +401,42 @@ def processing_contract_headers(target: Dict[str, Any], payload: Dict[str, Any])
     return headers
 
 
-class ProcessingNotStarted(ProviderNotDispatched):
-    """A provider-owned processing refusal proving this generation never began."""
-
-    def __init__(self, error: BaseException, *, reason: str):
-        super().__init__(str(error))
-        self.processing_reason = reason
-        for name in ("body", "code", "type", "status_code", "response"):
-            if hasattr(error, name):
-                setattr(self, name, getattr(error, name))
-
-
 def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
                        error: BaseException) -> BaseException:
-    """Normalize only a documented native refusal; socket/stream errors stay unknown.
-
-    Dedicated Flex resource refusal and unsupported request fields precede
-    generation. Generic quota, overload, timeout and stream failures do not.
-    """
-    if getattr(error, "stream_incomplete", False) or isinstance(error, ProviderNotDispatched):
+    """Only an uncontradicted native refusal proves generation never started."""
+    if isinstance(error, (ProcessingNotStarted, ProviderNotDispatched)):
         return error
-    if (target.get("processing_preference") not in {"fast", "economy"}
-            or target.get("processing_native_origin") != "preference"):
+    mode = submitted_processing_mode(target, payload)
+    if mode not in {"priority", "fast", "flex"}:
         return error
     response = getattr(error, "response", None)
     status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
-    body = getattr(error, "body", None)
-    if body is None and response is not None and callable(getattr(response, "json", None)):
-        try:
-            body = response.json()
-        except (ValueError, TypeError):
-            return error
-    native_error = body.get("error", body) if isinstance(body, dict) else None
-    if not isinstance(native_error, dict):
-        return error
-    provider, mode = target.get("provider"), submitted_processing_mode(target, payload)
-    reason = ""
-    if (provider == "anthropic" and mode == "fast" and status == 429
-            and native_error.get("type") == "rate_limit_error"):
-        reason = "capacity"
-    elif provider in {"openai", "openrouter"} and mode in {"priority", "fast", "flex"}:
-        if mode == "flex" and status in {400, 429, 503} and native_error.get("code") in {
-            "resource_unavailable", "unsupported_service_tier",
-        }:
-            reason = "capacity"
-        elif (status == 400 and native_error.get("code") == "unsupported_parameter"
-              and native_error.get("param") == "service_tier"):
-            reason = "unsupported"
+    body = provider_failure_payload(error)
+    reason = processing_refusal_reason(target.get("provider"), mode, status, body)
+    if not reason and response is not None and getattr(error, "body", None) is not None:
+        reason = processing_refusal_reason(target.get("provider"), mode, status, _plain(response))
+    if not reason and status == 200 and getattr(error, "stream_prior_usage", None) is not None:
+        # A Chat SSE body may carry the same typed error and separate status as JSON.
+        # Read it for billing; an SSE terminal is not proof of pre-generation rejection.
+        native_error = body.get("error") if isinstance(body, dict) else None
+        body_status = native_error.get("status_code") if isinstance(native_error, dict) else None
+        if type(body_status) is int:
+            reason = processing_refusal_reason(target.get("provider"), mode, body_status, body)
+            if reason:
+                error.status_code = body_status
     if reason:
+        if refusal_conflicts(error):
+            error.processing_refusal_conflict = True
+            return error
         normalized = ProcessingNotStarted(error, reason=reason)
-        normalized.body = copy.deepcopy(body)
+        normalized.body = copy.deepcopy(getattr(error, "body", None) or body)
         return normalized
     return error
 
 
 def reasoning_strip_retry_allowed(exc: BaseException) -> bool:
     """An unbound or transcript-bound 400 may omit replay; other fields may not."""
-    if getattr(exc, "stream_incomplete", False) or isinstance(exc, ProcessingNotStarted):
+    if getattr(exc, "stream_incomplete", False) or is_processing_refusal(exc):
         return False
     if _is_structured_context_overflow_exception(exc) or _is_provider_policy_refusal(exc):
         return False
@@ -606,6 +589,7 @@ def _attempt_request(
         context_window_tokens_exact=measured.get("context_window"),
         processing_preference=str(target.get("processing_preference") or ""),
         submitted_processing_mode=submitted_processing_mode(target, payload),
+        provider_reported_cost_only=provider_reported_cost_only(target),
         processing_basis=copy.deepcopy(target.get("processing_basis")),
         effort=effort_request_facts(target, payload),
         provider_receipt_binding=binding_for_target(target),

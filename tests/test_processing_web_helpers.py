@@ -91,7 +91,8 @@ def test_anthropic_search_refusal_reprices_same_native_body_as_standard(helpers,
     assert "fast-mode-2026-02-01" in state.clients[0]["default_headers"]["anthropic-beta"]
     rows = ledger(root)
     finals = list({row["attempt_id"]: row for row in rows}.values())
-    assert [row["state"] for row in finals] == ["released", "settled"]
+    assert [row["state"] for row in finals] == ["settled", "settled"]
+    assert (finals[0]["settle_reason"], finals[0]["cost_usd"], finals[0]["cost_final"]) == ("processing_not_started", None, False)
     # each attempt's current row keeps the reservation bound it was admitted with
     assert [row["reservation_upper_bound_usd"] for row in finals] == [0.01, 0.04]
     assert [mode for mode, _hash in priced] == ["fast", "standard"]
@@ -127,8 +128,9 @@ def test_standard_search_gets_its_own_budget_admission(helpers, monkeypatch):
         with pytest.raises(ua.BudgetExceeded):
             llm.anthropic_web_search_server_tool(api_key="test", model="model", query="query")
     assert len(state.sent) == 1
-    finals = {row["attempt_id"]: row for row in ledger(root)}.values()
-    assert [(row["task_id"], row["state"]) for row in finals] == [("helper", "released"), ("sibling", "settled")]
+    finals = list({row["attempt_id"]: row for row in ledger(root)}.values())
+    assert [(row["task_id"], row["state"]) for row in finals] == [("helper", "settled"), ("sibling", "settled")]
+    assert (finals[0]["settle_reason"], finals[0]["cost_usd"], finals[0]["cost_final"]) == ("processing_not_started", None, False)
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openrouter"])

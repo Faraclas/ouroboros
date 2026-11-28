@@ -2,6 +2,8 @@
 import queue
 import types
 
+import pytest
+
 from ouroboros.tools.owner_delivery import deliver_owner_event
 
 
@@ -192,6 +194,39 @@ class TestFinalAnswerSelection:
         assert deliver_final_message_live(q, buffer, "t1") is True
         assert len(q.items) == 1
         assert q.items[0]["text"] == "the final answer"
+
+
+    @pytest.mark.parametrize("name, label", [("report-雪.txt", "report-雪.txt"),
+                                              ("report-\udcff.txt", r'"report-\udcff.txt"')], ids=["utf8", "byte-name"])
+    def test_local_document_acceptance_retains_bytes_and_renders_name(self, tmp_path, name, label):
+        import errno
+        import os
+
+        from ouroboros.gateway.files import resolve_task_file_reference
+        from ouroboros.tools.core_artifacts import _send_file
+
+        if "\udcff" in name and os.name != "posix":
+            pytest.skip("POSIX byte filename")
+        q = _Queue()
+        ctx = types.SimpleNamespace(
+            current_chat_id=1, task_id="t-live-doc", drive_root=tmp_path / "drive",
+            pending_events=[], event_queue=q, task_metadata={}, _owner_message_sent=False,
+        )
+        doc, data = tmp_path / name, b"A readable document.\n"
+        try:
+            doc.write_bytes(data)
+        except OSError as exc:
+            if "\udcff" in name and exc.errno in {errno.EILSEQ, errno.EINVAL}:
+                pytest.skip("fixture filesystem does not create non-UTF-8 names")
+            raise
+        caption = r"Exact caption: \udcff."
+        text = _send_file(ctx, file_path=str(doc), caption=caption)
+        text.encode("utf-8")
+        assert text == f"OK: file '{label}' accepted for delivery to owner chat."
+        [event] = q.items
+        assert ctx._owner_message_sent and not ctx.pending_events
+        assert event["filename"] == name and event["caption"] == caption
+        assert resolve_task_file_reference(ctx.drive_root, ctx.task_id, event["file_ref"]).read_bytes() == data
 
 
 class TestSupervisorPhotoChatZero:

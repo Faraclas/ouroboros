@@ -224,7 +224,8 @@ def test_typed_no_start_reprices_standard_without_changing_custom_tools(transpor
     assert reservations[0][1] != reservations[1][1]
     rows = ledger_rows(root)
     finals = list({row["attempt_id"]: row for row in rows}.values())
-    assert [row["state"] for row in finals] == ["released", "settled"]
+    assert [row["state"] for row in finals] == ["settled", "settled"]
+    assert (finals[0]["settle_reason"], finals[0]["cost_usd"], finals[0]["cost_final"]) == ("processing_not_started", None, False)
     assert [row["reservation_upper_bound_usd"] for row in finals] == [0.01, 0.04]
     assert not (root / "state/request_wire_compatibility.json").exists()
     assert payload["service_tier"] == "flex"
@@ -254,27 +255,43 @@ def test_unknown_or_unqualified_failure_never_falls_back(transport, error_kind):
     assert rows[-1]["state"] == "unresolved"
 
 
-def test_anthropic_fast_rate_refusal_releases_then_sends_standard(transport, monkeypatch):
+@pytest.mark.parametrize("charged", [False, True])
+def test_anthropic_fast_rate_refusal_settles_then_sends_standard(transport, monkeypatch, charged):
+    import requests
+
     root, client, sent = transport
-    success = __import__("requests").post
+    success = requests.post
 
     def post(url, **kwargs):
         if not sent:
             sent.append({"payload": copy.deepcopy(kwargs["json"]), "headers": kwargs["headers"]})
             body = {"error": {"type": "rate_limit_error", "message": "Fast rate limit"}}
+            if charged:
+                body["usage"] = {"cost": 0.125}
             return SimpleNamespace(status_code=429, text=json.dumps(body), reason="Too Many Requests",
                                    url=url, json=lambda: body)
         return success(url, **kwargs)
 
     monkeypatch.setattr("requests.post", post)
-    message, _usage = client.chat([{"role": "user", "content": "same input"}],
-                                  "anthropic::test-model", processing_preference="fast")
+    def call():
+        return client.chat([{"role": "user", "content": "same input"}],
+                           "anthropic::test-model", processing_preference="fast")
+
+    if charged:
+        with pytest.raises(requests.HTTPError):
+            call()
+        assert [entry["payload"]["speed"] for entry in sent] == ["fast"]
+        [row] = ledger_rows(root)
+        assert (row["state"], row["cost_usd"]) == ("settled", 0.125)
+        return
+    message, _usage = call()
     assert message["content"] == "ok"
     assert [entry["payload"]["speed"] for entry in sent] == ["fast", "standard"]
     assert "fast-mode-2026-02-01" in sent[0]["headers"].get("anthropic-beta", "")
     assert "fast-mode-2026-02-01" not in sent[1]["headers"].get("anthropic-beta", "")
     rows = ledger_rows(root)
-    assert [row["state"] for row in {r["attempt_id"]: r for r in rows}.values()] == ["released", "settled"]
+    assert [row["state"] for row in rows] == ["settled", "settled"]
+    assert rows[0]["settle_reason"] == "processing_not_started"
 
 
 def _known_sibling_charge_before_the_retry(monkeypatch, root, task_id, first_mode):
@@ -317,7 +334,7 @@ def test_standard_retry_is_refused_when_known_spend_reached_the_budget(transport
             client._create_chat_completion_with_retries(create, payload, target)
     assert len(calls) == 1
     finals = {row["attempt_id"]: row for row in ledger_rows(root)}.values()
-    assert [(row["task_id"], row["state"]) for row in finals] == [("processing", "released"), ("sibling", "settled")]
+    assert [(row["task_id"], row["state"]) for row in finals] == [("processing", "settled"), ("sibling", "settled")]
 
 
 @pytest.mark.parametrize("provider,expected", [("openrouter", "default"), ("anthropic", "standard")])
@@ -371,7 +388,7 @@ def test_explicit_native_option_is_not_downgraded_by_preference_fallback(transpo
         candidate = _finalized_physical_candidate(target, payload, "messages" if provider == "anthropic" else "chat.completions")
         request = _attempt_request(target, candidate)
         error = ProcessingNotStarted(RuntimeError("typed no-start fixture"), reason="capacity")
-        error.physical_attempt_capture = SimpleNamespace(state="released", candidate_raw_sha256=physical_candidate_sha256(candidate))
+        error.physical_attempt_capture = SimpleNamespace(state="settled", candidate_raw_sha256=physical_candidate_sha256(candidate))
         assert plan_next_wire_retry(candidate, error=error, target=target) is None
         assert request.submitted_processing_mode == native
 
@@ -387,3 +404,163 @@ def test_foreign_capture_never_supplies_submitted_mode_to_display(transport):
     assert usage["processing"]["requested"] == "fast"
     assert usage["processing"]["submittedNative"] is None
     assert usage["processing"]["observed"] == "standard"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("prior", "terminal", "cost"), [
+    pytest.param([{"usage": {"cost": 0.25}}], {"usage": {"cost": 0.125}}, None, id="terminal-total-below-prior"),
+    pytest.param([{"usage": {"is_byok": True, "cost": 0.25}}], {"usage": {"cost": 0.25}}, None, id="unlabelled-gateway-is-not-a-total"),
+    pytest.param([{"usage": {"is_byok": True, "cost": 0.125, "cost_details": {"upstream_inference_cost": 0.25}}}],
+                 {"usage": {"cost": 0.375, "completion_tokens": 2}}, 0.375, id="corroborated-wallet-total"),
+    pytest.param([{"usage": {"is_byok": True, "cost": 0.25}}],
+                 {"usage": {"is_byok": True, "cost_details": {"upstream_inference_cost": 0.25}, "total_cost": 0.375}},
+                 None, id="terminal-total-below-labelled-wallets"),
+])
+def test_chat_sse_tier_refusal_reads_prior_reports_before_settlement(transport, monkeypatch, asynchronous, prior, terminal, cost):
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.observability import read_blob_ref
+    from tests.test_openrouter_transport_evidence import Wire
+
+    root, client, sent = transport
+    error_body = {**terminal, "error": {"status_code": 400, "code": "unsupported_value", "param": "service_tier"}}
+
+    def frame(body):
+        return ("data: " + json.dumps(body) + "\n\n").encode()
+
+    def create(**candidate):
+        sent.append(candidate)
+        assert len(sent) == 1
+        return Wire([frame(body) for body in (*prior, error_body)])
+
+    async def create_async(**candidate):
+        return create(**candidate)
+
+    monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(client, "_get_async_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
+    kwargs = dict(messages=[{"role": "user", "content": "once"}], model="openrouter::same-model",
+                  stream=True, processing_preference="fast")
+
+    with pytest.raises(ProviderStreamError) as failed:
+        asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    assert failed.value.processing_refusal_conflict
+    assert [p["service_tier"] for p in sent] == ["priority"]
+    [first] = ledger_rows(root)
+    assert (first["state"], first.get("cost_usd"), bool(first.get("cost_final"))) == (
+        "settled" if cost is not None else "unresolved", cost, cost is not None)
+    retained = read_blob_ref(root, first["physical_failure"]["evidence_ref"])
+    assert retained["body"] == error_body
+    assert retained["stream_prior_usage"] == [body for body in prior if "choices" not in body]
+    assert retained["stream_receipt"]["complete"] is False
+    if cost == 0.375:
+        assert first["cost_basis"] == "byok_gateway_plus_upstream" and first["completion_tokens"] == 2
+
+
+@pytest.mark.parametrize(("explicit_error", "prior_cost", "terminal_total", "expected"), [
+    (True, 0.0, None, None), (True, 0.125, None, 0.125),
+    (False, 0.0, None, None), (True, 0.0, 0.0, 0.0),
+    pytest.param(True, 0.125, 0.25, 0.25, id="higher-terminal-total"),
+    pytest.param(True, 0.25, 0.125, None, id="terminal-total-below-prior"),
+    pytest.param(False, 0.125, None, 0.125, id="transport-close-keeps-prior-bill"),
+])
+def test_chat_sse_failure_does_not_revive_rejected_zero(
+        transport, monkeypatch, explicit_error, prior_cost, terminal_total, expected):
+    from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError
+    from tests.test_openrouter_transport_evidence import Wire
+
+    root, client, sent = transport
+
+    def create(**candidate):
+        sent.append(candidate)
+        frames = [{"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+                  {"usage": {"cost": prior_cost, "prompt_tokens": 0, "completion_tokens": 0}, "choices": []}]
+        if explicit_error:
+            frames.append({"error": {"code": 502, "message": "failed"}})
+            if terminal_total is not None:
+                frames[-1]["total_cost_usd"] = terminal_total
+        return Wire([("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames])
+
+    monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    with pytest.raises(ProviderStreamError if explicit_error else IncompleteProviderStream):
+        client.chat([{"role": "user", "content": "once"}], "openrouter::same-model", stream=True)
+    assert len(sent) == 1
+    [row] = ledger_rows(root)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "unresolved" if expected is None else "settled", expected, expected is not None)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_returned_error_finish_never_retries_partial_chat_or_projects_final_zero(transport, monkeypatch, asynchronous):
+    root, client, sent = transport
+    body = {"error": {"code": 502, "message": "temporary upstream failure"},
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0},
+            "choices": [{"finish_reason": "error", "message": {"role": "assistant", "content": "partial"}}]}
+
+    def create(**candidate):
+        sent.append(candidate)
+        assert len(sent) == 1
+        return SimpleNamespace(model_dump=lambda: copy.deepcopy(body))
+
+    async def create_async(**candidate):
+        return create(**candidate)
+
+    monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(client, "_get_async_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
+    args = ([{"role": "user", "content": "once"}], "openrouter::same-model")
+    kwargs = {"stream": False, "processing_preference": "standard"}
+    msg, usage = asyncio.run(client.chat_async(*args, **kwargs)) if asynchronous else client.chat(*args, **kwargs)
+    assert len(sent) == 1 and usage["response_finish_reason"] == "error"
+    assert msg["content"] == "partial"
+    assert usage.get("provider_error") and (usage["cost"], usage["cost_final"]) == (None, False)
+    [attempt] = ledger_rows(root)
+    assert (attempt.get("cost_usd"), bool(attempt.get("cost_final"))) == (None, False)
+
+
+@pytest.mark.parametrize(("frames", "raised", "expected"), [
+    pytest.param([{"total_cost_usd": 0},
+                  {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+                  {"error": {"code": 502}}], "ProviderStreamError", None, id="midstream-zero"),
+    pytest.param([{"usage": {"cost": 0.125}},
+                  {"choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": "error"}],
+                   "total_cost_usd": 0.25}], "ProviderStreamError", 0.25, id="choice-ends-with-price"),
+    pytest.param([{"total_cost_usd": 0.25}], "IncompleteProviderStream", 0.25, id="eof-after-price-only"),
+])
+def test_r3_stream_prices_follow_wire(transport, monkeypatch, frames, raised, expected):
+    from ouroboros import llm_stream
+    from tests.test_openrouter_transport_evidence import Wire
+
+    root, client, sent = transport
+
+    def create(**candidate):
+        sent.append(candidate)
+        return Wire([("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames])
+
+    monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    with pytest.raises(getattr(llm_stream, raised)):
+        client.chat([{"role": "user", "content": "once"}], "openrouter::same-model", stream=True)
+    assert len(sent) == 1
+    [row] = ledger_rows(root)
+    assert (row.get("cost_usd"), bool(row.get("cost_final"))) == (expected, expected is not None)
+
+
+def test_r3_chat_error_finish_without_error_object_is_not_free(transport, monkeypatch):
+    root, client, sent = transport
+    body = {"usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0},
+            "choices": [{"finish_reason": "error", "message": {"role": "assistant", "content": "partial"}}]}
+
+    def create(**candidate):
+        sent.append(candidate)
+        return SimpleNamespace(model_dump=lambda: copy.deepcopy(body))
+
+    monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    _msg, usage = client.chat([{"role": "user", "content": "once"}], "openrouter::same-model")
+    assert len(sent) == 1
+    [row] = ledger_rows(root)
+    assert (row.get("cost_usd"), bool(row.get("cost_final"))) == (None, False)
+    assert (usage["cost"], usage["cost_final"]) == (None, False)

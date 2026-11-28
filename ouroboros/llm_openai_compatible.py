@@ -43,7 +43,7 @@ from ouroboros.utils import sanitize_tool_result_for_log
 from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     observed_processing_mode, reported_cache_read_tokens, reported_cache_write_tokens,
-    retain_reported_cache_tokens, reported_price,
+    retain_reported_cache_tokens, response_reported_price,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY
 
@@ -585,7 +585,10 @@ class _OpenAICompatibleLaneMixin:
         if isinstance(projection, dict):
             usage["http_projection"] = copy.deepcopy(projection)
         # What the reply consumed (a BYOK reply: gateway charge + provider-billed share).
-        usage["cost"], cost_invalid, cost_basis = reported_price(usage, resp_dict.get("total_cost_usd"))
+        cost, cost_invalid, cost_basis = response_reported_price(
+            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
+        usage["cost"] = cost
+        usage.pop("cost_estimated", None)  # Only the host's estimator below sets this flag.
         usage.pop("cost_invalid", None)  # Host fact, never a provider usage extension.
         if cost_invalid:
             usage["cost_invalid"] = True
@@ -859,10 +862,12 @@ def openrouter_web_search_server_tool(
 
     from ouroboros.net_transport import web_search_openai_client
     from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
     target = {"provider": "openrouter", "usage_model": model, "resolved_model": model,
+              "base_url": OPENROUTER_BASE_URL,
               "processing_preference": resolve_processing_preference("websearch", override=processing_preference)}
 
     client = web_search_openai_client(
@@ -885,4 +890,4 @@ def openrouter_web_search_server_tool(
     apply_processing_preference(target, payload)
     scope = replace(accounting_scope or current_usage_scope() or UsageScope(), source="web_search.openrouter")
     with usage_scope(scope):
-        return _recovery(client.chat.completions.create, payload, target)
+        return _recovery(client.chat.completions.create, payload, target, search_server_tool=True)
