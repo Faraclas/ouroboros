@@ -45,7 +45,7 @@ def _address(ctx: ToolContext, topic: str, scope: str = "") -> knowledge_store.K
 
 
 def _source_view(note: knowledge_store.KnowledgeNote, start_char: int | None = None,
-                 end_char: int | None = None) -> tuple[str, dict]:
+                 end_char: int | None = None, shelves: tuple = ()) -> tuple[str, dict]:
     """One exact character range of the note; a bound that asks for nothing is not an error.
 
     A missing bound is the note's own edge, ``(0, 0)`` selects nothing and reads the
@@ -78,6 +78,26 @@ def _source_view(note: knowledge_store.KnowledgeNote, start_char: int | None = N
         header += "[Metadata unavailable; the complete original Markdown follows.]\n"
     if note.archive_error:
         header += f"[Archive metadata invalid; kept active: {note.archive_error}.]\n"
+    if shelves and not start_char:  # link facts once, on a read from the note's start, not on every range page
+        links = {}
+        try:
+            outgoing = knowledge_store.knowledge_links(note)
+        except (ValueError, OSError) as exc:
+            links["unavailable"] = type(exc).__name__
+            outgoing = ()
+        for link in outgoing:
+            status = link["status"]
+            if status == "external":
+                links[status] = links.get(status, 0) + 1
+            else:
+                target = link.get("address", note.address.as_dict() if status == "same_source" else {})
+                links.setdefault(status, []).append(
+                    {key: target[key] for key in ("scope", "topic")} if target else link["target"])
+        if links:
+            header += "[Knowledge links] " + json.dumps(links, ensure_ascii=False) + "\n"
+        backlinks = knowledge_store.knowledge_backlinks(note, shelves)
+        if backlinks:
+            header += "[Knowledge backlinks (readable shelves now)] " + json.dumps(backlinks, ensure_ascii=False) + "\n"
     header += "\n"
     return header + body, {
         "knowledge_source": ref, "knowledge_body_start": len(header),
@@ -91,7 +111,11 @@ def _knowledge_read(ctx: ToolContext, topic: str, scope: str = "",
         sanitized = _sanitize_topic(topic)
         address = _address(ctx, sanitized, scope)
         note = knowledge_store.read_knowledge_note(address)
-        text, meta = _source_view(note, start_char, end_char)
+        shelves = (address,
+                   knowledge_store.resolve_knowledge_address(address.canonical_root, sanitized, "global"),
+                   knowledge_store.resolve_knowledge_address(address.canonical_root, sanitized,
+                                                             project_id=str(placed_project_id(ctx) or "")))
+        text, meta = _source_view(note, start_char, end_char, shelves=shelves)
     except ValueError as exc:
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}",
