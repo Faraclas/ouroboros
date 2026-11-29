@@ -2302,6 +2302,8 @@ fade dims a card where the list cuts it.
   installation; when two windows arrange at once the last change wins. A
   width that failed to save stays on screen and says so under the list until
   a later width change saves it; nothing retries on its own.
+- **Beautiful Context.** One neutral button stands after the cards and the board's save note and
+  opens its frame in place below itself; the frame follows the card palette.
 
 ## 6. Account group / row anatomy
 

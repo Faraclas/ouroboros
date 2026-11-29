@@ -4,8 +4,8 @@ This data record is independent of the usage ledger and of context assembly.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, Optional
+from dataclasses import InitVar, dataclass
+from typing import Literal, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -27,3 +27,13 @@ class PhysicalAttemptContext:
     window_witness_bound: bool = False
     window_observation_fp: str = ""  # Main account scope, separate from capability/density route_fp
     target_input_tokens: Optional[int] = None  # additive: absent historical rows keep their total-target meaning
+    # The capture's prompt-file witness (``ContextCore.base_prompt_source``), unverified until the send seam matches
+    # it against the leading system content (``model_send_seal``). Carried beside the record, never in it: it is no
+    # field, so no ``asdict`` of a ledger row, receipt, capture or checkpoint holds it; ``replace`` keeps it.
+    base_prompt_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
+
+    def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]]) -> None:
+        # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
+        # reads the class's None back (it reads every InitVar with ``getattr``).
+        if base_prompt_source is not None:
+            object.__setattr__(self, "base_prompt_source", tuple(base_prompt_source))

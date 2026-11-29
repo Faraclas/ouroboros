@@ -328,6 +328,8 @@ class ContextCore:
     supplementary_messages_json: str = "[]"
     # The connections map (``tool_connections.connection_views``): the Low/Max text, then the Nano text.
     connections: Tuple[str, str] = ("", "")
+    # Repo-relative path, raw digest, normalized character count and digest.
+    base_prompt_source: Optional[Tuple[str, str, int, str]] = None
 
 
 def _render_context_system_content(
@@ -1042,7 +1044,7 @@ def build_context_fit_plan(
     )
 
 
-def _physical_context_for_fit(disposition: Any) -> PhysicalAttemptContext:
+def _physical_context_for_fit(disposition: Any, plan: Any = None) -> PhysicalAttemptContext:
     from ouroboros.usage_accounting import PhysicalAttemptContext
 
     measurement = disposition.measurement
@@ -1062,4 +1064,5 @@ def _physical_context_for_fit(disposition: Any) -> PhysicalAttemptContext:
         response_reserve_tokens=measurement.response_reserve_tokens,
         window_witness_bound=getattr(measurement, "window_witness_bound", False),
         window_observation_fp=measurement.window_observation_fp,
+        base_prompt_source=getattr(getattr(plan, "core", None), "base_prompt_source", None),
     )

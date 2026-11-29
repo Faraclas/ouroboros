@@ -8,6 +8,7 @@ import {
 } from './widget_job.js';
 import { getPath } from './widget_chart.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
+import { bindContextReport } from './context_report_host.js';
 import { mountModuleWidget, mountRouteIframeWidget } from './widget_module.js';
 import {
     planWidgetListPatch, requestWidgetCards, requestWidgetListPayload, widgetKey,
@@ -56,6 +57,10 @@ function pageTemplate() {
                 <div id="widgets-list-error" class="skills-load-error" hidden><span data-widget-list-error></span> <button type="button" class="btn btn-default btn-sm" data-widget-list-retry>Retry</button></div>
                 <div id="widgets-list" class="widgets-list"></div>
                 <div class="widgets-arrange-status ui-status" data-tone="neutral" data-widget-arrange-status role="status" aria-live="polite"></div>
+                <div class="widgets-context-tools">
+                    <button type="button" class="btn btn-default" data-context-report aria-expanded="false" aria-controls="widgets-context-report">Beautiful Context</button>
+                    <section id="widgets-context-report" class="ui-card widgets-context-report" data-context-report-mount hidden></section>
+                </div>
             </div>
         </section>
     `;
@@ -843,6 +848,8 @@ export function initWidgets(ctx = {}) {
     const page = document.createElement('div');
     page.innerHTML = pageTemplate();
     document.getElementById('content').appendChild(page.firstElementChild);
+    const closeReport = bindContextReport(document.querySelector('[data-context-report]'),
+        document.querySelector('[data-context-report-mount]'));
     const list = document.getElementById('widgets-list');
     const listError = document.getElementById('widgets-list-error');
     const retryButton = listError.querySelector('[data-widget-list-retry]');
@@ -1148,6 +1155,7 @@ export function initWidgets(ctx = {}) {
 
     const cardMenus = bindWidgetCardMenus(list, setWidgetStartMode, widths, removeKeptCard);
     window.addEventListener('pagehide', (event) => {
+        closeReport();
         listRequests.abortAll();
         if (!event.persisted) { cardMenus.destroy(); widths.dispose(); }
     });
@@ -1165,6 +1173,7 @@ export function initWidgets(ctx = {}) {
         if (event.detail?.page === 'widgets') {
             render();
         } else {
+            closeReport();
             cardMenus.close();
             // Leaving Widgets cancels ITS sync; once hidden, an unrelated page change
             // must not cancel a skill-disable retention check (its kept frame would run on).

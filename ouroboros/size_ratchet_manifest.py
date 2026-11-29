@@ -94,6 +94,8 @@ BAND_BASELINE_PATHS = (
 
 BAND_PATHS = {
     "ouroboros/context_fit.py": "Route sizing owns binding-scoped manual windows; room routing extends that responsibility without splitting its fit flow.",
+    "tests/test_model_send_seal.py": "Entered the 1001-1500 band (#3763): context_attempt_reader CLI, report, and gap coverage share the seal/pack fixtures in _context_reports.py with the seal suite.",
+    "tests/test_widgets_ui_browser.py": "Entered the 1001-1500 band (#3763): Playwright Beautiful Context widget journey joins the existing Widgets browser suite.",
     "devtools/benchmarks/cybergym/cybergym_executor.py": "Executor assembly after docker/lifecycle/wire splits (ratchet heal); shrink next touch.",
     "devtools/benchmarks/cybergym/cybergym_lifecycle.py": "Run/settle lifecycle layer of the executor split: one accounting seam.",
     "devtools/benchmarks/cybergym/cybergym_protocol.py": "Stateless protocol layer of the adapter split: constants, validators, provenance.",

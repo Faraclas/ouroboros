@@ -346,6 +346,7 @@ def read_blob_ref(
     max_bytes: int | None = None,
     raw_bytes: bool = False,
     admit: Callable[[pathlib.Path], None] | None = None,
+    task_id: str = "",
 ) -> Any:
     """Read and verify one content-addressed blob below this drive root (loose, else its
     evidence pack; retained child roots the ref names are tried the same way). Only a bounded
@@ -356,7 +357,7 @@ def read_blob_ref(
     _sha256, kind, size = blob_ref_fields(ref)
     if size < 0 and max_bytes is None:
         raise ValueError("observability blob ref has no valid size")
-    raw = blob_bytes(drive_root, ref, expected_kind=expected_kind, max_bytes=max_bytes, admit=admit)
+    raw = blob_bytes(drive_root, ref, expected_kind=expected_kind, max_bytes=max_bytes, admit=admit, task_id=task_id)
     if raw_bytes:
         return raw
     return json.loads(raw.decode("utf-8")) if kind == "json" else raw.decode("utf-8", errors="replace")
@@ -425,7 +426,8 @@ def read_call_manifest_ref(
     admit: Callable[[pathlib.Path], None] | None = None,
     max_bytes: int | None = None,
     call_types: Tuple[str, ...] | None = None,
-) -> dict:
+    with_raw: bool = False,
+) -> Any:
     """Read one exact task/call manifest, including a retired store alias.
 
     Existing callers retain the historical unbounded/no-admission default.
@@ -495,7 +497,7 @@ def read_call_manifest_ref(
         raise ValueError("observability call manifest task/call identity mismatch")
     if call_types is not None and str(manifest.get("call_type") or "") not in frozenset(call_types):
         raise ValueError("observability call manifest family mismatch")
-    return manifest
+    return (raw, manifest) if with_raw else manifest
 
 
 class ObservabilityPromotionSourceError(ValueError):

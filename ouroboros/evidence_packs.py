@@ -19,7 +19,7 @@ from ouroboros import store
 from ouroboros.utils import _atomic_overwrite, atomic_write_json, replace_atomic, utc_now_iso, write_bytes_atomic
 
 PACKS_REL = pathlib.Path("observability/packs")
-INDEX_NAME = "index.sqlite"
+INDEX_NAME = "index.sqlite"; DAMAGED_MARK = ".index.sqlite.damaged"
 INDEX_LOCK_NAME = "packs_index.lock"  # the name lock under state/ around every index access
 PUBLICATION_LOCK_NAME = "packs_publication.lock"  # manifest publication vs reference census + unlink
 PUBLICATIONS_NAME = ".publications"  # pass-local refs appended before manifest publication, under the same lock
@@ -67,6 +67,11 @@ class EvidenceCorrupt(ValueError):
 
 class SidecarCorrupt(OSError):
     """Unreadable pack authority; restore and its preflight must refuse."""
+
+
+class EvidenceUnavailable(OSError):
+    def __init__(self, message: str, *, reason: str = "unavailable") -> None:
+        super().__init__(message); self.reason = str(reason)
 
 
 class PrunedByRetentionError(FileNotFoundError):
@@ -447,6 +452,10 @@ def _placements(root: pathlib.Path, *, sha256: str = "", kind: str = "", task_id
         return []  # a root without packs is left untouched (no cache, no lock file)
     if rel_path:
         return _task_handles(root, task_id, rel_path)
+    if task_id and (own := [(sp.with_name(pack_name(task_id, sc["generation"])), m) for sp, sc in list_sidecars(
+            root, errors=[], names=_task_sidecar_names(root, task_id)) if sc["task_id"] == task_id
+            for m in sc["members"] if m["sha256"] == sha256 and m["kind"] == kind]):
+        return own
     try:
         with open_index(root) as conn:
             rows = conn.execute(
@@ -735,7 +744,7 @@ def read_loose_gzip(path: pathlib.Path, max_bytes: Optional[int] = None) -> byte
 
 
 def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_bytes: Optional[int] = None,
-               admit: Optional[Callable[[pathlib.Path], None]] = None) -> bytes:
+               admit: Optional[Callable[[pathlib.Path], None]] = None, task_id: str = "") -> bytes:
     """Verified loose bytes, then every pack placement, then admissible retained roots.
 
     ``admit`` (optional) sees each loose or pack file before it is opened; what it
@@ -764,7 +773,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
             except (OSError, EOFError, zlib.error) as exc:
                 failure = exc  # retention repair distinguishes transient IO from damaged gzip
             try:
-                placements = _placements(candidate, sha256=sha256, kind=kind)
+                placements = _placements(candidate, sha256=sha256, kind=kind, task_id=task_id)
             except (OSError, EvidenceCorrupt) as exc:
                 failure = exc
                 continue
@@ -791,8 +800,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                 raise PrunedByRetentionError(f"pruned_by_retention: observability blob {sha256}.{kind}.gz", entry=entry)
         raise failure or FileNotFoundError(str(root / "observability" / "blobs" / f"{sha256}.{kind}.gz"))
     finally:
-        # The kept error's traceback holds this frame: kept past an exit, it is a cycle retaining the callers'
-        # frames and payloads until a GC pass. Every exit drops it; a raised error keeps its object and traceback.
+        # Drop the local error ref on exit so its traceback never retains caller frames/payloads until GC.
         failure = None
 
 
