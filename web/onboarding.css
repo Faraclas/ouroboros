@@ -64,6 +64,8 @@ textarea::placeholder {
 }
 
 .wizard-shell {
+  container-type: inline-size;
+  container-name: wizardshell;
   max-width: 1080px;
   width: 100%;
   flex: 1 0 auto;
@@ -770,7 +772,9 @@ textarea::placeholder {
   align-items: baseline;
   gap: var(--space-2);
 }
-.wizard-footer [hidden] { display: none; }
+.wizard-footer [hidden],
+#onboarding-access-retry[hidden],
+[data-collapse="api-access"] > summary .selection-badge[hidden] { display: none; }
 /* The Language block is the Settings control (settings_language.js) mounted here; the wizard loads neither
    style.css nor settings.css, so the three layout rules that block relies on there are stated for it. */
 .wizard-content [data-i18n-settings] [hidden] { display: none; }
@@ -1192,22 +1196,12 @@ textarea::placeholder {
     align-items: center;
   }
 
-  /* Title shrinks dropped with the one-off sizes they adjusted; hiding the
-     copy below reclaims far more height. */
+  /* A short or narrow window drops ornament only: the slogan, the rail's sub-labels and the rotation artwork
+     (its text stands beside it). The words a choice or a field is made by stay: a step's sentence, a card's
+     meaning, a field's note, and the footer's aside wherever it fits beside the buttons (the narrow rule
+     below). A taller step scrolls without shrinking the type (DESIGN.md §7). */
   .wizard-subtitle,
   .wizard-step-copy,
-  .step-copy,
-  .panel-card p,
-  .field-note,
-  .footer-copy {
-    display: none;
-  }
-
-  /* Agents step: the ARTWORK is what a short viewport drops, never the ladder.
-     Everything the diagram draws is stated in the text beside it, so hiding it
-     costs nothing and buys back ~180px. The login card's own sentences are
-     re-exempted from the blanket `.panel-card p` rule above: they are the live
-     sign-in instructions, not explanatory prose. */
   .agents-rotation-figure {
     display: none;
   }
@@ -1249,10 +1243,6 @@ textarea::placeholder {
     margin-top: 8px;
   }
 
-  .harness-login-card p {
-    display: block;
-  }
-
   .wizard-steps {
     gap: 8px;
   }
@@ -1285,6 +1275,13 @@ textarea::placeholder {
 
   .wizard-error {
     min-height: 16px;
+  }
+}
+
+/* A narrow window: keep the footer's actions without wrapping the supplemental aside. */
+@container wizardshell (max-width: 852px) {
+  .footer-copy {
+    display: none;
   }
 }
 

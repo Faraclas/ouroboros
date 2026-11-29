@@ -5,7 +5,8 @@ view; in every mode an unpinned MCP server's schemas load on demand, its tools n
 by the connections map). ``list_available_tools`` reports the task's current callable
 catalog in every context mode — whether a schema is already loaded is an attribute of
 a row, never its availability — and ``enable_tools`` loads permitted schemas that are
-not resident yet, a whole MCP server by ``mcp_<server>``. Neither grants a capability.
+not resident yet, a whole MCP server by ``mcp_<server>`` or a live skill by its name.
+Neither grants a capability.
 
 The loop binds both handlers to its resident schema list (``bind_resident_schemas``);
 without a loop, the module registry set by ``set_registry`` serves as the fallback.
@@ -13,6 +14,7 @@ without a loop, the module registry set by ``set_registry`` serves as the fallba
 
 from __future__ import annotations
 import logging
+import pathlib
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -168,37 +170,106 @@ def list_available_tools(
     return "\n".join(lines)
 
 
+def _skill_tools(registry: "ToolRegistry", name: str, *, adopt: bool) -> List[str]:
+    """Find the live tools of an exact extension namespace, else of a skill by name."""
+    from ouroboros.extension_loader import _lock, _tools, is_extension_live
+    from ouroboros.tools.registry_guards import _resource_allowed
+    from ouroboros.work_diagnostics import context_ref
+
+    ctx = getattr(registry, "_ctx", None)
+    if ctx is None or context_ref(ctx) or not _resource_allowed(ctx, "network"):
+        return []
+    # Match the capability root used by single-surface lookup and dispatch.
+    meta = getattr(ctx, "task_metadata", {})
+    root = pathlib.Path((meta.get("budget_drive_root") if isinstance(meta, dict) else "")
+                        or getattr(ctx, "budget_drive_root", "") or getattr(ctx, "drive_root", "")
+                        or ".").resolve(strict=False)
+    if adopt:
+        from ouroboros.config import get_skills_repo_path, load_settings
+        from ouroboros.extension_reconcile_queue import adopt_published_extension_generation
+
+        try:
+            adopt_published_extension_generation(root, load_settings, repo_path=get_skills_repo_path() or None)
+        except Exception:
+            log.debug("Published extension generation could not be adopted for skill discovery", exc_info=True)
+    with _lock:
+        rows = [(surface, str(tool.get("skill") or ""), str(tool.get("skills_repo_path") or "") or None)
+                for surface, tool in _tools.items()]
+    by_namespace, by_name, live = [], [], {}
+    for surface, skill, repo in rows:
+        namespace = tool_namespace(surface)
+        if not skill or name not in (skill, namespace):
+            continue
+        if (skill, repo) not in live:
+            try:
+                live[skill, repo] = is_extension_live(skill, root, repo_path=repo)
+            except Exception:
+                log.debug("Could not read liveness for skill %s", skill, exc_info=True)
+                live[skill, repo] = False
+        if live[skill, repo]:
+            (by_namespace if name == namespace else by_name).append(surface)
+    return sorted(by_namespace or by_name)
+
+
+def _is_tool_name(registry: "ToolRegistry", name: str) -> bool:
+    """A refusal for an exact tool name takes precedence over a same-named skill."""
+    from ouroboros.tools.registry_guards import _disabled_tools
+
+    return (tool_namespace(name) != BUILTIN_NAMESPACE or name in getattr(registry, "_entries", {})
+            or name in _disabled_tools(getattr(registry, "_ctx", None)))
+
+
 def _load_set(registry: "ToolRegistry", names: List[str]) -> tuple:
-    """Resolve names in request order; ``mcp_<server>`` stands for every tool of it this actor may call."""
+    """Resolve MCP servers, exact tools, then live skill families in request order.
+
+    Probe worker generation once for the families, and resolve each member through the
+    same registry policy as an individually requested tool. Count withheld members only.
+    """
     wanted: Dict[str, Dict[str, Any]] = {}
-    servers, hidden, not_found, visible = {}, [], [], None
+    groups, hidden, not_found, partial = {}, [], [], []
+    visible, adopted = None, False
     for name in names:
         if name.startswith("mcp_") and "__" not in name:
             visible = registry.schemas() if visible is None else visible
             members = sorted(schema["function"]["name"] for schema in visible
                              if tool_namespace(schema["function"]["name"]) == name)
-            servers[name] = members
-            for member in members:
-                wanted.setdefault(member, next(s for s in visible if s["function"]["name"] == member))
-            if not members:
-                not_found.append(name)
-            continue
+            if members:  # A callable MCP server wins, but an empty one can share a skill's name.
+                groups[name] = members
+                for member in members:
+                    wanted.setdefault(member, next(s for s in visible if s["function"]["name"] == member))
+                continue
         schema = registry.get_schema_by_name(name)
         if schema is not None:
             wanted.setdefault(name, schema)
-        elif reason := registry.policy_hidden_reason(name):  # F3 (2026-08-10 saga): policy-filtered is not a typo
+            continue
+        reason = registry.policy_hidden_reason(name)
+        if reason and _is_tool_name(registry, name):
+            hidden.append(f"{name} — {reason}")
+            continue
+        members = _skill_tools(registry, name, adopt=not adopted)
+        adopted = True
+        if members:
+            callable_members = groups[name] = []
+            for member in members:
+                if (schema := registry.get_schema_by_name(member)) is not None:
+                    callable_members.append(member)
+                    wanted.setdefault(member, schema)
+            if withheld := len(members) - len(callable_members):
+                (partial if callable_members else hidden).append(
+                    f"{name} — {withheld} of its {len(members)} tools are not callable in this task (names withheld)")
+        elif reason:
             hidden.append(f"{name} — {reason}")
         else:
             not_found.append(name)
-    return wanted, servers, hidden, not_found
+    return wanted, groups, hidden, not_found, partial
 
 
-def _named(names: List[str], servers: Dict[str, List[str]]) -> str:
-    """Names, a whole server as ``mcp_<server> (all N tools)``."""
+def _named(names: List[str], groups: Dict[str, List[str]]) -> str:
+    """Summarize a server or skill when all of its callable members are in these names."""
     rest, parts = list(names), []
-    for server, members in servers.items():
+    for group, members in groups.items():
         if members and set(members) <= set(rest):
-            parts.append(f"{server} (all {len(members)} tools)")
+            parts.append(f"{group} (all {len(members)} tools)")
             rest = [name for name in rest if name not in members]
     return ", ".join(parts + rest)
 
@@ -217,7 +288,7 @@ def enable_tools(
     if not names:
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text="No tools specified."))
-    wanted, servers, hidden, not_found = _load_set(registry, names)
+    wanted, groups, hidden, not_found, partial = _load_set(registry, names)
     parts, left_out, limit, unfit = [], (), None, False
     if resident is None:
         if wanted:
@@ -248,19 +319,22 @@ def enable_tools(
             unfit = not loaded
             if loaded:
                 parts.append(f"✅ Call schemas loaded (≈{tool_schema_tokens([wanted[n] for n in loaded])} tokens): "
-                             f"{_named(loaded, servers)}. The next request carries them; its leading tools unit "
+                             f"{_named(loaded, groups)}. The next request carries them; its leading tools unit "
                              "changes, so that send can lose the previous prefix cache.")
         if already := [name for name in wanted if name in present]:
-            parts.append("Already loaded: " + _named(already, servers))
+            parts.append("Already loaded: " + _named(already, groups))
         if left_out:
             parts.append(f"⚠️ This route carries at most {limit} tool schemas per request, so the next request "
                          f"leaves out: {', '.join(left_out)}. They stay callable; enable_tools loads them later.")
+    if partial:
+        parts.append("⚠️ Not loaded with the skill: " + "; ".join(partial))
     if hidden:
         parts.append("🚫 Hidden by policy (the tool exists but this task cannot use it): " + "; ".join(hidden))
     if not_found:
         pointer = (" list_available_tools shows the current callable names."
                    if "list_available_tools" in usable_selectors(registry) else "")
-        parts.append(f"❌ Not found: {', '.join(not_found)}.{pointer}")
+        parts.append(f"❌ Not found: {', '.join(not_found)}.{pointer} A skill's name loads its tools only while "
+                     "that skill is enabled and its extension is live.")
     text = "\n".join(parts)
     if not wanted:
         return _publish_tool_result(ctx, ToolResult(
@@ -333,7 +407,8 @@ def get_tools() -> List[ToolEntry]:
                 "name": "enable_tools",
                 "description": (
                     'Load call schemas for named tools this task may already call (comma-separated); '
-                    '"mcp_<server>" loads every tool of that server. Reports what the next request carries, '
+                    '"mcp_<server>" loads a whole server; a skill name or exact extension namespace loads '
+                    'that live skill\'s tools. Reports what the next request carries, '
                     'policy-hidden and unknown names; grants no permission.'
                 ),
                 "parameters": {
@@ -341,7 +416,8 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "tools": {
                             "type": "string",
-                            "description": "Comma-separated tool names, or mcp_<server> for a whole server",
+                            "description": ("Comma-separated tool names, mcp_<server> for a whole server, "
+                                            "or a skill name or extension namespace for its tools"),
                         }
                     },
                     "required": ["tools"],

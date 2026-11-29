@@ -532,6 +532,104 @@ def test_enable_tools_distinguishes_policy_hidden_from_missing(tmp_path):
     assert ws_registry.get_schema_by_name("commit_reviewed") is not None
 
 
+def test_enable_tools_loads_only_callable_skill_members(tmp_path, monkeypatch):
+    from ouroboros import extension_loader, extension_reconcile_queue, presence_authority, provider_models
+    from ouroboros.extension_surface_names import extension_surface_name
+    from ouroboros.tools import tool_discovery as td
+    from ouroboros.tools.registry import ToolRegistry
+
+    def register(skill, *shorts):
+        names = [extension_surface_name(skill, short) for short in shorts]
+        for name in names:
+            monkeypatch.setitem(extension_loader._tools, name, {
+                "name": name, "handler": lambda ctx: "ok", "description": f"{name} tool",
+                "schema": {"type": "object", "properties": {}}, "timeout_sec": 5, "skill": skill,
+            })
+        return names
+
+    names = register("test_desktop", "screenshot", "click", "key", "scroll")
+    namespace = td.tool_namespace(names[0])
+    [shadowed] = register(namespace, "probe")
+    [hidden_twin] = register("write_file", "probe")
+    register("read_file", "probe")
+    [mcp_twin] = register("mcp_fixture", "probe")
+    [dead] = register("dead_skill", "probe")
+    register("unreadable_skill", "probe")
+    live_checks, adoptions = [], []
+
+    def is_live(skill, *_args, **_kwargs):
+        live_checks.append(skill)
+        if skill == "unreadable_skill":
+            raise ValueError("bad review record")
+        return skill != "dead_skill"
+
+    monkeypatch.setattr(extension_loader, "is_extension_live", is_live)
+    monkeypatch.setattr(extension_reconcile_queue, "adopt_published_extension_generation",
+                        lambda root, *_args, **_kwargs: adoptions.append(root))
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx = registry._ctx
+    ctx.task_contract = {"disabled_tools": [names[-1], "write_file"]}
+    loaded = sorted(names[:-1])
+    resident, enabled = [], set()
+    out = td.enable_tools(registry, ctx, "test_desktop", resident, enabled)
+    assert [schema["function"]["name"] for schema in resident] == loaded and enabled == set(loaded)
+    assert "test_desktop (all 3 tools)" in out and "1 of its 4 tools are not callable" in out
+    assert names[-1] not in out and len(adoptions) == 1
+    assert live_checks.count("test_desktop") == 1 + len(loaded)  # one family check plus each allowed tool
+
+    repeated = td.enable_tools(registry, ctx, f"{namespace}, {names[0]}", resident, enabled)
+    assert "Already loaded: " in repeated and "Call schemas loaded" not in repeated
+    assert len(resident) == len(loaded) and shadowed not in repeated
+    assert set(td._load_set(registry, [namespace])[0]) == set(loaded)
+    assert set(td._load_set(registry, ["read_file"])[0]) == {"read_file"}
+    refusal = td.enable_tools(registry, ctx, "write_file", [], set())
+    assert "write_file — disabled by this task's contract" in refusal and hidden_twin not in refusal
+
+    adoptions.clear()
+    mixed = []
+    out = td.enable_tools(registry, ctx, f"dead_skill, unreadable_skill, {names[0]}, unknown", mixed, set())
+    assert [schema["function"]["name"] for schema in mixed] == [names[0]]
+    assert "Not found: dead_skill, unreadable_skill, unknown" in out and dead not in out
+    assert "Hidden by policy" not in out and len(adoptions) == 1
+
+    assert list(td._load_set(registry, ["mcp_fixture"])[0]) == [mcp_twin]
+    server_schema = {"function": {"name": "mcp_fixture__real"}}
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "schemas", lambda: [server_schema])
+        assert td._load_set(registry, ["mcp_fixture"])[0] == {"mcp_fixture__real": server_schema}
+
+    ctx.active_model = "openai::gpt-fixture"
+    monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", 1)
+    fitted = []
+    capped = td.enable_tools(registry, ctx, "test_desktop", fitted, set())
+    assert [schema["function"]["name"] for schema in fitted] == loaded[:1]
+    assert "leaves out: " + ", ".join(loaded[1:]) in capped and names[-1] not in capped
+    ctx.active_model = ""
+
+    adoptions.clear()
+    for metadata in (
+        {"allowed_resources": {"network": False}},
+        {"work_diagnostic": {"kind": "silence", "task_id": "probe", "root_task_id": "root",
+                             "episode_id": "ep", "task_attempt": 1}},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(ctx, "task_metadata", metadata)
+            assert not td._load_set(registry, ["test_desktop"])[0]
+    assert not adoptions  # A task without dynamic discovery does not trigger a plugin reload.
+
+    grants = {"enable_tools", names[0]}
+    monkeypatch.setattr(presence_authority, "presence_ceiling_from_context", lambda _ctx: object())
+    monkeypatch.setattr(presence_authority, "presence_ceiling_allows_tool", lambda _ceiling, tool: tool in grants)
+    assert list(td._load_set(registry, ["test_desktop"])[0]) == [names[0]]
+    assert list(td._load_set(registry, [names[0]])[0]) == [names[0]]
+    assert "read_file — outside this presence task's positive capability ceiling" in td.enable_tools(
+        registry, ctx, "read_file", [], set())
+    grants.remove(names[0])
+    no_family = td.enable_tools(registry, ctx, "test_desktop", [], set())
+    assert "Hidden by policy" in no_family and "4 of its 4 tools are not callable" in no_family
+    assert all(name not in no_family for name in names)
+
+
 def test_policy_hidden_reason_pins_get_schema_by_name(tmp_path):
     """Drift pin (adversarial review of 9e59b05d, finding 1): policy_hidden_reason
     promises "same predicates, same order" as get_schema_by_name. Enforce the

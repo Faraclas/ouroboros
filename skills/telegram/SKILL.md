@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.3.9
+version: 1.3.10
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -138,7 +138,11 @@ remain seen, so enabling does not replay that backlog. Older summary rows withou
 the host's compact cause projection retain their original reason text when On.
 
 The Mini App exposes the unchanged Ouroboros SPA through the established
-owner-authenticated sidecar and a pinned Cloudflare Quick Tunnel. It is enabled
+owner-authenticated sidecar and a pinned Cloudflare Quick Tunnel. Every answer
+is `no-store` except a builtin `/static` file fetched by GET in the owner's
+session, which keeps the core's `private, no-cache` revalidation (ETag, 304),
+so reopening the app downloads only what changed; bodies, gzip included, pass
+raw. It is enabled
 by default after owner binding and can be turned off independently without
 stopping the text bridge. Disabling the skill destroys process-memory Mini App
 sessions, stops public exposure, and best-effort restores the prior Telegram

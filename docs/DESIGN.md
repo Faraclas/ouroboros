@@ -2408,12 +2408,15 @@ preserve the edited value, focus, selection and scroll position. Returning to a
 reviewer's previous source restores that source's model/account draft; a source
 not previously selected starts without another source's pin.
 
-The wizard has five steps: Accounts, Models, Review, Budget, Summary. Agent
-connection is inside Accounts; Codex is the recommended connection for starting
+The wizard has five steps: Accounts, Models, Review and access, Budget, Summary.
+Agent connection is inside Accounts; Codex is the recommended connection for starting
 without an API key. Other existing agent connections describe their actual agent
 capability. Signed in reports authentication, not execution, independently of
 the model-source and suggestion reads. Accounts names pending, failed or partial reads and offers a
-contextual Retry that preserves the current fields. A known model source allows
+contextual Retry that preserves the current fields. When the engine confirms the
+connected accounts can only run agents, the reason beside Continue says what they
+can run and what Ouroboros itself still needs. A healthy read in that case leaves
+nothing to retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
 cannot be read; an unknown source explains why Continue is unavailable. New
 subscription-only installs clear only untouched shipped API suggestions without
@@ -2432,14 +2435,16 @@ editable with the same controls as Settings. A subscription-only Budget step lea
 optional API spending fields collapsed. "No API key" never claims unlimited free
 work or that paid provider credits were enabled.
 
-The first-run wizard is a compact flow that must not scroll at the default
-desktop window size merely because a step has several fields.
+The first-run wizard is compact at the default desktop window size (upstream #3207, 08–11 Nov audit). A taller
+step scrolls; keep its controls and the words needed to use them.
 
 - Step title `--type-page`; card titles `--type-section`; field labels and
   notes `--type-meta`. No display size above `--type-page`.
-- Short-viewport adaptation hides explanatory copy rather than shrinking type.
-  Once copy is hidden, shaving pixels off a title buys nothing and costs the
-  scale.
+- A short or narrow window drops only ornament: the slogan, the rail's
+  sub-labels and the rotation illustration whose facts are already in the text.
+  Keep each step's instructions, choice descriptions and field notes at the same
+  type size. Hide the footer's aside only in a narrow window, where it would take
+  space from the step. Remove redundant wording instead of hiding it.
 - Field labels are sentence case at meta ink — a wizard step shows a dozen at
   once, and its job is to get one value typed, not to present a grid of
   headings.

@@ -141,6 +141,68 @@ def test_dispatching_an_unknown_extension_surface_adopts_before_answering(
     assert descriptor.get("skill") == "genprobe"
 
 
+def test_skill_name_adopts_a_late_enable_and_refuses_a_later_disable(tmp_path, monkeypatch):
+    from ouroboros.tools import tool_discovery
+    from ouroboros.tools.registry import ToolRegistry
+
+    loaded, repo_root, drive_root, surface, _, published = _published_by_a_server_that_loaded_it(tmp_path)
+    _settings_and_repo(monkeypatch, repo_root)
+    clean_extension_runtime_state()
+    _as_worker()
+    assert extension_loader.get_tool(surface) is None
+    # A forked worker still reads the host's publication and liveness records.
+    registry = ToolRegistry(repo_dir=repo_root, drive_root=tmp_path / "fork")
+    registry._ctx.task_metadata = {"budget_drive_root": str(drive_root)}
+    resident = []
+    tool_discovery.bind_resident_schemas(registry, resident)
+    enabled = registry.execute_result("enable_tools", {"tools": loaded.name})
+    assert enabled.status == "ok", enabled.text
+    assert [schema["function"]["name"] for schema in resident] == [surface]
+    assert live_extension_fingerprint() == published
+
+    save_enabled(drive_root, loaded.name, False)
+    assert extension_loader.get_tool(surface) is not None  # The worker still holds the old registration.
+    resident.clear()
+    refused = registry.execute_result("enable_tools", {"tools": loaded.name})
+    assert refused.code == "UNKNOWN_TOOL" and not resident
+    assert f"Not found: {loaded.name}." in refused.text and "Hidden by policy" not in refused.text
+
+
+def test_skill_name_adopts_an_update_that_adds_a_tool(tmp_path, monkeypatch):
+    from ouroboros.skill_loader import SkillReviewState, find_skill, save_review_state
+    from ouroboros.tools import tool_discovery
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.test_extension_freshness_cross_process import _in_another_process
+
+    loaded, repo_root, drive_root, surface, _, published = _published_by_a_server_that_loaded_it(tmp_path)
+    _settings_and_repo(monkeypatch, repo_root)
+    _as_worker()
+    (repo_root / loaded.name / "plugin.py").write_text(
+        _PROBE_PLUGIN + "    api.register_tool('another', lambda ctx: 'ok', description='another probe', schema={})\n",
+        encoding="utf-8",
+    )
+    updated = find_skill(drive_root, loaded.name, repo_path=str(repo_root))
+    assert updated is not None
+    save_review_state(drive_root, loaded.name, SkillReviewState(status="pass", content_hash=updated.content_hash))
+    _in_another_process(
+        "import os, pathlib\n"
+        "from ouroboros.extension_companion import init_server_process_pid\n"
+        "from ouroboros.extension_loader import reload_all\n"
+        "init_server_process_pid(os.getpid())\n"
+        "assert reload_all(pathlib.Path(drive), lambda: {}, repo_path=repo) == {name: None}\n",
+        drive=str(drive_root), repo=str(repo_root), name=loaded.name,
+    )
+    assert published_extension_generation(drive_root) != published
+    second = extension_loader.extension_surface_name(loaded.name, "another")
+    assert extension_loader.get_tool(second) is None
+    registry = ToolRegistry(repo_dir=repo_root, drive_root=drive_root)
+    resident = []
+    tool_discovery.bind_resident_schemas(registry, resident)
+    enabled = registry.execute_result("enable_tools", {"tools": loaded.name})
+    assert enabled.status == "ok", enabled.text
+    assert [schema["function"]["name"] for schema in resident] == sorted([surface, second])
+
+
 def test_a_worker_adopts_the_disable_direction_too(tmp_path, monkeypatch):
     """Symmetry: the surface LEAVES a worker that already had it live."""
     loaded, repo_root, drive_root, surface, empty_generation, _published = (

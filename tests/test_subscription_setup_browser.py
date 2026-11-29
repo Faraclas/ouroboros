@@ -276,8 +276,10 @@ def test_cursor_login_and_catalog_are_not_execution_readiness(subscription_ui):
     page.goto(ui["url"] + "/onboarding")
     page.wait_for_function("() => document.querySelector('#agents-outcome')?.textContent.includes('Signed in to Cursor')")
     outcome = page.locator("#agents-outcome").inner_text()
-    assert "Main still needs" in outcome
     assert "Sign-in does not verify main-chat support or agent execution" in outcome
+    # What Main still needs is said once, beside the disabled Continue.
+    page.wait_for_function("() => document.querySelector('.wizard-error').textContent.includes('Ouroboros itself still needs a model')")
+    assert "still needs" not in outcome
     capture(page, "cursor-auth-only-onboarding")
     assert not ui["posts"] or all(path == "/api/onboarding/subagents/preview" for path, _ in ui["posts"])
 
@@ -486,9 +488,11 @@ def test_cursor_only_does_not_claim_model_access_and_api_only_finishes(subscript
     page.wait_for_function("() => document.querySelector('[data-agent-family=cursor]').textContent.includes('Signed in')")
     assert page.locator('#quick-start-btn').is_hidden()
     assert page.locator('#next-btn').is_disabled()
-    assert 'Main still needs Codex' in page.locator('#agents-outcome').inner_text()
+    page.wait_for_function("() => document.querySelector('.wizard-error').textContent.startsWith('Cursor can run agents; Ouroboros itself still needs a model.')")
+    assert 'still needs' not in page.locator('#agents-outcome').inner_text()
     # Removing the optional agent gives the API-only path the same five steps.
     ui['fixture']['status']['profiles']['profiles'] = []
+    ui['errors'].watch(page)  # The reload can interrupt its own reads.
     page.reload()
     page.locator('[data-collapse="api-access"] > summary').click()
     page.locator('#openai-key').fill('fixture-api-credential')
@@ -505,6 +509,93 @@ def test_cursor_only_does_not_claim_model_access_and_api_only_finishes(subscript
     assert body['OPENAI_API_KEY'] == 'fixture-api-credential'
     assert body['OUROBOROS_MODEL'].startswith('openai::')
     assert not body['subscriptionsConnected']
+
+
+def test_compact_onboarding_keeps_review_and_access_meanings_visible(subscription_ui):
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['fixture']['status']['profiles']['profiles'] = []
+    page.set_viewport_size({'width': 1040, 'height': 760})
+    page.goto(ui['url'] + '/onboarding')
+    assert page.locator('.wizard-subtitle').is_hidden()
+    assert page.locator('.wizard-step-copy').first.is_hidden()
+    assert page.locator('.agents-rotation-figure').is_hidden()
+    assert page.locator('.footer-copy').is_visible()
+    page.locator('[data-collapse="api-access"] > summary').click()
+    assert page.locator('#openrouter-key-help').is_visible()
+    assert page.locator('#openai-key').get_attribute('aria-describedby') is None
+    page.locator('#openai-key').fill('fixture-api-credential')
+    page.click('#next-btn')
+    page.wait_for_selector('#main-model')
+    page.click('#next-btn')
+    page.get_by_role('heading', name='Choose review and access').wait_for()
+    assert page.locator('.step-copy').is_visible()
+    assert page.locator('[data-review-mode="advisory"] p').is_visible()
+    assert page.locator('[data-runtime-mode="pro"] p').is_visible()
+    capture(page, 'choose-review-and-access-compact')
+    page.locator('[data-theme-control]').get_by_role('radio', name='Light', exact=True).click(timeout=5000)
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
+    assert page.locator('[data-runtime-mode="pro"] p').is_visible()
+    capture(page, 'choose-review-and-access-compact-light')
+
+    page.set_viewport_size({'width': 540, 'height': 760})
+    assert page.locator('.footer-copy').is_hidden()
+    assert page.locator('[data-runtime-mode="pro"] p').is_visible()
+    assert page.locator('.wizard-content').evaluate('el => el.scrollWidth <= el.clientWidth')
+    page.locator('[data-runtime-mode="pro"]').focus()
+    page.keyboard.press('Space')
+    assert page.locator('[data-runtime-mode="pro"]').get_attribute('aria-pressed') == 'true'
+    capture(page, 'choose-review-and-access-narrow')
+    page.click('#next-btn')
+    page.get_by_role('heading', name='Review limits').wait_for()
+
+
+@pytest.mark.parametrize('sources_read', [True, False])
+def test_an_agent_only_subscription_reads_what_it_runs_and_retry_stays_wherever_it_can_help(subscription_ui, sources_read):
+    """Agent-only accounts explain Main needs a model; healthy read hides Retry/Optional, failures/keys keep Retry."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['fixture']['status']['profiles']['profiles'] = [{
+        'profile': {'profile_id': f'{harness}-only', 'harness_id': harness, 'enabled': True},
+        'status': {'verification': 'passed'},
+    } for harness in ('claude', 'cursor')]
+    if not sources_read:
+        ui['backend'].update(catalog_status=500, catalog_response={'error': 'Raw model service unavailable.'})
+    page.goto(ui['url'] + '/onboarding')
+    page.wait_for_function("() => document.querySelector('[data-agent-family=cursor]').textContent.includes('Signed in')")
+    reason = page.locator('.wizard-error')
+    retry = page.locator('#onboarding-access-retry')
+    optional = page.locator('[data-collapse="api-access"] > summary .selection-badge')
+    if not sources_read:
+        page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Raw model service unavailable')")
+        assert reason.inner_text().startswith('Could not confirm that a connected account can run')
+        assert 'Retry model discovery' in reason.inner_text() and retry.is_visible()
+        assert optional.is_visible() and optional.inner_text() == 'Optional'
+        assert page.locator('#next-btn').is_disabled()
+        return
+    page.wait_for_function("() => document.querySelector('.wizard-error').textContent.includes('still needs a model')")
+    text = reason.inner_text()
+    assert text == ('Claude Code and Cursor can run agents; Ouroboros itself still needs a model. '
+                    'Connect Codex, add an API key, or choose a local model.')
+    retry.wait_for(state='hidden')  # Discovery can still be settling when the reason first renders.
+    assert optional.is_hidden()
+    assert page.locator('#next-btn').is_disabled() and page.locator('#quick-start-btn').is_hidden()
+    capture(page, 'agent-only-sources-read')
+    # A later read that fails is named, and named failures keep their Retry.
+    ui['backend'].update(catalog_status=500, catalog_response={'error': 'Raw model service unavailable.'})
+    ui['fixture']['status']['profiles']['profiles'].pop()  # Cursor disconnects: the connected set changes, the catalog is read again
+    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Raw model service unavailable')")
+    assert retry.is_visible() and reason.inner_text().startswith('Claude Code can run agents;')
+    ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
+    with page.expect_response('**/api/model-catalog'):
+        retry.click()
+    page.wait_for_function("() => document.querySelector('#onboarding-access-retry').hidden")
+    # A key is another way to Main: Continue opens, and the button is the catalog's manual refresh again.
+    page.locator('[data-collapse="api-access"] > summary').click()
+    page.locator('#openai-key').fill('fixture-api-credential')
+    page.wait_for_selector('#next-btn:not([disabled])')
+    assert retry.is_visible() and reason.inner_text() == ''
+    assert optional.is_visible() and optional.inner_text() == 'Configured', 'the badge follows what is entered'
+    assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
 
 
 @pytest.mark.parametrize('edit_after_recovery', [False, True, 'main'])
@@ -820,11 +911,12 @@ def test_local_main_with_zai_defaults_only_untouched_vision(subscription_ui, mon
 def test_review_shortcut_reconciles_local_vision_before_preview(
         subscription_ui, onboarding, monkeypatch, record_property, choice):
     """The shortcut must reconcile the same draft as Next, before preview or save."""
-    import httpx
     from ouroboros import net_transport
     from ouroboros.llm import LLMClient
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 
+    # The mock response must use the SDK client's HTTP module (httpx or httpx2).
+    httpx = net_transport._openai_httpx_module()
     ui, page = subscription_ui, subscription_ui['page']
     profiles = ui['fixture']['status']['profiles']['profiles']
     ui['fixture']['status']['profiles']['profiles'] = []

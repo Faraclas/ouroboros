@@ -1537,7 +1537,9 @@ In-process and child catalogs carry the same resolved declaration.
 
 ```python
 def register(api):
-    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>.
+    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills
+    # catalog lists all registered tool names; enable_tools("<skill name>") loads the
+    # permitted member schemas that fit the request while the extension is live.
     api.register_tool(
         "search",
         handler=do_search,

@@ -124,11 +124,18 @@ def test_settings_mutative_subagents_toggle_round_trips():
     assert "mutativeTouched" in settings
 
 
-def test_onboarding_compact_access_step_keeps_default_width_two_column():
+def test_onboarding_compact_layout_hides_only_ornament():
+    # The subscription setup browser suite exercises the rendered compact steps.
     css = _read("web/onboarding.css")
-    assert "@media (max-height: 820px), (max-width: 900px)" in css
-    assert ".field-note,\n  .footer-copy" in css
-    assert "@media (max-width: 760px)" in css
+    compact = css.split("@media (max-height: 820px), (max-width: 900px)", 1)[1]
+    compact, narrow = compact.split("@container wizardshell (max-width: 852px)", 1)
+    hidden = re.findall(r"([^{}]+)\{\s*display: none;\s*\}", re.sub(r"/\*.*?\*/", "", compact, flags=re.S))
+    assert len(hidden) == 1
+    assert hidden[0].strip().split(",\n  ") == [
+        ".wizard-subtitle", ".wizard-step-copy", ".agents-rotation-figure",
+    ]
+    assert re.match(r"\s*\{\s*\.footer-copy\s*\{\s*display: none;", narrow)
+    assert "@media (max-width: 760px)" in narrow
 
 
 def test_settings_more_providers_collapse_keeps_inputs_mounted():

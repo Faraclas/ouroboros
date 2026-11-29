@@ -338,8 +338,8 @@ def test_prepare_onboarding_settings_rejects_openai_compatible_key_without_base_
 def test_onboarding_frontend_uses_base_url_first_compatible_validation():
     source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
 
-    assert "!['OPENAI_COMPATIBLE_API_KEY', 'MINIMAX_REGION', 'ZAI_PLAN'].includes(field.settingKey)" in source
-    assert "const hasRemote = keyValues.some(([, value]) => value);" not in source
+    assert "!['MINIMAX_REGION', 'ZAI_PLAN', 'OPENAI_COMPATIBLE_API_KEY'].includes(field.settingKey)" in source
+    assert "const hasRemote = hasApiAccess();" in source
 
 
 def test_build_onboarding_html_serves_a_real_page_with_linked_modules():
@@ -427,7 +427,7 @@ def test_onboarding_steps_and_stylesheet_keep_their_owner_facing_shape():
     rails = {step["railCopy"] for step in contract["steps"]}
     css = (REPO / "web" / "onboarding.css").read_text(encoding="utf-8")
 
-    assert {"Connect your accounts", "Choose models", "Choose review mode", "Review limits"} <= titles
+    assert {"Connect your accounts", "Choose models", "Choose review and access", "Review limits"} <= titles
     assert {"Subscriptions + API", "model slots"} <= rails
     assert "@media (max-width: 720px)" in css
     assert "scroll-snap-type: x proximity;" in css
@@ -924,7 +924,9 @@ def test_onboarding_overlay_surfaces_restart_required_message():
 
     assert "showRestartRequiredOverlay" in source
     assert "event.data.restart_required" in source
-    assert "Continue in current mode" in source
+    assert "showRestartRequiredOverlay(event.data.runtime_label, event.data.runtime_mode)" in source
+    assert "access applies from the next start" in source
+    assert "Open Ouroboros now" in source
 
 
 def test_onboarding_overlay_frames_the_served_page_not_an_inlined_document():
