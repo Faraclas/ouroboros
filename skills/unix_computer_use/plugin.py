@@ -34,6 +34,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -54,6 +55,15 @@ _TRANSFORM_FILE = "coord_transform.json"
 _CONNECTIONS_FILE = "connections.json"
 _ACTIVE_CONNECTION_FILE = "active_connection.txt"
 _REMOTE_BACKENDS = {"osworld_http", "ssh_macos"}
+_SUPPORTED_BACKENDS = {"osworld_http", "ssh_macos", "local_x11"}
+_LOCAL_X11_DISPLAY_RE = re.compile(r":[0-9]{1,5}(?:\.[0-9]{1,3})?")
+
+
+def _validate_local_x11_display(display: str) -> str:
+    val = str(display or "").strip()
+    if not _LOCAL_X11_DISPLAY_RE.fullmatch(val):
+        raise ValueError(f"local_x11 display must be a local X11 display like ':92' or ':92.0', got {display!r}")
+    return val
 
 
 def _png_dimensions(path: pathlib.Path) -> tuple[int, int]:
@@ -125,9 +135,9 @@ def _helper_python() -> str:
     return os.environ.get("OUROBOROS_AGENT_PYTHON") or sys.executable
 
 
-def _pipe(cmd: list[str], text: str, *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
+def _pipe(cmd: list[str], text: str, *, timeout: int = _TIMEOUT_SEC, env: dict[str, str] | None = None) -> tuple[int, str, str]:
     """Run a command with ``text`` on its stdin (the clipboard writer)."""
-    proc = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=timeout)
+    proc = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=timeout, **({"env": env} if env is not None else {}))
     return int(proc.returncode), proc.stdout or "", proc.stderr or ""
 
 
@@ -194,14 +204,8 @@ def _coerce_point(x: Any, y: Any) -> tuple[int, int]:
 _cc = cliclick_point  # the same cliclick point format locally and on a Mac over SSH
 
 
-def _run(cmd: list[str], *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        stdin=subprocess.DEVNULL,
-    )
+def _run(cmd: list[str], *, timeout: int = _TIMEOUT_SEC, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, **({"env": env} if env is not None else {}))
     return int(proc.returncode), proc.stdout or "", proc.stderr or ""
 
 
@@ -272,8 +276,9 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
     def _plat() -> str:
         return _platform()
 
-    @staticmethod
-    def _session() -> str:
+    def _session(self) -> str:
+        if self._active_backend_name() == "local_x11":
+            return "x11"
         return _session_type()
 
     @staticmethod
@@ -284,8 +289,43 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
     def _helper_python() -> str:
         return _helper_python()
 
-    def _run_cmd(self, cmd: list[str], *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
-        return _run(cmd, timeout=timeout)
+    def _validate_xauthority_path(self, path_str: str) -> str:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return ""
+        if "\x00" in raw or ".." in pathlib.PurePosixPath(raw).parts:
+            raise ValueError(f"unsafe xauthority path: {path_str!r}")
+        resolved = pathlib.Path(os.path.realpath(os.path.expanduser(raw)))
+        allowed = (self.state_dir.resolve(), pathlib.Path(os.path.realpath(tempfile.gettempdir())),
+                   pathlib.Path(os.path.realpath("/tmp")), pathlib.Path(os.path.realpath("/home/agent/data")),
+                   pathlib.Path(os.path.realpath("/workspaces")))
+        if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+            raise ValueError(f"xauthority path must reside under a safe/task-owned directory, got {str(resolved)!r}")
+        return str(resolved)
+
+    def _env_for_local_x11(self, conn: dict[str, Any]) -> dict[str, str]:
+        display = _validate_local_x11_display(str(conn.get("display") or ""))
+        xauth = self._validate_xauthority_path(str(conn.get("xauthority") or ""))
+        env = {**os.environ, "DISPLAY": display, "XDG_SESSION_TYPE": "x11"}
+        for k in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+            env.pop(k, None)
+        if xauth:
+            env["XAUTHORITY"] = xauth
+        else:
+            env.pop("XAUTHORITY", None)
+        return env
+
+    def _active_env(self) -> dict[str, str] | None:
+        _name, conn = self._active_connection()
+        if str(conn.get("backend") or "").strip().lower() != "local_x11" or conn.get("disabled"):
+            return None
+        return self._env_for_local_x11(conn)
+
+    def _run_cmd(self, cmd: list[str], *, timeout: int = _TIMEOUT_SEC, use_connection_env: bool = True) -> tuple[int, str, str]:
+        return _run(cmd, timeout=timeout, env=self._active_env() if use_connection_env else None)
+
+    def _pipe_cmd(self, cmd: list[str], text: str, *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
+        return _pipe(cmd, text, timeout=timeout, env=self._active_env())
 
     @staticmethod
     def _json_text(payload: dict[str, Any]) -> str:
@@ -362,7 +402,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
         # input tools route into _remote_pyautogui (which refuses on "disabled")
         # rather than silently driving the host.
         backend = str(conn.get("backend") or "").strip().lower()
-        if not conn or backend not in _REMOTE_BACKENDS or not conn.get("enabled", True):
+        if not conn or backend not in _SUPPORTED_BACKENDS or (backend == "local_x11" and _platform() != "linux") or not conn.get("enabled", True):
             marker = {**conn, "backend": backend or "unknown", "disabled": True}
             if not conn:
                 marker["missing"] = True
@@ -380,11 +420,15 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
         return str(conn.get("backend") or "local").strip().lower() or "local"
 
     def _is_remote(self) -> bool:
-        # Any non-local ACTIVE name is "remote" for dispatch purposes: usable
-        # remotes act on the VM; unusable ones (disabled/missing/unknown) are
-        # refused in the remote path — never silently handled locally.
-        name, _conn = self._active_connection()
-        return name != "local"
+        # Remote transports (osworld_http, ssh_macos) and unusable disabled/missing
+        # non-local connections route through the remote path (failing closed on disabled).
+        # local_x11 is a local X11 session and uses the local X11 path.
+        name, conn = self._active_connection()
+        if name == "local":
+            return False
+        if conn.get("disabled"):
+            return True
+        return str(conn.get("backend") or "").strip().lower() in _REMOTE_BACKENDS
 
     def list_connections(self) -> str:
         data = self._read_connections()
@@ -400,14 +444,15 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
 
     def add_connection(self, *, name: str, backend: str, target: str = "", target_file: str = "",
                        host: str = "", user: str = "", port: int = 22,
-                       ssh_alias: str = "", enabled: bool = True, activate: bool = False) -> str:
-        """Add/update a connection. Does not accept or store private keys."""
+                       ssh_alias: str = "", display: str = "", xauthority: str = "",
+                       enabled: bool = True, activate: bool = False) -> str:
+        """Add/update a connection (osworld_http, ssh_macos, or local_x11). Does not accept or store private keys."""
         name = str(name or "").strip()
         backend = str(backend or "").strip().lower()
         if not name or name == "local":
             return _json({"ok": False, "error": "name is required and cannot be 'local'"})
-        if backend not in {"osworld_http", "ssh_macos"}:
-            return _json({"ok": False, "error": "backend must be one of: osworld_http, ssh_macos"})
+        if backend not in _SUPPORTED_BACKENDS:
+            return _json({"ok": False, "error": "backend must be one of: osworld_http, ssh_macos, local_x11"})
         conn: dict[str, Any] = {"backend": backend, "enabled": bool(enabled)}
         if backend == "osworld_http":
             if target:
@@ -416,13 +461,23 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
                 conn["target_file"] = str(target_file).strip()
             if not conn.get("target") and not conn.get("target_file"):
                 return _json({"ok": False, "error": "osworld_http requires target or target_file"})
-        if backend == "ssh_macos":
+        elif backend == "ssh_macos":
             if ssh_alias:
                 conn["ssh_alias"] = str(ssh_alias).strip()
             else:
                 if not host:
                     return _json({"ok": False, "error": "ssh_macos requires host or ssh_alias"})
                 conn.update({"host": str(host).strip(), "user": str(user or "").strip(), "port": int(port or 22)})
+        elif backend == "local_x11":
+            if _platform() != "linux":
+                return _json({"ok": False, "error": f"local_x11 is supported on Linux only (platform={_platform()})"})
+            try:
+                conn["display"] = _validate_local_x11_display(display)
+                xauth = self._validate_xauthority_path(xauthority)
+            except ValueError as exc:
+                return _json({"ok": False, "error": str(exc)})
+            if xauth:
+                conn["xauthority"] = xauth
         data = self._read_connections()
         data.setdefault("connections", {})[name] = conn
         if activate:
@@ -445,6 +500,42 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
         self._write_connections(data)
         return _json({"ok": True, "active": "local"})
 
+    def _x11_display_probe(self, conn: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Probe whether an X11 display (explicit local_x11 or current env) is reachable."""
+        env: dict[str, str] | None = None
+        if conn and str(conn.get("backend") or "").strip().lower() == "local_x11":
+            try:
+                env = self._env_for_local_x11(conn)
+            except ValueError as exc:
+                return {"reachable": False, "display": str(conn.get("display") or ""), "reason": "invalid_config", "error": str(exc)}
+            display = env["DISPLAY"]
+            xauth = env.get("XAUTHORITY", "")
+            if xauth and not pathlib.Path(xauth).is_file():
+                return {"reachable": False, "display": display, "xauthority": xauth, "reason": "xauthority_missing",
+                        "error": f"XAUTHORITY file not found: {xauth}"}
+        else:
+            display = str(os.environ.get("DISPLAY") or "").strip()
+        if not display:
+            return {"reachable": False, "display": "", "reason": "no_display", "error": "DISPLAY is not set"}
+        probe_cmd = ["xdotool", "getdisplaygeometry"] if _which("xdotool") else (["xdpyinfo"] if _which("xdpyinfo") else None)
+        if probe_cmd is None:
+            return {"reachable": False, "display": display, "reason": "probe_unavailable",
+                    "error": "cannot probe X11 display: neither xdotool nor xdpyinfo is installed"}
+        try:
+            rc, out, err = _run(probe_cmd, timeout=5, env=env)
+        except Exception as exc:  # noqa: BLE001
+            return {"reachable": False, "display": display, "reason": "display_unreachable",
+                    "probe": " ".join(probe_cmd), "error": f"{type(exc).__name__}: {exc}"}
+        if rc != 0:
+            return {"reachable": False, "display": display, "reason": "display_unreachable",
+                    "probe": " ".join(probe_cmd), "error": err.strip() or out.strip() or f"{probe_cmd[0]} exited {rc}"}
+        info: dict[str, Any] = {"reachable": True, "display": display, "probe": " ".join(probe_cmd)}
+        if probe_cmd[0] == "xdotool":
+            parts = out.strip().split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                info["width"], info["height"] = int(parts[0]), int(parts[1])
+        return info
+
     def test_connection(self, *, name: str = "") -> str:
         if name:
             data = self._read_connections()
@@ -454,9 +545,21 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             conn_name = str(name)
         else:
             conn_name, conn = self._active_connection()
+        if conn.get("disabled"):
+            return self._disabled_connection_error(conn_name, conn)
         backend = str(conn.get("backend") or "local").lower()
+        if backend == "local_x11":
+            probe = self._x11_display_probe(conn)
+            return _json({"ok": bool(probe["reachable"]), "connection": conn_name, "backend": "local_x11",
+                          "display_probe": probe, **({"error": probe["error"]} if not probe["reachable"] else {}),
+                          **self._capabilities(session_override="x11")})
         if backend == "local":
-            return _json({"ok": True, "connection": conn_name, "backend": "local", **self._capabilities()})
+            caps = self._capabilities(session_override=_session_type())
+            if _platform() == "linux" and _session_type() != "wayland":
+                probe = self._x11_display_probe(None)
+                return _json({"ok": bool(probe["reachable"]), "connection": conn_name, "backend": "local",
+                              "display_probe": probe, **({"error": probe["error"]} if not probe["reachable"] else {}), **caps})
+            return _json({"ok": True, "connection": conn_name, "backend": "local", **caps})
         if backend == "osworld_http":
             return self._test_osworld(conn, conn_name)
         if backend == "ssh_macos":
@@ -467,9 +570,9 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
     # capabilities / coordinate transform
     # ------------------------------------------------------------------
 
-    def _capabilities(self) -> dict[str, Any]:
+    def _capabilities(self, *, session_override: str = "") -> dict[str, Any]:
         plat = _platform()
-        session = _session_type()
+        session = session_override or self._session()
         return {
             "platform": plat,
             "session_type": session,
@@ -523,8 +626,17 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
                                     "note": "the remote machine's grants and tools are not probed here; a missing tool or a dropped "
                                             "input is reported by the call that needed it"}
             return _json(payload)
-        plat, session = _platform(), _session_type()
-        payload["frontmost"] = self._front_local()
+        plat, session = _platform(), self._session()
+        if plat == "linux" and session != "wayland":
+            probe = self._x11_display_probe(conn if payload["active_backend"] == "local_x11" else None)
+            payload["display_probe"] = probe
+            if probe.get("display"):
+                payload["display"] = probe["display"]
+            if not probe["reachable"]:
+                payload["ok"], payload["error"] = False, probe["error"]
+            payload["frontmost"] = self._front_local() if probe["reachable"] else None
+        else:
+            payload["frontmost"] = self._front_local()
         if plat == "macos":
             perms = self._native("perms", timeout=15)
             if perms.get("ok"):
@@ -653,7 +765,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f"screenshot-{int(time.time())}.png"
         plat = _platform()
-        session = _session_type()
+        session = self._session()
         display: dict[str, Any] = {}
         if plat == "macos" and _which("screencapture"):
             display = self._capture_display(app)
@@ -662,6 +774,10 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             cmd = ["screencapture", "-x", *(["-D", str(display["index"])] if not display.get("main", True) else []), str(out_path)]
         elif plat == "linux" and session == "wayland" and _which("grim"):
             cmd = ["grim", str(out_path)]
+        elif plat == "linux" and backend == "local_x11":
+            if not _which("scrot"):
+                return _json({"ok": False, "error": "local_x11 screenshot requires scrot", "capabilities": self._capabilities()})
+            cmd = ["scrot", str(out_path)]
         elif plat == "linux" and _which("gnome-screenshot"):
             cmd = ["gnome-screenshot", "-f", str(out_path)]
         elif plat == "linux" and session != "wayland" and _which("scrot"):
@@ -674,7 +790,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
                 "capabilities": self._capabilities(),
             })
         try:
-            rc, stdout, stderr = _run(cmd, timeout=15)
+            rc, stdout, stderr = self._run_cmd(cmd, timeout=15)
         except Exception as exc:  # noqa: BLE001 - surface host permission errors plainly
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}", "cmd": cmd})
         if rc != 0 or not out_path.exists():
@@ -818,7 +934,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
         return _json({
             "ok": False,
             "error": f"no supported {action} backend found "
-                     f"(platform={_platform()}, session={_session_type()})",
+                     f"(platform={_platform()}, session={self._session()})",
             "capabilities": self._capabilities(),
         })
 
@@ -857,7 +973,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             else:
                 op = "c"
             cmd = ["cliclick", f"{op}:{_cc(ix, iy)}"]
-        elif plat == "linux" and _session_type() == "wayland" and _which("ydotool"):
+        elif plat == "linux" and self._session() == "wayland" and _which("ydotool"):
             button_code = {"left": "0xC0", "middle": "0xC2", "right": "0xC1"}[button]
             return self._exec_sequence([
                 ["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)],
@@ -886,7 +1002,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             return self._remote_pyautogui(conn, f"pyautogui.moveTo({ix}, {iy})", note=note)
         if plat == "macos" and _which("cliclick"):
             cmd = ["cliclick", f"m:{_cc(ix, iy)}"]
-        elif plat == "linux" and _session_type() == "wayland" and _which("ydotool"):
+        elif plat == "linux" and self._session() == "wayland" and _which("ydotool"):
             cmd = ["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)]
         elif plat == "linux" and _which("xdotool"):
             cmd = ["xdotool", "mousemove", str(ix), str(iy)]
@@ -917,7 +1033,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             )
         if plat == "macos" and _which("cliclick"):
             cmd = ["cliclick", f"dd:{_cc(sx_, sy_)}", f"dm:{_cc(ex_, ey_)}", f"du:{_cc(ex_, ey_)}"]
-        elif plat == "linux" and _session_type() == "wayland" and _which("ydotool"):
+        elif plat == "linux" and self._session() == "wayland" and _which("ydotool"):
             # ydotool encodes press/release in the button byte: 0x40|btn=down,
             # 0x80|btn=up (0xC0|btn = full click). There are no --down/--up flags.
             steps = [
@@ -984,7 +1100,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             op = "dd" if press else "du"
             target = f"{op}:{_cc(ix, iy)}" if has_xy else f"{op}:."
             cmd = ["cliclick", target]
-        elif plat == "linux" and _session_type() == "wayland" and _which("ydotool"):
+        elif plat == "linux" and self._session() == "wayland" and _which("ydotool"):
             # press = 0x40|btn, release = 0x80|btn (left +0, right +1, middle +2).
             offset = {"left": 0, "right": 1, "middle": 2}[button]
             code = (0x40 if press else 0x80) | offset
@@ -1021,7 +1137,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             return _json({"ok": False, "error": err.strip() or out.strip() or f"exit {rc}"})
         if plat == "linux" and _which("xdotool"):
             try:
-                rc, out, err = _run(["xdotool", "getmouselocation"])
+                rc, out, err = self._run_cmd(["xdotool", "getmouselocation"])
             except Exception as exc:  # noqa: BLE001
                 return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             if rc == 0:
@@ -1055,14 +1171,14 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             # written only after the target was verified in front, so a refusal leaves the clipboard alone.
             if plat == "macos" and _which("cliclick") and _which("pbcopy"):
                 def copy() -> str:
-                    rc, _out, err = _pipe(["pbcopy"], text)
+                    rc, _out, err = self._pipe_cmd(["pbcopy"], text)
                     return "" if rc == 0 else f"pbcopy failed: {err.strip() or rc}"
                 return self._exec_input(["cliclick", "kd:cmd", "t:v", "ku:cmd"], app=app, before=copy,
                                         extra={"method": "paste", "clipboard_replaced": True, "chars": len(text)})
             return _json({"ok": False, "error": f"via=paste is supported on local and SSH macOS only (platform={plat})"})
         if plat == "macos" and _which("cliclick"):
             cmd = ["cliclick", f"t:{text}"]
-        elif plat == "linux" and _session_type() == "wayland" and (_which("ydotool") or _which("wtype")):
+        elif plat == "linux" and self._session() == "wayland" and (_which("ydotool") or _which("wtype")):
             # `--` terminates option parsing so text starting with '-' is typed,
             # not parsed as flags.
             if _which("ydotool"):
@@ -1191,7 +1307,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
                 cmd = ["cliclick", f"kd:{','.join(mac_mods)}", inner, f"ku:{','.join(mac_mods)}"]
             else:
                 cmd = ["cliclick", inner]
-        elif plat == "linux" and _session_type() == "wayland":
+        elif plat == "linux" and self._session() == "wayland":
             # ydotool `key` accepts ONLY raw KEYCODE:STATE pairs (e.g. 28:1
             # 28:0) and treats anything else as a no-op delay with exit 0 —
             # a silent fake success. Be honest instead: key combos are
@@ -1248,7 +1364,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
             held = ",".join(_MAC_MODS[low] for low in lowered)
             cmd = ["cliclick", f"kd:{held}", f"w:{duration}", f"ku:{held}"]
             return self._exec_input(cmd, timeout=max(12, duration // 1000 + 4), app=app)
-        if plat == "linux" and _session_type() == "wayland":
+        if plat == "linux" and self._session() == "wayland":
             # ydotool's key syntax is raw KEYCODE:STATE pairs and silently
             # ignores anything else; no honest hold contract — unsupported.
             return _json({"ok": False, "error": "hold_key is unsupported on Wayland (ydotool has no reliable keydown/keyup names)"})
@@ -1317,7 +1433,7 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
                          "use the key tool with page-down/page-up or arrow keys instead",
                 "capabilities": self._capabilities(),
             })
-        if plat == "linux" and _session_type() == "wayland" and _which("ydotool"):
+        if plat == "linux" and self._session() == "wayland" and _which("ydotool"):
             # ydotool wheel: positive y = up, negative = down (REL_WHEEL units).
             delta = amount if direction == "up" else -amount
             if direction not in ("up", "down"):
@@ -1339,8 +1455,8 @@ class _ComputerUse(PlaceMixin, RemoteBackends):
     def _try(self, cmd: list[str], *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
         """(exit code, stdout, stderr); ``_NOT_LAUNCHED`` when the OS could not start the helper (it never ran)."""
         try:
-            return _run(cmd, timeout=timeout)
-        except OSError as exc:  # the process was never created (binary missing, not executable, exec failure)
+            return self._run_cmd(cmd, timeout=timeout)
+        except (OSError, ValueError) as exc:  # never created (missing binary, exec failure, or invalid config)
             return _NOT_LAUNCHED, "", f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001 - it ran and did not finish well (a timeout): outcome unknown
             return 1, "", f"{type(exc).__name__}: {exc}"
@@ -1447,7 +1563,7 @@ def register(api: Any) -> None:
     _targeted = ("app= acts in that application (brought forward and verified in front first; nothing is sent otherwise). "
                  "The result names who was in front at dispatch, not that the app reacted.")
     api.register_tool("list_connections", lambda: impl.list_connections(), description="List configured local/remote computer-use connections and the active backend.", schema={"type": "object", "properties": {}}, timeout_sec=5)
-    api.register_tool("add_connection", impl.add_connection, description="Add or update a remote computer-use connection: backend osworld_http (target or target_file) or ssh_macos (ssh_alias or host). No secrets are stored; SSH uses your existing ssh config/agent; activate=true also selects it.", schema={"type": "object", "properties": {"name": {"type": "string"}, "backend": {"type": "string"}, "target": {"type": "string", "default": ""}, "target_file": {"type": "string", "default": ""}, "host": {"type": "string", "default": ""}, "user": {"type": "string", "default": ""}, "port": {"type": "integer", "default": 22}, "ssh_alias": {"type": "string", "default": ""}, "enabled": {"type": "boolean", "default": True}, "activate": {"type": "boolean", "default": False}}, "required": ["name", "backend"]}, timeout_sec=10)
+    api.register_tool("add_connection", impl.add_connection, description="Add or update a computer-use connection: backend local_x11 (explicit private DISPLAY + optional safe XAUTHORITY), osworld_http (target or target_file), or ssh_macos (ssh_alias or host). No secrets are stored; activate=true also selects it.", schema={"type": "object", "properties": {"name": {"type": "string"}, "backend": {"type": "string"}, "target": {"type": "string", "default": ""}, "target_file": {"type": "string", "default": ""}, "host": {"type": "string", "default": ""}, "user": {"type": "string", "default": ""}, "port": {"type": "integer", "default": 22}, "ssh_alias": {"type": "string", "default": ""}, "display": {"type": "string", "default": ""}, "xauthority": {"type": "string", "default": ""}, "enabled": {"type": "boolean", "default": True}, "activate": {"type": "boolean", "default": False}}, "required": ["name", "backend"]}, timeout_sec=10)
     api.register_tool("test_connection", impl.test_connection, description="Run a safe non-mutating health check for a configured connection (default: the active one).", schema={"type": "object", "properties": {"name": {"type": "string", "default": ""}}}, timeout_sec=30)
     api.register_tool("activate_connection", impl.activate_connection, description="Select a configured connection as the active target for screenshot/input tools.", schema={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, timeout_sec=5)
     api.register_tool("use_local", lambda: impl.use_local(), description="Return computer-use tools to the local desktop backend.", schema={"type": "object", "properties": {}}, timeout_sec=5)

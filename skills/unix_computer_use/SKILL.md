@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation/input tools with coordinate normalization, application targeting and honest place receipts (local macOS/Linux by default; optional OSWorld HTTP and SSH Mac backends).
-version: 0.5.3
+version: 0.5.4
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -373,7 +373,8 @@ Connection registry:
 
 - Connections live in `data/state/skills/unix_computer_use/connections.json`.
 - Default active connection is `local`.
-- `add_connection` can add `osworld_http` or `ssh_macos` connection metadata, but
+- `local_x11` (explicit private X11 session, e.g. `Xvfb`): pass `display` (such as `:92`) and optional `xauthority` (confined to safe/task-owned paths under `/tmp`, skill state, `/home/agent/data`, or `/workspaces`) to `add_connection(name=..., backend="local_x11", display=":92", xauthority="...", activate=True)`. `DISPLAY` and `XAUTHORITY` are passed only to this extension's subprocesses — global `os.environ["DISPLAY"]` is never mutated. `capabilities` and `test_connection` probe the active X11 display (`xdotool getdisplaygeometry` / `xdpyinfo`) and report `ok: false` when `DISPLAY` is missing or unreachable.
+- `add_connection` can add `local_x11`, `osworld_http`, or `ssh_macos` connection metadata, but
   it never accepts private key material.
 - For SSH, configure `~/.ssh/config`, `IdentityFile`, and/or `ssh-agent`
   yourself. If auth fails, `test_connection` tells you what to fix.

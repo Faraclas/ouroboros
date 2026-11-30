@@ -880,3 +880,120 @@ def test_corrupt_screenshot_fails_closed_and_refetches(tmp_path, monkeypatch):
         {"target": "http://127.0.0.1:1"}, max_width=1280, max_height=720))
     assert out.get("ok") is False
     assert "screenshot_corrupt" in str(out.get("error"))
+
+
+def test_local_x11_connection_validation_and_probing(tmp_path, monkeypatch):
+    module = _load_plugin()
+    api = _API(tmp_path)
+    module.register(api)
+    monkeypatch.setattr(module, "_platform", lambda: "linux")
+    monkeypatch.setattr(module, "_which", lambda name: f"/usr/bin/{name}" if name in ("xdotool", "scrot") else "")
+
+    # 1. local Linux with missing DISPLAY -> capabilities & test_connection report ok: False
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    caps_missing = json.loads(api.tools["capabilities"]["handler"]())
+    assert caps_missing["ok"] is False
+    assert caps_missing["display_probe"]["reachable"] is False
+    assert caps_missing["display_probe"]["reason"] == "no_display"
+    tc_missing = json.loads(api.tools["test_connection"]["handler"]())
+    assert tc_missing["ok"] is False
+    assert tc_missing["display_probe"]["reason"] == "no_display"
+
+    # 2. local Linux with dead DISPLAY -> capabilities & test_connection report ok: False
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr(module.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="Can't open display :99"))
+    caps_dead = json.loads(api.tools["capabilities"]["handler"]())
+    assert caps_dead["ok"] is False
+    assert caps_dead["display_probe"]["reason"] == "display_unreachable"
+    tc_dead = json.loads(api.tools["test_connection"]["handler"]())
+    assert tc_dead["ok"] is False
+
+    # 3. add_connection rejects remote/host display and unsafe XAUTHORITY paths
+    bad_disp = json.loads(api.tools["add_connection"]["handler"](name="bad1", backend="local_x11", display="192.168.1.5:0"))
+    assert bad_disp["ok"] is False
+    bad_auth = json.loads(api.tools["add_connection"]["handler"](name="bad2", backend="local_x11", display=":92", xauthority="/etc/passwd"))
+    assert bad_auth["ok"] is False
+    bad_trav = json.loads(api.tools["add_connection"]["handler"](name="bad3", backend="local_x11", display=":92", xauthority=str(tmp_path / "../escape")))
+    assert bad_trav["ok"] is False
+
+    # 4. valid local_x11 with missing XAUTHORITY file -> test_connection ok: False (xauthority_missing)
+    xauth = tmp_path / "xvfb.auth"
+    added = json.loads(api.tools["add_connection"]["handler"](name="xvfb92", backend="local_x11", display=":92", xauthority=str(xauth), activate=True))
+    assert added["ok"] is True and added["backend"] == "local_x11" and added["active"] is True
+    tc_noauth = json.loads(api.tools["test_connection"]["handler"]())
+    assert tc_noauth["ok"] is False and tc_noauth["display_probe"]["reason"] == "xauthority_missing"
+
+    # 5. valid local_x11 with existing XAUTHORITY and reachable display -> ok: True and env threaded strictly to subprocesses
+    xauth.write_bytes(b"auth")
+    monkeypatch.setenv("DISPLAY", ":0")  # global DISPLAY must remain untouched
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    seen_envs = []
+
+    def fake_run(cmd, **kwargs):
+        seen_envs.append((list(cmd), kwargs.get("env")))
+        if cmd[:2] == ["xdotool", "getdisplaygeometry"]:
+            return SimpleNamespace(returncode=0, stdout="1280 800\n", stderr="")
+        if cmd[0] == "scrot":
+            Path(cmd[-1]).write_bytes(_valid_png_bytes())
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[:2] == ["xdotool", "getactivewindow"]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    tc_ok = json.loads(api.tools["test_connection"]["handler"]())
+    assert tc_ok["ok"] is True and tc_ok["backend"] == "local_x11"
+    assert tc_ok["display_probe"]["width"] == 1280 and tc_ok["display_probe"]["height"] == 800
+    caps_ok = json.loads(api.tools["capabilities"]["handler"]())
+    assert caps_ok["ok"] is True and caps_ok["active_backend"] == "local_x11" and caps_ok["display"] == ":92"
+
+    shot = json.loads(api.tools["screenshot"]["handler"](job_id="lx11"))
+    assert shot["ok"] is True and shot["backend"] == "scrot"
+    clk = json.loads(api.tools["click"]["handler"](x=100, y=100))
+    assert clk["ok"] is True
+    typ = json.loads(api.tools["type_text"]["handler"](text="hello"))
+    assert typ["ok"] is True
+    assert module.os.environ.get("DISPLAY") == ":0"
+    assert module.os.environ.get("WAYLAND_DISPLAY") == "wayland-0"
+    for _cmd, env in seen_envs:
+        assert env is not None
+        assert env["DISPLAY"] == ":92"
+        assert env["XAUTHORITY"] == str(xauth.resolve())
+        assert env["XDG_SESSION_TYPE"] == "x11"
+        assert "WAYLAND_DISPLAY" not in env
+
+    # 6. remote_exec refuses on local_x11, and disabled local_x11 fails closed
+    rem = json.loads(api.tools["remote_exec"]["handler"](command="echo hi"))
+    assert rem["ok"] is False
+    api.tools["add_connection"]["handler"](name="xvfb92", backend="local_x11", display=":92", xauthority=str(xauth), enabled=False, activate=True)
+    dis = json.loads(api.tools["click"]["handler"](x=10, y=10))
+    assert dis["ok"] is False and "unusable" in dis["error"]
+
+    # 7. use_local switches back
+    ul = json.loads(api.tools["use_local"]["handler"]())
+    assert ul["ok"] is True and ul["active"] == "local"
+
+    # 8. F1/F3/F4/F5: Wayland host env + local_x11 active still uses xdotool for type_text;
+    #    test_connection(name="local") reports host session_type; ssh does not inherit local_x11 DISPLAY;
+    #    and macOS rejects local_x11.
+    api.tools["activate_connection"]["handler"](name="xvfb92")
+    # Re-enable xvfb92
+    api.tools["add_connection"]["handler"](name="xvfb92", backend="local_x11", display=":92", xauthority=str(xauth), activate=True)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(module, "_which", lambda name: f"/usr/bin/{name}" if name in ("xdotool", "scrot", "ydotool", "ssh") else "")
+    seen_envs.clear()
+    typ2 = json.loads(api.tools["type_text"]["handler"](text="abc"))
+    assert typ2["ok"] is True and any(cmd[0] == "xdotool" for cmd, _ in seen_envs)
+    tc_local = json.loads(api.tools["test_connection"]["handler"](name="local"))
+    assert tc_local["session_type"] == "wayland"
+    api.tools["add_connection"]["handler"](name="mac1", backend="ssh_macos", ssh_alias="mac-alias")
+    seen_envs.clear()
+    api.tools["test_connection"]["handler"](name="mac1")
+    assert all(env is None for _cmd, env in seen_envs)
+    monkeypatch.setattr(module, "_platform", lambda: "macos")
+    mac_lx = json.loads(api.tools["add_connection"]["handler"](name="badmac", backend="local_x11", display=":92"))
+    assert mac_lx["ok"] is False

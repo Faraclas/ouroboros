@@ -782,7 +782,7 @@ class RemoteBackends:
 
     def _ssh_run(self, conn: dict[str, Any], command: str, *, timeout: int = 30) -> tuple[int, str, str]:
         ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *self._ssh_destination(conn), command]
-        return self._run_cmd(ssh_cmd, timeout=timeout)
+        return self._run_cmd(ssh_cmd, timeout=timeout, use_connection_env=False)
 
     def _ssh_macos_screenshot(self, conn: dict[str, Any], *, max_width: int, max_height: int) -> str:
         out_dir = pathlib.Path(self.api.skill_job_dir("ssh_macos")) / "output"
