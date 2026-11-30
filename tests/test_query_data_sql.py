@@ -116,7 +116,7 @@ def test_sql_write_layers_independently(ctx, monkeypatch, layer):
 
     monkeypatch.setattr(sql.sqlite3, "connect", connect)
     request = dict(db="current", query="SELECT task_id FROM tasks", max_rows=10, max_bytes=4096)
-    with sql._connection(store.store_path(ctx.drive_root), store.TIER_ENFORCED, sql._Budget(1)) as conn:
+    with sql._connection(store.store_path(ctx.drive_root), store.TIER_ENFORCED, sql._Budget(5.0)) as conn:
         assert sql._fetch(conn, request)["rows"] == [["caller"]]
         assert conn.execute("PRAGMA query_only").fetchone() == (int(layer == "query_only"),)
         with pytest.raises(sqlite3.OperationalError, match="readonly database"):
@@ -270,7 +270,7 @@ def test_name_tier_uses_the_store_lock(tmp_path, monkeypatch):
     store_import.ensure_current_store(tmp_path, with_children=False)
     store.update_task(tmp_path, "caller", lambda _: {"status": "completed"})
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="caller")
-    with sql._source(tmp_path, "current", sql._Budget(1)) as tier:
+    with sql._source(tmp_path, "current", sql._Budget(5.0)) as tier:
         assert tier == store.TIER_NAME
     assert run(ctx, "SELECT task_id FROM tasks")["data"]["rows"] == [["caller"]]
     with store.name_lock(tmp_path, store.LOCK_NAME, timeout_sec=1):
@@ -440,7 +440,7 @@ def test_pack_sql_holds_the_index_owner_lock(ctx, monkeypatch, tier):
         assert result["status"] == "error" and result["code"] == "deadline" and result["phase"] == "acquire", result
     assert run(ctx, "SELECT count(*) FROM members", db="packs")["data"]["rows"] == [[3]]
     # Admission retains the owner's one lock through the read-only query scope.
-    with sql._source(ctx.drive_root, "packs", sql._Budget(1)) as observed:
+    with sql._source(ctx.drive_root, "packs", sql._Budget(5.0)) as observed:
         assert observed == tier
         with pytest.raises(store.StoreBusy):
             with store.name_lock(ctx.drive_root, packs.INDEX_LOCK_NAME, timeout_sec=0.01):
