@@ -601,7 +601,8 @@ class _OpenAICompatibleLaneMixin:
         from ouroboros.llm_stream import AssembledResponse
         usage.pop("stream_receipt", None)
         usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, None)
-        if isinstance(wire_completion, AssembledResponse) and isinstance(resp_dict.get("_stream_receipt"), dict):
+        if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
+                resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
@@ -652,7 +653,7 @@ class _OpenAICompatibleLaneMixin:
                 first_choice.get("finish_reason"),
             )
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}
-        if label := later.get(str(first_choice.get("index"))):
+        if isinstance(wire_completion, AssembledResponse) and (label := later.get(str(first_choice.get("index")))):
             usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = label
         response_provider = _bounded_response_metadata_label(resp_dict.get("provider"))
         if response_provider is not None:

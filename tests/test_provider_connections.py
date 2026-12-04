@@ -103,7 +103,7 @@ def test_the_ambient_resolver_reads_the_runtime_view(monkeypatch):
 
 @pytest.mark.parametrize("route,rows,reason", [
     ("openrouter@gone::x/y", ROWS, "missing"),
-    ("openrouter@empty::x/y", [{"kind": "openrouter", "name": "empty"}], "missing"),
+    ("openrouter@empty::x/y", [{"kind": "openrouter", "name": "empty"}], "missing_credential"),
     ("openai-compatible@nourl::m", [{"kind": "openai-compatible", "name": "nourl", "api_key": "k"}], "missing"),
     ("openrouter@byok::x/y", [{**ROWS[0], "enabled": False}], "disabled"),
     ("anthropic@byok::claude", ROWS, "kind_mismatch"),
@@ -113,10 +113,12 @@ def test_the_ambient_resolver_reads_the_runtime_view(monkeypatch):
     ("openai-compatible::m", [{"kind": "openai-compatible", "name": "default", "enabled": False}], "disabled"),
 ])
 def test_an_unavailable_connection_refuses_and_never_falls_through(route, rows, reason):
+    from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL
     with pytest.raises(ConnectionUnavailable) as caught:
         resolve_target(route, _settings(rows))
     assert isinstance(caught.value, ProviderPolicyRefusal)
-    assert (caught.value.code, caught.value.reason) == ("connection_unavailable", reason)
+    expected_code = PROVIDER_POLICY_REFUSAL if reason == "missing_credential" else "connection_unavailable"
+    assert (caught.value.code, caught.value.reason) == (expected_code, reason)
     # The twin: the same settings still serve every other connection.
     assert resolve_target("openai::gpt", _settings(rows))["api_key"] == "oa"
 

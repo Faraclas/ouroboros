@@ -26,6 +26,7 @@ class TestLlmClientRefresh(unittest.TestCase):
         _FakeOpenAI.created.clear()
 
     def test_runtime_client_refreshes_when_env_key_changes(self):
+        from ouroboros.credential_refusal import CredentialMissing
         from ouroboros.llm import LLMClient
 
         fake_openai = types.SimpleNamespace(
@@ -34,6 +35,10 @@ class TestLlmClientRefresh(unittest.TestCase):
         with patch.dict(sys.modules, {"openai": fake_openai}):
             with patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}, clear=False):
                 client = LLMClient()
+                with self.assertRaises(CredentialMissing):
+                    client._get_client()
+
+            with patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-old-key"}, clear=False):
                 first = client._get_client()
 
             with patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-new-key"}, clear=False):
@@ -41,7 +46,7 @@ class TestLlmClientRefresh(unittest.TestCase):
 
         self.assertIsNot(first, second)
         self.assertEqual(len(_FakeOpenAI.created), 2)
-        self.assertEqual(_FakeOpenAI.created[0].kwargs["api_key"], "")
+        self.assertEqual(_FakeOpenAI.created[0].kwargs["api_key"], "sk-or-old-key")
         self.assertEqual(_FakeOpenAI.created[1].kwargs["api_key"], "sk-or-new-key")
 
     def test_explicit_api_key_does_not_track_env_changes(self):

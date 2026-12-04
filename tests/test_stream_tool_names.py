@@ -268,7 +268,10 @@ def test_only_host_assembled_later_limit_controls_admission(isolated, asynchrono
 
     other = {**raw, "usage": {**raw["usage"], LATER_OUTPUT_LIMIT_USAGE_KEY: "length",
                               "stream_receipt": raw["_stream_receipt"]}}
-    _, usage = LLMClient()._normalize_remote_response(other, target(), skip_cost_fetch=True)
+    _, usage = LLMClient()._normalize_remote_response(other, target(), skip_cost_fetch=True,
+                                                       wire_completion=SimpleNamespace())
     assert LATER_OUTPUT_LIMIT_USAGE_KEY not in usage and "stream_receipt" not in usage
+    _, legacy_usage = LLMClient()._normalize_remote_response(other, target(), skip_cost_fetch=True)
+    assert LATER_OUTPUT_LIMIT_USAGE_KEY not in legacy_usage
     _take_response_facts(usage, msg, facts)
     assert LATER_OUTPUT_LIMIT_USAGE_KEY not in facts  # the previous accepted reply does not speak for this one

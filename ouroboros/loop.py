@@ -767,15 +767,14 @@ def run_llm_loop(
                 limit_ctx.budget_tail = "no_tool"
                 working_checkpoint.save_or_log(limit_ctx, "post_batch")
                 _emit_round_progress(content, msg, emit_progress, llm_trace)
-                pending_no_tool_budget = True
-                continue
             # Every metered response counts as nanny progress; its delegate verb requests
             # anchor here, before the batch's saves or a park (a cold tail replays none).
             _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
             if not tool_calls:
-                final_result = _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, assistant_message=msg)
+                final_result = (None if cut_batch
+                                else _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, assistant_message=msg))
                 if final_result is None:
-                    # Unfinished: the loop continues and keeps spending, so it
+                    # Unfinished or a cut batch that started nothing: the loop continues and keeps spending, so it
                     # rejoins the SAME budget tail a tool round does. A ready
                     # answer returns above and buys no extra wrap-up.
                     pending_no_tool_budget = True

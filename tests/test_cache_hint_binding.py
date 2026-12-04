@@ -170,7 +170,7 @@ def test_native_anthropic_marked_requests_keep_binding_and_container_fallback(
     tmp_path, monkeypatch, asynchronous, param, allowed,
 ):
     import requests
-    target = _target(provider="anthropic", model="claude-future")
+    target = {**_target(provider="anthropic", model="claude-future"), "api_key": "sk-ant-fixture"}
     sent = []
     def post(url, **kwargs):
         sent.append(copy.deepcopy(kwargs["json"]))

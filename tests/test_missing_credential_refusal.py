@@ -26,12 +26,13 @@ CHECK = "Check the connection in Settings › Accounts and keys, or choose anoth
 
 def _refused_at_once(error, where, model):
     """The one refusal: unavailable to readers, typed permanent, no wait, nothing dispatched, its words the turn's reason."""
+    from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL
     from ouroboros.transport_custody import ProviderNotDispatched
 
     assert isinstance(error, ConnectionUnavailable) and isinstance(error, ProviderNotDispatched)
     assert error.reason == "missing_credential"
-    assert error.code == "missing_credential" and model_wait_reason(error) == ""
-    assert error.display_message == (
+    assert error.code == PROVIDER_POLICY_REFUSAL and model_wait_reason(error) == "" and error.route_withheld is True
+    assert error.route_caution == error.display_message == (
         f"This request could not get an API key for {where}, so {model} was not asked. {CHECK}")
 
 

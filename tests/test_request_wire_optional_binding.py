@@ -130,7 +130,7 @@ def test_native_anthropic_uses_the_same_rejection_ownership(
     import json
     import requests
 
-    target = _target("anthropic", "claude-future")
+    target = {**_target("anthropic", "claude-future"), "api_key": "sk-ant-fixture"}
     error = {"type": "invalid_request_error", "param": param,
              "message": f"Unsupported parameter: {param}. Use temperature instead.", **fields}
     sent = []

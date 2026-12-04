@@ -409,7 +409,7 @@ def _owner_update_settings(
                 return
             to_write = dict(proposed)
         else:
-            from ouroboros.gateway.owner_authorship import in_force, landed_document, saved_document
+            from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, saved_document
             from ouroboros.settings_integrity import skill_environ
 
             present, environ = _config.SETTINGS_PATH.exists(), skill_environ()
@@ -420,17 +420,15 @@ def _owner_update_settings(
             proposed = transform(deepcopy(view))
             if proposed is None:
                 return
-            proposed_typed = _config.coerce_settings_raw(proposed)
-            before_typed = _config.coerce_settings_raw(view)
-            decided = set(authored_keys) | {
-                key for key in proposed_typed if key not in before_typed or proposed_typed[key] != before_typed[key]}
+            decided = set(authored_keys) | changed_keys(proposed, view)
             if isinstance(transform, _SavedDocumentFields):
                 decided.update(transform.changes)
+            if not present and not decided:
+                return
             to_write = landed_document(proposed, view=view, saved=saved_document(raw, document),
                                        decided=decided, environ=environ)
-            # Preserve the persistence prologue's explicit-authority checks for protected/default choices.
-            authored_keys = tuple(set(authored_keys) | (transform.changes.keys()
-                                 if isinstance(transform, _SavedDocumentFields) else set()))
+            # Keep what owner_authorship landed (carried bounds and pinned defaults included).
+            authored_keys = tuple(to_write)
         to_write = _config.prepare_settings_for_persist(
             to_write, authored_keys=authored_keys,
             allow_context_lowering=allow_context_lowering,
