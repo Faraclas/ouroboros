@@ -597,7 +597,11 @@ class _OpenAICompatibleLaneMixin:
         if "service_tier" in resp_dict:
             usage["service_tier"] = resp_dict["service_tier"]
         attach_processing_receipt(target, usage)
-        if isinstance(resp_dict.get("_stream_receipt"), dict):
+        from ouroboros._usage_response import LATER_OUTPUT_LIMIT_USAGE_KEY
+        from ouroboros.llm_stream import AssembledResponse
+        usage.pop("stream_receipt", None)
+        usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, None)
+        if isinstance(wire_completion, AssembledResponse) and isinstance(resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
@@ -647,6 +651,9 @@ class _OpenAICompatibleLaneMixin:
             usage["response_finish_reason"] = _bounded_response_metadata_label(
                 first_choice.get("finish_reason"),
             )
+        later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}
+        if label := later.get(str(first_choice.get("index"))):
+            usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = label
         response_provider = _bounded_response_metadata_label(resp_dict.get("provider"))
         if response_provider is not None:
             # This optional upstream serving label never replaces the accounting

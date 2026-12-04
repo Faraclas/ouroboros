@@ -5,22 +5,53 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import itertools
 import json
 import logging
 import pathlib
+import re
 import threading
+import time
 from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ouroboros import chat_uploads
+from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.config import DATA_DIR
 from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
 from ouroboros.utils import json_dumps, utc_now_iso
 
 log = logging.getLogger(__name__)
 
+# The close code of the browser's silence watchdog (``web/modules/ws.js``): an application code
+# (RFC 6455 4000-4999) whose reason carries only the fields below, each a bounded integer.
+WATCHDOG_CLOSE_CODE = 4408
+_WATCHDOG_REASON_FIELDS = {
+    "silent_ms": re.compile(r"[0-9]{1,10}"),
+    "tick_gap_ms": re.compile(r"[0-9]{1,10}"),
+    "hidden": re.compile(r"[01]"),
+}
+_SERIALS = itertools.count(1)
+
+
+class _ConnStats:
+    """In-memory telemetry for one open WebSocket, reported on its single disconnect line."""
+
+    __slots__ = ("serial", "opened", "sent", "sent_kind", "sending", "beat_late_max", "cause")
+
+    def __init__(self) -> None:
+        self.serial = next(_SERIALS)
+        self.opened = time.monotonic()
+        self.sent: float | None = None
+        self.sent_kind = ""
+        self.sending: float | None = None
+        self.beat_late_max = 0.0
+        self.cause = ""
+
+
 _ws_clients: list[WebSocket] = []
+_ws_stats: dict[int, _ConnStats] = {}
 _ws_lock = threading.Lock()
 _event_loop: asyncio.AbstractEventLoop | None = None
 
@@ -96,15 +127,42 @@ def has_ws_clients() -> bool:
         return bool(_ws_clients)
 
 
-async def close_all_ws(*, code: int = 1012, reason: str = "Server restarting") -> None:
-    """Close every connected browser websocket best-effort."""
+def note_loop_lateness(late_sec: float) -> None:
+    """On the loop, at every heartbeat (``server_runtime.ws_heartbeat_loop``): each open connection keeps the
+    largest ASGI loop lateness it lived through, so a gap survives until its disconnect line reports it."""
     with _ws_lock:
-        clients = list(_ws_clients)
-    for ws in clients:
+        stats_list = [st for ws in _ws_clients if (st := _ws_stats.get(id(ws))) is not None]
+    for stats in stats_list:
+        stats.beat_late_max = max(stats.beat_late_max, late_sec)
+
+
+async def close_all_ws(*, code: int = 1012, reason: str = "Server restarting") -> None:
+    """Close every connected browser websocket best-effort; each disconnect line names the server's close."""
+    with _ws_lock:
+        pairs = [(ws, _ws_stats.get(id(ws))) for ws in _ws_clients]
+    for ws, stats in pairs:
+        if stats is not None:
+            stats.cause = f"server_close:{code}"
         try:
             await ws.close(code=code, reason=reason)
         except Exception:
             pass
+
+
+async def _send_one(ws: WebSocket, data: str, msg_type: str, stats: _ConnStats | None) -> None:
+    if stats is not None:
+        stats.sending = time.monotonic()
+    try:
+        await ws.send_text(data)
+    except Exception as exc:
+        if stats is not None:
+            stats.sending = None
+            if not stats.cause:
+                stats.cause = f"write_error:{type(exc).__name__[:64]}"
+        raise
+    if stats is not None:
+        stats.sent, stats.sending = time.monotonic(), None
+        stats.sent_kind = "heartbeat" if msg_type == "heartbeat" else "other"
 
 
 async def broadcast_ws(msg: dict) -> None:
@@ -112,15 +170,15 @@ async def broadcast_ws(msg: dict) -> None:
     data = json_dumps(msg, ensure_ascii=False, default=str)
     msg_type = str(msg.get("type", "unknown"))
     with _ws_lock:
-        clients = list(_ws_clients)
-        total_clients = len(clients)
+        pairs = [(ws, _ws_stats.get(id(ws))) for ws in _ws_clients]
+        total_clients = len(pairs)
     dead = []
     # WS4: send to all clients CONCURRENTLY — one slow / half-open client no longer
     # head-of-lines the broadcast (and the heartbeat) to every other client.
     results = await asyncio.gather(
-        *(ws.send_text(data) for ws in clients), return_exceptions=True
+        *(_send_one(ws, data, msg_type, stats) for ws, stats in pairs), return_exceptions=True
     )
-    for ws, result in zip(clients, results):
+    for (ws, _stats), result in zip(pairs, results):
         if isinstance(result, BaseException):
             log.info(
                 "WebSocket send failed for msg type=%s; dropping client (%s)",
@@ -346,16 +404,53 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
             log.debug("WebSocket closed before its chat failure notice", exc_info=True)
 
 
+def watchdog_reason_fields(reason: Any) -> list[str]:
+    """The fields the browser's watchdog puts in its close reason (``silent_ms=<n> tick_gap_ms=<n> hidden=<0|1>``),
+    parsed strictly: only those keys, each once, with a bounded integer (``hidden``: 0 or 1). Anything else in the
+    reason is dropped, never echoed; the reason itself is at most 123 bytes (RFC 6455)."""
+    fields: dict[str, str] = {}
+    for token in str(reason or "").split():
+        key, sep, value = token.partition("=")
+        pattern = _WATCHDOG_REASON_FIELDS.get(key)
+        if sep and pattern is not None and key not in fields and pattern.fullmatch(value):
+            fields[key] = value
+    return [f"{key}={fields[key]}" for key in _WATCHDOG_REASON_FIELDS if key in fields]
+
+
+def _close_facts(stats: _ConnStats, code: int | None, reason: Any) -> str:
+    """One disconnect's facts, in a bounded line: the ASGI close code as received (no code at all is ``unknown``;
+    1005 and 1006 stay what they are, never read as an initiator), the watchdog's own fields when the code is
+    ours, and what the connection kept: age, last completed send and its kind, the age of a send still awaited,
+    the largest loop lateness it lived through (a beat overdue right now included) and a cause only the server knows."""
+    now = time.monotonic()
+    facts = [f"conn={stats.serial}", f"code={'unknown' if code is None else code}"]
+    if code == WATCHDOG_CLOSE_CODE:
+        facts += watchdog_reason_fields(reason)
+    facts += [
+        f"age={now - stats.opened:.1f}s",
+        f"last_send={stats.sent_kind}:{now - stats.sent:.1f}s" if stats.sent is not None else "last_send=none",
+        f"in_flight={now - stats.sending:.1f}s" if stats.sending is not None else "in_flight=none",
+        f"beat_late_max={max(stats.beat_late_max, ASGI_BEAT.overdue(now)):.1f}s",
+    ]
+    if stats.cause:
+        facts.append(f"cause={stats.cause}")
+    return " ".join(facts)
+
+
 async def ws_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
+    stats = _ConnStats()
     with _ws_lock:
         _ws_clients.append(websocket)
+        _ws_stats[id(websocket)] = stats
         total = len(_ws_clients)
-    log.info("WebSocket client connected (total: %d)", total)
+    log.info("WebSocket client connected (total: %d) conn=%d", total, stats.serial)
     # Tail of this socket's chat acceptances: each waits for the one before it,
     # so its chat frames settle in receive order while the loop keeps receiving.
     accepting: asyncio.Task | None = None
     controls: set[asyncio.Task] = set()
+    close_code: int | None = None  # the ASGI disconnect's code; None: the loop ended without one
+    close_reason = ""
     try:
         while True:
             data = await websocket.receive_text()
@@ -470,8 +565,8 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                         bridge.ui_send(payload, **send_kwargs)
                 except Exception:
                     await websocket.send_text(_initialization_notice(str(msg.get("client_message_id") or ""), thread_id))
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        close_code, close_reason = (exc.code if type(exc.code) is int else None), exc.reason
     except Exception as exc:
         log.warning("WebSocket error: %s", exc)
     finally:
@@ -480,8 +575,9 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 _ws_clients.remove(websocket)
             except ValueError:
                 pass
+            _ws_stats.pop(id(websocket), None)
             total = len(_ws_clients)
-        log.info("WebSocket client disconnected (total: %d)", total)
+        log.info("WebSocket client disconnected (total: %d) %s", total, _close_facts(stats, close_code, close_reason))
         if accepting is not None:
             # Received chat frames keep custody through disconnect or cancellation:
             # the socket task returns only after each settled row → queue → echo.
@@ -491,10 +587,13 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
 
 __all__ = [
+    "WATCHDOG_CLOSE_CODE",
     "broadcast_ws",
     "broadcast_ws_sync",
     "close_all_ws",
     "has_ws_clients",
+    "note_loop_lateness",
     "set_event_loop",
+    "watchdog_reason_fields",
     "ws_endpoint",
 ]

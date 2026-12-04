@@ -144,6 +144,14 @@ def trust_ssl_context():
     return context
 
 
+def create_mcp_verified_http_client(verify, headers=None, timeout=None, auth=None):
+    import httpx2
+    from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
+    if timeout is None:
+        timeout = httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT)
+    return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, verify=verify)
+
+
 def verify_kwargs() -> Dict[str, Any]:
     """``{"verify": <SSLContext>}`` for an httpx constructor, ``{}`` without the setting."""
     context = trust_ssl_context()
@@ -303,8 +311,11 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     """
     import openai
 
+    from ouroboros.credential_refusal import require_key
+
+    require_key(target)
     base = openai.AsyncOpenAI if async_client else openai.OpenAI
-    if not target.get("keyless") or str(target.get("api_key") or ""):
+    if not target.get("keyless") or str(target.get("api_key") or "").strip():
         return base
     keyless = _keyless_client_classes.get(base)
     if keyless is None:

@@ -57,8 +57,14 @@ _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _VERDICT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_ -]{0,39}$")
 _PR_URL_RE = re.compile(r"^https://([^/]+)/([^/]+)/([^/]+)/pull/(\d+)")
 _BODY_BLOCK_RE = re.compile(r"<!-- ouroboros:merge-receipt [0-9a-f]+ -->.*?<!-- /ouroboros:merge-receipt -->", re.S)
-_PR_FIELDS = ("number,state,url,title,body,comments,headRefOid,baseRefName,baseRefOid,mergeStateStatus,"
-              "isDraft,autoMergeRequest,mergeCommit,mergedAt")
+# gh 2.46 cannot export baseRefOid from pr view. Read one same-PR snapshot,
+# not the current tip of its base branch; keep gh's complete comment walk.
+_PR_SNAPSHOT_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    number url body state headRefOid baseRefName baseRefOid mergeStateStatus isDraft
+    autoMergeRequest { enabledAt } mergeCommit { oid } mergedAt
+  } }
+}"""
 _UNRESOLVED = ("intent_recorded", "effect_attempted")
 
 Gh = Callable[..., Any]  # (args, timeout=...) -> GhResult-like (ok, text, exit_code, http_status, failure)
@@ -407,8 +413,10 @@ def card_row_text(receipt: Dict[str, Any]) -> str:
     loud = "⚠️ " if (coverage.get("status") != "covers_head" or coverage.get("gaps")
                      or outcome.get("status") != "merged" or not record_approves(record)) else "✅ "
     if record:
-        source = f"; review source: record, verdict {(record.get('verdict') or {}).get('aggregate') or 'unknown'}" + (
-            "" if record.get("state") == "settled" else f" ({record.get('state') or 'unknown'})")
+        verdict = (record.get("verdict") or {}).get("aggregate") or "unknown"
+        source = ("; not reviewed: refused before sending" if verdict == "NOT_DISPATCHED" and record.get("state") == "settled"
+                  else f"; review source: record, verdict {verdict}"
+                       + ("" if record.get("state") == "settled" else f" ({record.get('state') or 'unknown'})"))
     else:
         source = "; review source: declaration" if review.get("declared") else ""
     note = queued_earlier_note(receipt)
@@ -421,15 +429,43 @@ def card_row_text(receipt: Dict[str, Any]) -> str:
 # --- orchestration ---------------------------------------------------------------------
 
 
-def _read_pr(gh: Gh, number: int) -> Optional[Dict[str, Any]]:
-    res = gh(["pr", "view", str(number), "--json", _PR_FIELDS], timeout=30)
+def _read_pr_view(gh: Gh, number: int, fields: str) -> Optional[Dict[str, Any]]:
+    res = gh(["pr", "view", str(number), "--json", fields], timeout=30)
     if not getattr(res, "ok", False):
         return None
     try:
         data = json.loads(res.text)
     except (TypeError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    return data if isinstance(data, dict) and data.get("number") == number else None
+
+
+def _read_pr(gh: Gh, number: int, *, expected_url: str = "") -> Optional[Dict[str, Any]]:
+    view = _read_pr_view(gh, number, "number,url,comments")
+    url = str((view or {}).get("url") or "")
+    target = _PR_URL_RE.fullmatch(url)
+    if not target or int(target.group(4)) != number or (expected_url and url != expected_url):
+        return None
+    host, owner, name, _ = target.groups()
+    result = gh(["api", "graphql", "--hostname", host, "--input", "-"], timeout=30,
+                input_data=json.dumps({"query": _PR_SNAPSHOT_QUERY,
+                                       "variables": {"owner": owner, "name": name, "number": number}}))
+    if not getattr(result, "ok", False):
+        return None
+    try:
+        answer = json.loads(result.text)
+        snapshot = None if answer.get("errors") else answer["data"]["repository"]["pullRequest"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if (not isinstance(snapshot, dict) or snapshot.get("url") != url or snapshot.get("number") != number
+            or not isinstance(snapshot.get("body"), str) or not isinstance(snapshot.get("isDraft"), bool)
+            or not all(isinstance(snapshot.get(key), str) and snapshot[key]
+                       for key in ("state", "baseRefName", "mergeStateStatus"))
+            or not all(len(_sha(snapshot.get(key))) in (40, 64) for key in ("baseRefOid", "headRefOid"))
+            or any(key not in snapshot or (snapshot[key] is not None and not isinstance(snapshot[key], dict))
+                   for key in ("autoMergeRequest", "mergeCommit"))):
+        return None
+    return {**snapshot, "comments": (view or {}).get("comments") or []}
 
 
 def _observed(pr: Dict[str, Any]) -> Dict[str, Any]:
@@ -486,19 +522,21 @@ def _publish(ctx: Any, gh: Gh, gh_api: Gh, receipt: Dict[str, Any], drive_root: 
     body_status: Dict[str, Any] = {"status": "gap"}
     # Re-read at the publication boundary, not the pre-merge snapshot. An edit
     # is unnecessary when a lost reply already left the exact block in place.
-    latest = _read_pr(gh, receipt["number"])
+    latest = _read_pr_view(gh, receipt["number"], "number,url,body")
     res = None
-    target = _PR_URL_RE.fullmatch(str((receipt.get("repo") or {}).get("url") or ""))
+    url = str((receipt.get("repo") or {}).get("url") or "")
+    target = _PR_URL_RE.fullmatch(url)
     if target is None or int(target.group(4)) != receipt["number"]:
         target = None
         body_status["reason"] = "target_unavailable"
-    if target is not None and latest is not None and block not in str(latest.get("body") or ""):
+    if (target is not None and latest is not None and latest.get("url") == url
+            and isinstance(latest.get("body"), str) and block not in latest["body"]):
         # REST edits only the body; gh pr edit also queries organization metadata.
         res = gh_api(["api", f"repos/{target.group(2)}/{target.group(3)}/pulls/{receipt['number']}",
                       "--hostname", target.group(1), "--method", "PATCH", "--input", "-"], timeout=60,
                      input_data=json.dumps({"body": upsert_body(latest.get("body") or "", block)}))
-    readback = _read_pr(gh, receipt["number"])
-    if target is not None and readback is not None and block in str(readback.get("body") or ""):
+    readback = _read_pr_view(gh, receipt["number"], "number,url,body")
+    if target is not None and readback is not None and readback.get("url") == url and block in str(readback.get("body") or ""):
         body_status = {"status": "published"}
     else:
         body_status.setdefault("reason", "readback_missing_block" if getattr(res, "ok", False) else str(
@@ -712,7 +750,7 @@ def run_pr_merge(ctx: Any, gh: Gh, gh_api: Gh, *, drive_root: Any, task_id: str,
         write_receipt(drive_root, task_id, receipt)
     except Exception:
         pass  # the durable intent retains unknown custody
-    after = _read_pr(gh, number)
+    after = _read_pr(gh, number, expected_url=repo["url"])
     receipt.update(state="settled", observed_after=_observed(after) if after else {},
                    outcome=_outcome(after, gh_api, own_effect_ok=receipt["effect"]["ok"],
                                     effect_definite=receipt["effect"]["failure"] in (

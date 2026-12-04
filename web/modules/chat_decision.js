@@ -60,6 +60,8 @@ export function createChatDecision({
     showToast,
     fetchDetail = null,
     onDomWrite = (mutate) => mutate(),
+    // The room's reading owner (chat_reading_position.js): its rest and what of the feed shows.
+    reading = () => null,
     isMain = false,
     chatId = 1,
     projectId = '',
@@ -205,7 +207,8 @@ export function createChatDecision({
     // pointer row (project_dialogue.project_question_pointer), so an unchanged row writes
     // nothing. The first confirmed answer from any source — a press here, the Project form or
     // another device (quiz_state), a history or census snapshot — shows the recorded result for
-    // MIRROR_SETTLE_MS and then removes only this Main copy after recorded delivery is complete.
+    // at least MIRROR_SETTLE_MS; once recorded delivery is complete, only this Main copy goes, at the feed's rest and
+    // unseen (retire), never from under the reader's eyes, a finger or a moving feed.
     // A census that stops naming a copy proves no outcome: every unsettled copy but a replaced record
     // stays the same node until its own canonical read decides (revalidateMirror).
     // Undischarged answers/closures stay available; lifecycle only moves forward, so a stale
@@ -303,12 +306,29 @@ export function createChatDecision({
         }
         if (view.settling || mirrors.get(view.key) !== view) return;
         view.settling = true;
-        view.timer = setTimeout(() => removeMirror(view), MIRROR_SETTLE_MS);
+        view.timer = setTimeout(() => { view.timer = null; retire(view); }, MIRROR_SETTLE_MS);
+    }
+
+    // A settled copy goes at the feed's rest, once nothing of it shows and its going moves no line that does; while
+    // it shows or the feed moves it stays, and its room's next rest looks again (chat_reading_position: whenResting).
+    function retire(view) {
+        const rest = reading();
+        if (!rest) { removeMirror(view); return; }
+        if (view.retirement) return;
+        view.retirement = rest.whenResting(() => {
+            if (mirrors.get(view.key) !== view || (!view.settling && view.row.quiz_state !== 'superseded')) { view.retirement = null; return true; }
+            if (!rest.unseen(view.bubble)) return false;
+            view.retirement = null;
+            removeMirror(view);
+            return true;
+        });
     }
 
     function releaseMirror(view) {
         clearTimeout(view.timer);
         view.timer = null;
+        view.retirement?.();
+        view.retirement = null;
         view.disposeMarkdown?.();
         if (view.card) submissions.release(view.card);
         view.disposeMarkdown = null;
@@ -464,7 +484,7 @@ export function createChatDecision({
                     // copy through the settle interval; a missing, failed, foreign or owed read keeps it,
                     // and the next such census reads again: a copy no read can prove costs one read per
                     // census while it stays shown. Only a replaced record leaves with absence.
-                    if (view.row.quiz_state === 'superseded') removeMirror(view);
+                    if (view.row.quiz_state === 'superseded') retire(view);
                     else if (!view.revalidationPending) revalidateMirror(view);
                 } else {
                     view.needsValidation = true;

@@ -1,6 +1,6 @@
 # 5. Supervisor Loop
 
-`server.py::_run_supervisor()` owns the pooled scheduling tick and lifecycle lock. Cancellation intent precedes teardown. Its admission, waits, controls and maintenance keep intent, outcome and money separate; unknown is not zero or absence.
+`server.py::_run_supervisor()` owns the pooled scheduling tick and lifecycle lock. Cancellation intent precedes teardown. Its admission, waits, controls and maintenance keep intent, outcome and money separate; unknown is not zero or absence. `ouroboros/asgi_beat.py` tracks ASGI loop heartbeats for liveness `asgi_loop_late` telemetry alongside `gateway/ws.py`.
 
 ### Tick and locks
 
@@ -24,7 +24,7 @@ Admission names runs without model calls; `task_named` never uses status as a ti
 
 `_claim_worker_launch` reserves the row and the slot under Q; the lane reads the schedule control, then puts only after the dispatch marks commit in one write, before anything says `possible` (`_commit_launch`); snapshots never replay a put. Contention is demand, not refusal: the lane retries the same row, attempt and marks; a refusal frees the slot, the row stays demand. Dispatch, hold release and deadline expiry read the loop's `governing_continuation`; saved successors need the frozen source and prior `admitted_dispatch_attempt` (§6). Proven no-put callers bind source/attempt/claim to terminalization, rechecked by the reaper; terminal rows stay terminal; accepted/sealed roots' descendants stay fenced except exact pauses. `task_status.execution_observation` keeps fresh activity apart from lifecycle; only pooled work admits worker-boot orphan inference.
 
-`workspace_preparation` owns off-thread child admission. Memory claims precede copies on the copy lane (preparation-time bytes); readonly and receipt-then-put admissions use the admission lane. Requests are never re-put. Typed refusals wait on confirmed contention only for the same receipt publication/readback, never repeating provisioning or notice. Direct-child-count pre-checks refuse no unknown count; the interlocked re-check decides (`control_delegation.schedule_delegation_refusal`). Startup/reconciliation `recover_interrupted_preparations` settles proven preparation loss as never admitted, keeping uncertain admissions (§10.19). `forward_to_worker` reaches requested children. Entry: `events_schedule_task`, `task_admission`.
+`task_results.new_task_id` mints fresh random ids (16 lowercase hex). `workspace_preparation` owns off-thread child admission. Memory claims precede copies on the copy lane (preparation-time bytes); readonly and receipt-then-put admissions use the admission lane. Requests are never re-put. Typed refusals wait on confirmed contention only for the same receipt publication/readback, never repeating provisioning or notice. Direct-child-count pre-checks refuse no unknown count; the interlocked re-check decides (`control_delegation.schedule_delegation_refusal`). Startup/reconciliation `recover_interrupted_preparations` settles proven preparation loss as never admitted, keeping uncertain admissions (§10.19). `forward_to_worker` reaches requested children. Entry: `events_schedule_task`, `task_admission`.
 
 ### Schedules and follow-ups
 

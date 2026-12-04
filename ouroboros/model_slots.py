@@ -234,9 +234,13 @@ def _persisted_role(role: str) -> tuple[str, str]:
 
 
 def model_role_setting_keys(role: str) -> tuple[str, ...]:
-    """The settings key a wait card's persistence of ``role`` authors (none for a catalog row's role)."""
-    key = MODEL_ROLE_SETTINGS.get(_persisted_role(role)[0], "")
-    return (key,) if key else ()
+    """Keys a wait card authors together, including an explicit default locality or account."""
+    family, _ = _persisted_role(role)
+    if key := MODEL_ROLE_SETTINGS.get(family):
+        local_key = f"USE_LOCAL_{family.upper()}"
+        return (key, MODEL_ACCOUNTS_KEY, local_key) if local_key in SETTINGS_DEFAULTS and family != "fallback" else (
+            key, MODEL_ACCOUNTS_KEY)
+    return ("OUROBOROS_SUBAGENTS",) if family in ("reviewer", "subagent") else ()
 
 
 def apply_model_role_override(settings: dict, *, role: str, model: str,

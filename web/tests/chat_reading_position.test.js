@@ -687,3 +687,52 @@ test('a sideways finger (the drawer, a swipe to reply) is not reading; a vertica
     assert.equal(f.reading.stick, false, 'a vertical move past the slop is reading back: following ends');
     assert.deepEqual(navigation, [-1]);
 });
+
+test('whenResting waits for two scroll-free frames after the reader moves, and for the room to show', t => {
+    const f = fixture(t);
+    f.reading.cancel();  // no place pending
+    f.reading.bindGestures(() => {});
+    let ran = 0;
+    f.reading.whenResting(() => { ran++; });
+    assert.equal(f.reading.resting, true);
+    f.gesture({ type: 'wheel', deltaY: -10, timeStamp: 1 });
+    assert.equal(f.reading.resting, false, 'a wheel move is not rest');
+    f.frame(); f.feed.scrollTop = 40; f.reading.scroll();  // a scroll inside the window
+    f.frame();
+    assert.equal(ran, 0, 'the scroll keeps it moving: the check starts over');
+    let frames = 0;
+    while (!ran && frames < 10) { f.frame(); frames++; }
+    assert.ok(frames >= 2, 'a scroll-free pair of frames follows before it runs');
+    assert.deepEqual([ran, f.reading.resting], [1, true], 'the movement ended and the task ran once');
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.equal(ran, 1);
+    f.hide();
+    f.reading.whenResting(() => { ran++; });
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.equal(ran, 1, 'a room not shown waits');
+});
+
+test('a task answering false waits for the next rest; its cancel withdraws it; unseen reads the band', t => {
+    const f = fixture(t);
+    f.reading.cancel();
+    let answers = [false, true], ran = 0;
+    f.reading.whenResting(() => { ran++; return answers.shift(); });
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.equal(ran, 1, 'false keeps it, but only the next rest looks again');
+    f.reading.scroll(); for (let i = 0; i < 6; i++) f.frame();
+    assert.equal(ran, 2);
+    const off = f.reading.whenResting(() => { ran++; });
+    off();
+    f.reading.scroll(); for (let i = 0; i < 6; i++) f.frame();
+    assert.equal(ran, 2, 'cancelled');
+    const rect = (top, bottom) => ({ top, bottom, height: bottom - top });
+    const node = (top, bottom) => ({ isConnected: true, inFeed: true, getBoundingClientRect: () => rect(top, bottom), getClientRects: () => [1],
+        nextElementSibling: null, previousElementSibling: null });
+    f.feed.getBoundingClientRect = () => ({ top: 0, bottom: 500, height: 500 });
+    f.feed.offsetHeight = 500;
+    assert.equal(f.reading.unseen(node(100, 200)), false, 'in the feed: seen');
+    assert.equal(f.reading.unseen({ isConnected: false }), true, 'gone: unseen');
+    f.feed.scrollTop = 300; f.feed.scrollHeight = 2000;
+    assert.equal(f.reading.unseen(node(-300, -200)), 'above');
+    assert.equal(f.reading.unseen(node(600, 700)), 'below');
+});

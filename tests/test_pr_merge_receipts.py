@@ -51,7 +51,16 @@ class FakeGh:
         if args[:2] == ["pr", "view"]:
             if self.fail_view_after_merge and any(c[:2] == ["pr", "merge"] for c in self.calls):
                 return github.GhResult(False, "⚠️ GH_ERROR: boom", 1, 502, "exit")
-            return github.GhResult(True, json.dumps(self.pr), 0, None, "")
+            fields = args[args.index("--json") + 1].split(",")
+            assert "baseRefOid" not in fields  # unavailable in gh pr view
+            return github.GhResult(True, json.dumps({key: self.pr[key] for key in fields}), 0, None, "")
+        if args[:2] == ["api", "graphql"]:
+            request = json.loads(input_data)
+            host, owner, name, number = merge_receipts._PR_URL_RE.fullmatch(self.pr["url"]).groups()
+            assert args == ["api", "graphql", "--hostname", host, "--input", "-"]
+            assert request["variables"] == {"owner": owner, "name": name, "number": int(number)}
+            assert "baseRefOid" in request["query"] and "headRefOid" in request["query"]
+            return github.GhResult(True, json.dumps({"data": {"repository": {"pullRequest": self.pr}}}), 0, None, "")
         if args[:2] == ["pr", "merge"]:
             self.merge_inputs.append(input_data)
             row = load_task_result(self.drive_root, "merge-task") or {}
@@ -466,16 +475,13 @@ def test_successful_body_patch_needs_readback_and_recovers_without_second_merge(
 
 @pytest.mark.parametrize("url", ["", "unknown", "https://github.com/octo/demo", URL + "junk",
                                  "https://github.com/octo/demo/pull/8"])
-def test_unknown_body_target_is_an_explicit_gap_without_default_repo_write(world, url):
+def test_unknown_snapshot_target_refuses_before_recording_or_writing(world, url):
     world.gh.pr["url"] = url
     description = world.gh.pr["body"]
-    assert "not confirmed" in _merge(world)
-    (receipt,) = _receipts(world)
-    assert receipt["outcome"]["status"] == "merged"
-    assert receipt["publication"]["body"] == {"status": "gap", "reason": "target_unavailable"}
-    assert receipt["publication"]["card"]["status"] == "owed"
+    assert "pr_unreadable" in _merge(world)
+    assert _receipts(world) == []
     assert world.gh.pr["body"] == description
-    assert not any(c[:2] == ["pr", "edit"] or "PATCH" in c for c in world.gh.calls)
+    assert [c[:2] for c in world.gh.calls] == [["pr", "view"]]
 
 
 def test_the_body_block_replaces_an_older_receipt_and_the_checklist_is_recognized(world):
@@ -761,3 +767,33 @@ def test_merge_body_uses_stdin_at_github_body_limit(world, monkeypatch, method, 
     else:
         assert args == [*prefix, "--body-file", "-"]
         assert stdin == body.rstrip() + "\n\n" + qualification.commit_summary(_receipts(world)[0]["qualification"])
+
+
+@pytest.mark.parametrize("shape", ["graphql_errors", "other_pr", "missing_base"])
+def test_incoherent_pr_snapshot_never_admits_a_merge(world, monkeypatch, shape):
+    def transport(args, *a, **kw):
+        result = world.gh(args, *a, **kw)
+        if args[:2] != ["api", "graphql"]:
+            return result
+        body = json.loads(result.text)
+        snapshot = body["data"]["repository"]["pullRequest"]
+        if shape == "graphql_errors":
+            body["errors"] = [{"message": "partial"}]
+        elif shape == "other_pr":
+            snapshot["number"] = 8
+        else:
+            del snapshot["baseRefOid"]
+        return github.GhResult(True, json.dumps(body), 0, None, "")
+
+    monkeypatch.setattr(github, "_gh_run", transport)
+    assert "pr_unreadable" in _merge(world)
+    assert _receipts(world) == []
+    assert [c[:2] for c in world.gh.calls] == [["pr", "view"], ["api", "graphql"]]
+
+
+def test_not_dispatched_review_never_reads_as_a_review_verdict():
+    receipt = {"number": 7, "outcome": {"status": "merged"},
+               "review": {"record": {"state": "settled", "verdict": {"aggregate": "NOT_DISPATCHED"}}}}
+    card = merge_receipts.card_row_text(receipt)
+    assert "not reviewed: refused before sending" in card
+    assert "verdict NOT_DISPATCHED" not in card and not card.startswith("✅")

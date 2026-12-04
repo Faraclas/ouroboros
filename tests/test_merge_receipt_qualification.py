@@ -80,8 +80,8 @@ def test_body_patch_uses_selected_repo_scoped_identity_without_org_access(world,
     assert writes == [{"body": expected}] and world.gh.pr["body"] == expected
     assert world.gh.pr["title"] == "demo"
     assert receipt["publication"]["card"]["status"] == "owed"
-    assert not any(c[:2] == ["pr", "edit"] or c[:2] == ["api", "graphql"] or c[0] == "auth"
-                   for c in world.gh.calls)
+    assert sum(c[:2] == ["api", "graphql"] for c in world.gh.calls) == 2  # snapshots, not publication
+    assert not any(c[:2] == ["pr", "edit"] or c[0] == "auth" for c in world.gh.calls)
 
 
 @pytest.mark.parametrize("failure", ["EOF", "HTTP 502: Bad Gateway (https://api.github.com/graphql)",

@@ -26,6 +26,7 @@ import json
 import re
 from typing import Any, Callable
 
+from ouroboros._usage_response import OUTPUT_LIMIT_FINISH_REASONS
 from ouroboros.llm_observability import observe_model_output
 
 
@@ -303,6 +304,7 @@ class ChatAccumulator(_Accumulator):
         self.on_generation_id = on_generation_id
         self.usage_reports: list[dict] = []
         self.terminal_usage_start: int | None = None
+        self.later_output_limits: dict[int, str] = {}
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -389,6 +391,9 @@ class ChatAccumulator(_Accumulator):
                                           usage=self.body.get("usage"), prior_usage=self.usage_reports)
             elif choice.get("finish_reason") not in (None, finish):
                 self._note(f"choice {index}: finish_reason {choice['finish_reason']!r} then {finish!r}; kept first")
+                if (finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
+                        and choice["finish_reason"].strip().lower() not in OUTPUT_LIMIT_FINISH_REASONS):
+                    self.later_output_limits.setdefault(index, finish.strip().lower())
             else:
                 choice["finish_reason"] = finish
         _snapshot(choice, {key: value for key, value in update.items()
@@ -751,6 +756,8 @@ class _StreamAssembly:
         facts = {"attempt_id": attempt_id, "complete": complete,
                  "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
                  "anomalies": self.accumulator.anomaly_facts()}
+        if isinstance(self.accumulator, ChatAccumulator) and self.accumulator.later_output_limits:
+            facts["later_output_limits"] = {str(index): label for index, label in self.accumulator.later_output_limits.items()}
         if error is not None:  # a failed reply's typed shape, never its text
             facts["model_output_received"] = self.accumulator.output_received()
             if isinstance(self.accumulator, ChatAccumulator) and getattr(error, "stream_prior_usage", None) is not None:

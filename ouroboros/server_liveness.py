@@ -581,6 +581,9 @@ def _start_supervisor_liveness_watchdog(
     watched_ident = loop_thread_ident if loop_thread_ident is not None else threading.get_ident()
 
     def _watch() -> None:
+        from ouroboros.asgi_beat import AsgiLateWatch
+        from ouroboros.gateway.ws import has_ws_clients
+        from ouroboros.server_process import _supervisor_stop  # the lifespan stop, read as AsgiLateWatch.tick reads it
         from supervisor.state import append_jsonl
         interval = min(15, max(1, deadline // 3))
         loop_alerted = False
@@ -588,14 +591,34 @@ def _start_supervisor_liveness_watchdog(
         stall: dict = {"samples": {}, "last_stack": []}  # its stack samples while the stall is open
         wedged_tasks: set[str] = set()
         turn_phases = _TurnPhaseWatch(interval)
-        while not _restart_requested.is_set() and not (stop_event is not None and stop_event.is_set()):
+        asgi_beat = AsgiLateWatch(_loop_thread_stack, has_ws_clients)
+        pass_started: Optional[float] = None  # when this watchdog's previous pass began
+
+        def stopped() -> bool:  # this generation ended (its own token), its lifespan stops or the process restarts
+            return (_restart_requested.is_set() or _supervisor_stop.is_set()
+                    or (stop_event is not None and stop_event.is_set()))
+
+        while not stopped():
+            slept_since = time.monotonic()
+            last_pass = 0.0 if pass_started is None else slept_since - pass_started  # the previous pass's own time
             time.sleep(interval)
+            if stopped():  # asked again on waking: an ended generation or a begun teardown reports nothing
+                break
             # ONE clock: both halves measure an ELAPSED GAP against stamps taken on
             # the monotonic clock (the loop-liveness tick here, and the chat-turn
             # heartbeat in agent.py), so a wall-clock jump — NTP step, DST/timezone
             # change, manual set, VM resume — can neither fabricate a stall/wedge
             # nor mask a real one on either half.
-            now = time.monotonic()
+            now = pass_started = time.monotonic()
+            # (0) The ASGI loop's own beat, looked at FIRST: its stamp and stack are taken before any row of
+            # this pass is written, so a beat that resumes while a sink below waits on the disk cannot erase
+            # the episode; the row, with this watchdog's own timing, is journaled at the end of the pass.
+            try:
+                late = asgi_beat.tick(now, now - slept_since - interval, last_pass)
+                asgi_row = {"ts": utc_now_iso(), **late} if late is not None else None
+            except Exception:
+                asgi_row = None
+                log.debug("ASGI beat watch failed", exc_info=True)
             # (1) Supervisor loop stall — new-message intake starvation.
             if _supervisor_loop_stalled(liveness[_STAMP], now, deadline):
                 if not loop_alerted:
@@ -676,6 +699,12 @@ def _start_supervisor_liveness_watchdog(
                 turn_phases.tick(now, dict(turns))
             except Exception:
                 log.debug("direct-turn phase watch failed", exc_info=True)
+            # (4) The ASGI observation of (0): one row per episode the loop falls a whole beat behind.
+            if asgi_row is not None:
+                try:
+                    append_jsonl(DATA_DIR / "logs" / "supervisor.jsonl", asgi_row)
+                except Exception:
+                    log.debug("asgi_loop_late log failed", exc_info=True)
         turn_phases.close(time.monotonic())
 
     threading.Thread(target=_watch, name="supervisor-liveness-watchdog", daemon=True).start()

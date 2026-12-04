@@ -243,7 +243,7 @@ def enqueue_evolution_task_if_needed() -> None:
             role="system", system_type="evolution_notice")
         return
     cycle = int(st.get("evolution_cycle") or 0) + 1
-    tid = uuid.uuid4().hex[:8]
+    from ouroboros.task_results import new_task_id; tid = new_task_id()
     transaction = q.begin_evolution_transaction(tid, cycle=cycle, campaign=campaign)
     if not transaction:
         q.disable_evolution_authority("transaction_attach_failed", campaign_id=str(campaign.get("id") or ""), task_id=tid)

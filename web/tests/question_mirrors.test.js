@@ -169,6 +169,31 @@ test('an answer from any other source settles the copy once; repeated observatio
     } finally { fx.restore(); }
 }));
 
+test('a settled copy the reader still sees, or a feed still moving, stays; it goes at the first rest where it is unseen', () => withTimers(async () => {
+    const tasks = new Set(), seen = new Set();
+    const reading = { whenResting: (task) => { tasks.add(task); return () => tasks.delete(task); },
+        unseen: (node) => !seen.has(node) };
+    const rest = () => { for (const task of [...tasks]) { tasks.delete(task); if (task() === false) tasks.add(task); } };
+    const fx = mainFixture({ reading: () => reading });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        const bubble = fx.column.children[0];
+        seen.add(bubble);
+        fx.add({ ...ROW, quiz_state: 'answered', answered_index: 1 });
+        mock.timers.tick(SETTLE_MS - 1);
+        assert.equal(fx.column.children.length, 1, 'the result stays for the whole moment');
+        mock.timers.tick(1);
+        assert.equal(fx.column.children.length, 1, 'after the moment it still shows: it stays');
+        rest();
+        assert.deepEqual([fx.column.children.length, fx.removed.length, card.dataset.state], [1, 0, 'answered'], 'a rest that finds it seen keeps it');
+        seen.delete(bubble);
+        rest();
+        assert.deepEqual([fx.column.children.length, fx.removed.length], [0, 1], 'the first rest that finds it unseen takes it away');
+        assert.equal(tasks.size, 0);
+    } finally { fx.restore(); }
+}));
+
 test('own words answer from Main; a failed attempt stays answerable and a lost race settles into the winner', () => withTimers(async () => {
     const replies = [
         { ok: false, status: 500, json: async () => ({}) },

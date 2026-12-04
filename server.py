@@ -43,7 +43,7 @@ from ouroboros.gateway.ws import (
     broadcast_ws,
     broadcast_ws_sync,
     close_all_ws,
-    has_ws_clients as _has_ws_clients,
+    has_ws_clients as _has_ws_clients, note_loop_lateness as _note_loop_lateness,
     set_event_loop as _set_ws_event_loop,
 )
 
@@ -1118,7 +1118,7 @@ async def lifespan(app):
     _event_loop = asyncio.get_running_loop()
     _set_ws_event_loop(_event_loop)
     ws_heartbeat_task = asyncio.create_task(
-        ws_heartbeat_loop(_has_ws_clients, broadcast_ws),
+        ws_heartbeat_loop(_has_ws_clients, broadcast_ws, on_beat=_note_loop_lateness),
         name="ws-heartbeat",
     )
 

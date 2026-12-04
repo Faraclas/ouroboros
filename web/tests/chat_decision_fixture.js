@@ -122,7 +122,7 @@ export function countPropertyWrites(target, key) {
 
 export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite, fetchDetail, isMain = false,
     frameNode = (_msg, node) => node, insertMessageNode = null, removeMessageNode = null, focusAfterRemoval = null,
-    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1 } = {}) {
+    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1, reading } = {}) {
     const prior = { document: globalThis.document, crypto: globalThis.crypto, window: globalThis.window, localStorage: globalThis.localStorage };
     const saved = new Map();
     globalThis.localStorage = storage || { getItem: key => saved.get(key) || null,
@@ -164,6 +164,7 @@ export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite
         removeMessageNode,
         focusAfterRemoval,
         onQuestionsChanged,
+        ...(reading ? { reading } : {}),
     });
     return { decision, toasts, calls, opened, restore: () => {
         decision.destroy();

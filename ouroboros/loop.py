@@ -755,9 +755,20 @@ def run_llm_loop(
             _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs, tool_schemas)
             from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 
-            tool_calls = msg.get("tool_calls") or []
             tools._ctx._request_wire_custom_receipts = accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, ())
+            msg, tool_calls, cut_batch = output_recovery.admit_tool_calls(tools._ctx, msg, accumulated_usage, drive_logs)
             content = msg.get("content")
+            if cut_batch:
+                if content:
+                    messages.append(msg)
+                _append_or_merge_user_message(messages, f"[SYSTEM NOTICE]\nThe provider ended your previous reply at its output limit ({cut_batch}); "
+                    "none of its tool calls started. The unmodified response is retained separately. "
+                    "Split or shorten the requests to fit, then repeat only what is still needed.")
+                limit_ctx.budget_tail = "no_tool"
+                working_checkpoint.save_or_log(limit_ctx, "post_batch")
+                _emit_round_progress(content, msg, emit_progress, llm_trace)
+                pending_no_tool_budget = True
+                continue
             # Every metered response counts as nanny progress; its delegate verb requests
             # anchor here, before the batch's saves or a park (a cold tail replays none).
             _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)

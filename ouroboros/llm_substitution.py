@@ -106,9 +106,10 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
 
 def same_route_refusal(accumulated_usage: dict) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
+    acting = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
     return (str(accumulated_usage.get("_last_llm_error_kind") or "") == "model_substituted"
             or str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation"
-            or capability_refused(accumulated_usage))
+            or capability_refused(accumulated_usage) or bool(acting.get("route_withheld")))
 
 
 def capability_refused(accumulated_usage: dict) -> bool:

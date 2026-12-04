@@ -9,7 +9,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | domain | name | modules | proposed |
 |---|---|---:|---:|
 | D01 | Agent core & main loop | 56 | 0 |
-| D02 | LLM client, routing & providers | 49 | 0 |
+| D02 | LLM client, routing & providers | 50 | 0 |
 | D03 | Context assembly, fit & compaction | 28 | 0 |
 | D04 | Tool execution: registry, access & typed results | 25 | 0 |
 | D05 | Tool surfaces: files, code, shell, media, external | 47 | 0 |
@@ -18,7 +18,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | D08 | Supervisor: queue, workers, events & runtime control | 75 | 0 |
 | D09 | Cancellation, owner control & process custody | 26 | 0 |
 | D10 | Git, update & release machinery | 41 | 0 |
-| D11 | Gateway, server & Web UI | 113 | 0 |
+| D11 | Gateway, server & Web UI | 115 | 0 |
 | D12 | Settings & configuration | 26 | 0 |
 | D13 | Safety, guards & runtime mode | 11 | 0 |
 | D14 | Skills & extensions | 70 | 0 |
@@ -28,7 +28,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | D18 | Launcher, packaging, platform & shared substrate | 37 | 0 |
 | D19 | Frozen contracts (ABI) | 12 | 0 |
 | D20 | Presence | 20 | 0 |
-| **total** | | **953** | **0** |
+| **total** | | **956** | **0** |
 
 ## Dependency direction matrix (strict, pinned)
 
@@ -267,6 +267,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/copilot_native_custody.py`
 - `ouroboros/copilot_responses.py`
 - `ouroboros/copilot_responses_stream.py`
+- `ouroboros/credential_refusal.py`
 - `ouroboros/fallback_cooldown.py`
 - `ouroboros/gateways/image_api.py`
 - `ouroboros/image_preparation.py`
@@ -774,6 +775,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 ### D11 — Gateway, server & Web UI
 
 - `ouroboros/artifact_retention_job.py`
+- `ouroboros/asgi_beat.py`
 - `ouroboros/chat_references.py`
 - `ouroboros/client_surface.py`
 - `ouroboros/gateway/__init__.py`
@@ -819,6 +821,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/gateway/models.py`
 - `ouroboros/gateway/onboarding.py`
 - `ouroboros/gateway/onboarding_host.py`
+- `ouroboros/gateway/owner_authorship.py`
 - `ouroboros/gateway/owner_effort.py`
 - `ouroboros/gateway/owner_settings.py`
 - `ouroboros/gateway/place_history.py`

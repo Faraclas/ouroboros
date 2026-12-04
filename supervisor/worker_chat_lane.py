@@ -27,7 +27,6 @@ from __future__ import annotations
 import logging
 import pathlib
 import time
-import uuid
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 from supervisor.state import append_jsonl
 from ouroboros.consciousness_authority import wake_cause
@@ -328,8 +327,10 @@ def _admit_chat_task(
         if not client_msg_id:
             client_msg_id = str(task_metadata.get("client_message_id") or "")
     kind = "direct_chat"
+    from ouroboros.task_results import new_task_id
+
     task: Dict[str, Any] = {
-        "id": uuid.uuid4().hex[:8],
+        "id": new_task_id(),
         "type": "task",
         "chat_id": chat_id,
         "text": text,

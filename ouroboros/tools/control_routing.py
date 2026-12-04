@@ -15,6 +15,7 @@ from ouroboros.tools.control_events import (
     _emit_and_wait_for_routing,
     _promotion_pool_disabled_from_snapshot,
 )
+from ouroboros.task_results import new_task_id
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import completed_local_read
@@ -312,7 +313,7 @@ def _start_task(
                 " (workspace_root named the Ouroboros repository itself; started as an "
                 "ordinary task over it — no separate workspace)"
             )
-    tid = uuid.uuid4().hex[:16]
+    tid = new_task_id()
     routing_token = uuid.uuid4().hex
     disabled_reason = _promotion_pool_disabled_from_snapshot(ctx)
     if disabled_reason:

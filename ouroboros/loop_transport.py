@@ -884,6 +884,9 @@ def provider_terminal_fallback_text(
         if unknown:
             text += _unknown_terminal_recovery_hint(accumulated_usage) + UNKNOWN_ATTEMPT_COST_NOTE
         return text
+    acting = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
+    if not unknown and (withheld := acting.get("route_withheld")):
+        return f"⚠️ {withheld} Any files written so far are preserved in the workspace."
     released = accumulated_usage.get("_last_llm_attempt_custody") == "released" and not unknown
     return (
         ("⚠️ The model request did not start generation." if released else "⚠️ The model provider returned no usable response.")
@@ -1012,6 +1015,15 @@ def _provider_quote(accumulated_usage: Dict[str, Any]) -> str:
     if message:  # its producer or the SSOT cut it (the SSOT's anti-waste floor lets a small overflow through whole)
         return f" The provider said: \"{message[:_OWNER_QUOTE_LIMIT].rstrip()}…\" (shortened). {_DIAGNOSTIC_POINTER}"
     return ""
+
+
+def note_withheld_route(failure: Dict[str, Any], error: BaseException) -> None:
+    """Record host wording on the failed attempt, not as a provider's reply."""
+    from ouroboros.credential_refusal import CredentialMissing
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    if isinstance(error, CredentialMissing):
+        failure["route_withheld"] = sanitize_tool_result_for_log(error.display_message)
 
 
 def provider_failure_hint(accumulated_usage: Dict[str, Any]) -> str:

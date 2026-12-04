@@ -213,3 +213,37 @@ def test_optional_http_stream_or_cleanup_redirect_cannot_erase_completed_work(lo
     result = manager._call_tool_result("mcp_optional__echo", {"text": "completed"})
     assert result.status == "ok" and "echo:completed" in result.text
     assert target.connections == []
+
+
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_credential_guard_uses_viper_trust_only_for_https(transport, scheme, monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx2
+    from ouroboros import net_transport
+    from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
+
+    calls, trust = [], object()
+    def factory(kind):
+        def make(**kwargs):
+            calls.append((kind, kwargs))
+            return SimpleNamespace(event_hooks={"request": [], "response": []})
+        return make
+
+    monkeypatch.setattr(mcp_client, "create_mcp_http_client", factory("sdk"))
+    monkeypatch.setattr(httpx2, "AsyncClient", factory("httpx2"))
+    monkeypatch.setattr(net_transport, "trust_ssl_context", lambda: (calls.append(("trust", {})), trust)[1])
+    cfg = mcp_client.MCPServerConfig("fixture", "Test", True, transport, f"{scheme}://localhost/mcp", "", [],
+                                     "Authorization", TOKEN, [])
+    client = mcp_client._CredentialOriginGuard(cfg).client(headers=cfg.wire_headers())
+    assert all(len(hooks) == 1 for hooks in client.event_hooks.values())
+    kind, kwargs = calls[-1]
+    assert kwargs["headers"] == {"Authorization": TOKEN}
+    if scheme == "https":
+        assert [label for label, _ in calls] == ["trust", "httpx2"]
+        assert kwargs["verify"] is trust
+        assert kwargs["timeout"].connect == MCP_DEFAULT_TIMEOUT
+        assert kwargs["timeout"].read == MCP_DEFAULT_SSE_READ_TIMEOUT
+    else:
+        assert kind == "sdk" and len(calls) == 1 and "verify" not in kwargs

@@ -812,9 +812,6 @@ def load_settings_lock_held(*, _settings_lock_held: bool = True) -> dict:
     precondition needs the effective settings as of NOW. Only under that lock (a writer, or a
     ``load_settings(migrate=True)`` that acquired it) are the raw compatibility upgrades persisted: the
     raw mapping plus the normalized pair, never a defaults-merged document; a lock-free read writes nothing."""
-    from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
-    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, propose_unauthored_model_slots
-    loaded: dict = {}
     try:
         raw = _settings_integrity.read_settings_json_verified(SETTINGS_PATH, behind_writer=not _settings_lock_held)
     except SettingsIntegrityError:
@@ -825,13 +822,16 @@ def load_settings_lock_held(*, _settings_lock_held: bool = True) -> dict:
         raw = _migrate_consciousness_safety(raw, lock_held=_settings_lock_held)
         raw = normalize_and_persist_context_mode_compat(
             raw,
-            settings_path=SETTINGS_PATH,
-            lock_held=_settings_lock_held,
-            guard_live_write=_guard_live_settings_write,
-        )
-        loaded = normalize_settings_raw(raw)
+            settings_path=SETTINGS_PATH, lock_held=_settings_lock_held, guard_live_write=_guard_live_settings_write)
     # An existing (even unreadable) document keeps the optional bounds it ran under.
-    settings = defaults_for_settings_document(raw is not None or SETTINGS_PATH.exists())
+    return settings_of_document(raw, present=raw is not None or SETTINGS_PATH.exists())
+
+def settings_of_document(raw: dict | None, *, present: bool) -> dict:
+    """Resolve the same in-force view from in-memory document bytes, without a write."""
+    from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, propose_unauthored_model_slots
+    loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
+    settings = defaults_for_settings_document(present)
     settings.update(loaded)
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())

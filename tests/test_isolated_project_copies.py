@@ -344,3 +344,172 @@ def test_real_leaf_start_capture_child_apply_parent_apply(case, monkeypatch, own
     assert "✅ Integrated" in out, out
     assert (source / source_name).read_bytes() == b"session contribution\n"
     custody._CUSTODY.clear()
+
+
+def test_a_folderless_roots_task_drive_copy_reaches_a_worktree_child_and_takes_its_patch_back(case):
+    from ouroboros.headless import prune_task_drives
+    from ouroboros.storage_free import FreeSpace, GROUP_WORK_FOLDERS
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.workspace_copies import copy_source_hold
+
+    system, _, data, copies = case
+    drive = data / "task_drives" / "parent"
+    drive.mkdir(parents=True)
+    source = repo(drive / "candidate", {"a.txt": b"base\n"})
+    folder, task = admit(case, "child", "parent", source)
+    assert folder.resolve().is_relative_to(copies.resolve()) and not folder.resolve().is_relative_to(data.resolve())
+    branches = ("for-each-ref", "--format=%(refname)", "refs/heads/subagent/")
+    assert git(source, *branches) == b"refs/heads/subagent/child\n"
+    listed = folder.resolve().as_posix().encode()
+    assert listed in git(source, "worktree", "list", "--porcelain")
+    (folder / "a.txt").write_bytes(b"base\nchild\n")
+    capture(case, folder, task)
+    root = ToolContext(repo_dir=system, drive_root=data, task_id="parent", project_id="folderless",
+                       task_metadata={"project_id": "folderless"})
+    out = _integrate_subagent_patch(root, task_id="child")
+    assert "✅ Integrated" in out, out
+    assert (source / "a.txt").read_bytes() == b"base\nchild\n" and git(source, "show", ":a.txt") == b"base\nchild\n"
+    write_task_result(data, "parent", "completed", result="Done.", child_drive_root=str(drive))
+    held = settle_child_drive(data, "parent", drive, live=lambda _task: False)
+    assert held == {"status": "retained", "reason": "copy_source_in_use", "published": 0} and source.is_dir()
+    assert copy_source_hold(data, drive) == "copy_source_in_use"
+    preview = FreeSpace(live=lambda _tid: False, offered=(GROUP_WORK_FOLDERS,))._candidates(data)
+    assert preview[0]["in_use"] == 1 and preview[0]["candidates"] == []
+    rested, rest = {}, {}
+    kept = prune_task_drives(data, retention_days=0, live=lambda _task: False, rested=rested, rest=rest)
+    assert not kept["pruned"] and drive.is_dir() and "parent" not in rested and rest == {}
+    assert git(folder, "status", "--porcelain") == b" M a.txt\n"
+    assert trees.remove_worktree(task_id="child") and not folder.exists()
+    assert git(source, *branches) == b""
+    assert listed not in git(source, "worktree", "list", "--porcelain")
+    assert copy_source_hold(data, drive) == ""
+    preview2 = FreeSpace(live=lambda _tid: False, offered=(GROUP_WORK_FOLDERS,))._candidates(data)
+    assert preview2[0]["in_use"] == 0 and len(preview2[0]["candidates"]) == 1
+    gone = prune_task_drives(data, retention_days=0, live=lambda _task: False, rested=rested, rest=rest)
+    assert [row["task_id"] for row in gone["pruned"]] == ["parent"] and not drive.exists()
+
+
+def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records_hold(case, monkeypatch):
+    from ouroboros import workspace_copies
+    from ouroboros.storage_free import FreeSpace, GROUP_WORK_FOLDERS
+    from ouroboros.utils import atomic_write_json
+
+    _, _, data, _ = case
+    drive = data / "task_drives" / "parent"
+    drive.mkdir(parents=True)
+    source = repo(drive / "candidate", {"a.txt": b"base\n"})
+    child, _task = admit(case, "child", "parent", source)
+    admit(case, "grand", "child", child)
+    assert trees.remove_worktree(task_id="child") and workspace_copies.copy_source_hold(data, drive) == "copy_source_in_use"
+    for free in (data / "task_drives" / "other", data / "state" / "headless_tasks" / "parent" / "data"):
+        assert workspace_copies.copy_source_hold(data, free) == "", free
+    for never_lent in (data, data / "task_drives"):
+        assert workspace_copies.copy_source_hold(data, never_lent) == "", never_lent
+    assert trees.remove_worktree(task_id="grand") and workspace_copies.copy_source_hold(data, drive) == ""
+    linked = data / "task_drives" / "lent" / "linked"
+    linked.parent.mkdir(parents=True)
+    git(case[1], "worktree", "add", "-q", "--detach", str(linked))
+    admit(case, "outside-store", "lent", linked)
+    assert workspace_copies.copy_source_hold(data, linked.parent) == "copy_source_in_use"
+    records = data / "state" / "private_copies"
+
+    def record(name, **row):
+        atomic_write_json(records / f"{name}-000000000000.json", {"path": f"/copies/{name}", **row})
+
+    other = data / "task_drives" / "other"
+    record("cased", repo_dir=str(other).upper(), git_dir=str(other / "repo" / ".git").upper())
+    assert workspace_copies.copy_source_hold(data, other) == "copy_source_in_use"
+    record("cased", repo_dir=str(other / "repo"))
+    assert workspace_copies.copy_source_hold(data, other) == "copy_source_in_use"
+    (records / "cased-000000000000.json").unlink()
+    released = {"kind": "delegated_exec", "target_root": str(other), "git_dir": str(other / ".git")}
+    record("released", **released, checkout_released=True, pins_released=True)
+    assert workspace_copies.copy_source_hold(data, other) == ""
+    record("released", **released, checkout_released=True)
+    assert workspace_copies.copy_source_hold(data, other) == "copy_source_in_use"
+    (records / "released-000000000000.json").unlink()
+    (records / "torn-000000000000.json").write_text("{", "utf-8")
+    assert workspace_copies.copy_source_hold(data, other) == ""
+    real = workspace_copies._parse_copy_record
+    monkeypatch.setattr(workspace_copies, "_parse_copy_record", lambda file: (
+        (_ for _ in ()).throw(PermissionError(file)) if file.name.startswith("torn") else real(file)))
+    workspace_copies._HELD_LAYOUTS.clear()
+    assert workspace_copies.copy_source_hold(data, other) == "copy_records_unreadable"
+    for name in ("a", "b", "c"):
+        (data / "task_drives" / name).mkdir(parents=True, exist_ok=True)
+        write_task_result(data, name, "completed", result="Done.", child_drive_root=str(data / "task_drives" / name))
+    calls = []
+    real_hold = workspace_copies.copy_source_hold
+    monkeypatch.setattr(workspace_copies, "copy_source_hold", lambda *a, **kw: calls.append(a[1]) or real_hold(*a, **kw))
+    preview = FreeSpace(live=lambda _tid: False, offered=(GROUP_WORK_FOLDERS,))._candidates(data)
+    assert preview[0]["unreadable"] >= 3 and len(calls) == 1
+    monkeypatch.setattr(workspace_copies, "copy_source_hold", real_hold)
+    monkeypatch.setattr(workspace_copies, "_parse_copy_record", real)
+    assert workspace_copies.copy_source_hold(data, other) == ""
+
+
+def test_a_data_root_without_copy_records_is_one_kept_reading(tmp_path, monkeypatch):
+    from ouroboros import workspace_copies
+    from ouroboros.utils import atomic_write_json
+
+    data = tmp_path / "data"
+    x = data / "task_drives" / "x"
+    x.mkdir(parents=True)
+    assert workspace_copies.copy_source_hold(data, x) == ""
+    records = data / "state" / "private_copies"
+    atomic_write_json(records / "first-000000000000.json", {"path": "/copies/first", "repo_dir": str(tmp_path / "w")})
+    real = workspace_copies._parse_copy_record
+    monkeypatch.setattr(workspace_copies, "_parse_copy_record", lambda _f: (_ for _ in ()).throw(AssertionError("read")))
+    assert workspace_copies.copy_source_hold(data, x, fresh=False) == "copy_records_changed"
+    monkeypatch.setattr(workspace_copies, "_parse_copy_record", real)
+    assert workspace_copies.copy_source_hold(data, x) == "" == workspace_copies.copy_source_hold(data, x, fresh=False)
+    (data / "state" / "subagent_worktrees.json").write_text("[]", encoding="utf-8")
+    assert workspace_copies.copy_source_hold(data, x) == "copy_records_unreadable"
+    assert workspace_copies.copy_source_hold(data, x, fresh=False) == "copy_records_changed"
+
+
+def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_reads_no_record(case, monkeypatch):
+    import contextlib
+
+    from ouroboros import task_custody, workspace_copies
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.utils import atomic_write_json
+
+    _, _, data, _ = case
+    drive = data / "task_drives" / "parent"
+    (drive / "candidate").mkdir(parents=True)
+    write_task_result(data, "parent", "completed", result="Done.", child_drive_root=str(drive))
+    late = data / "state" / "private_copies" / "late-000000000000.json"
+    locked: list[bool] = []
+    real_parse = workspace_copies._parse_copy_record
+    real_secure = task_custody._secure_occupant
+
+    def publish():
+        atomic_write_json(late, {"path": "/copies/late", "repo_dir": str(drive / "candidate"),
+                                 "git_dir": str(drive / "candidate" / ".git")})
+
+    def guard(publishing):
+        @contextlib.contextmanager
+        def held():
+            if publishing:
+                publish()
+            locked.append(True)
+            try:
+                yield True
+            finally:
+                locked.clear()
+        return held
+
+    monkeypatch.setattr(workspace_copies, "_parse_copy_record", lambda f: (
+        pytest.fail("a copy record read under the queue lock") if locked else real_parse(f)))
+    monkeypatch.setattr(task_custody, "_secure_occupant", lambda *args: (publish(), real_secure(*args))[1])
+    held = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
+    assert (held["status"], held["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
+    monkeypatch.setattr(task_custody, "_secure_occupant", real_secure)
+    late.unlink()
+    changed = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(True))
+    assert (changed["status"], changed["reason"]) == ("retained", "copy_records_changed") and drive.is_dir()
+    assert {"copy_source_in_use", "copy_records_unreadable", "copy_records_changed"} <= task_custody.TRANSIENT_RETENTIONS
+    late.unlink()
+    gone = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
+    assert gone["status"] == "removed" and not drive.exists()

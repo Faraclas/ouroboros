@@ -668,7 +668,9 @@ class _CredentialOriginGuard:
         self.refusal: Optional[MCPRedirectRefused] = None
 
     def client(self, headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
-        client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+        from ouroboros.net_transport import create_mcp_verified_http_client, trust_ssl_context
+        verify = trust_ssl_context() if (self.cfg.transport in ("streamable_http", "sse") and _origin(self.cfg.url)[0] == "https") else None
+        client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth) if verify is None else create_mcp_verified_http_client(verify, headers=headers, timeout=timeout, auth=auth)
         if self.cfg.carries_credentials():
             async def stay_on_origin(url: Any) -> None:
                 expected, actual = _origin(self.cfg.url), _origin(url)

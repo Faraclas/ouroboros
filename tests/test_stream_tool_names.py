@@ -239,3 +239,36 @@ def test_repeated_name_survives_physical_driver_normalization_and_private_receip
     assert base64.b64decode(evidence["wire_base64"]) == wire
     assert evidence["anomalies"] == receipt["anomalies"]
     assert evidence["partial_assembly"]["choices"][0]["message"]["tool_calls"] == message["tool_calls"]
+
+
+@pytest.mark.parametrize("asynchronous", (False, True))
+def test_only_host_assembled_later_limit_controls_admission(isolated, asynchronous):
+    from types import SimpleNamespace
+    from ouroboros._usage_response import LATER_OUTPUT_LIMIT_USAGE_KEY
+    from ouroboros.loop_llm_call import _take_response_facts
+    from ouroboros.loop_output_exhaustion import admit_tool_calls
+
+    wire = sse(
+        chunk(call_delta("function", {"name": "fixture", "arguments": '{"q":"cut'})),
+        chunk(finish="tool_calls"),
+        chunk(finish="length", usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}),
+    )
+    response = WireResponse(wire)
+    assembled = run_driver(lambda **_: response, payload(stream=True), target(), asynchronous=asynchronous)
+    raw = assembled.model_dump()
+    assert raw["choices"][0]["finish_reason"] == "tool_calls"
+    assert raw["_stream_receipt"]["later_output_limits"] == {"0": "length"}
+    msg, usage = LLMClient()._normalize_remote_response(raw, target(), skip_cost_fetch=True, wire_completion=assembled)
+    assert usage[LATER_OUTPUT_LIMIT_USAGE_KEY] == "length"
+    facts = {}
+    _take_response_facts(usage, msg, facts)
+    assert facts["_response_finish_reason"] == "tool_calls"
+    _, calls, cut = admit_tool_calls(SimpleNamespace(), msg, facts, isolated)
+    assert calls == [] and cut == "length"
+
+    other = {**raw, "usage": {**raw["usage"], LATER_OUTPUT_LIMIT_USAGE_KEY: "length",
+                              "stream_receipt": raw["_stream_receipt"]}}
+    _, usage = LLMClient()._normalize_remote_response(other, target(), skip_cost_fetch=True)
+    assert LATER_OUTPUT_LIMIT_USAGE_KEY not in usage and "stream_receipt" not in usage
+    _take_response_facts(usage, msg, facts)
+    assert LATER_OUTPUT_LIMIT_USAGE_KEY not in facts  # the previous accepted reply does not speak for this one

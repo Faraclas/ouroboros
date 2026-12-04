@@ -7,6 +7,7 @@ never permission to repeat. No response here teaches a context-window limit.
 """
 from __future__ import annotations
 
+import json
 import copy
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,140 @@ from typing import Any
 KEY = "_output_exhaustion_recovery"
 KIND = "llm_output_exhausted"
 REASON = "output_recovery_exhausted"
+
+
+def _whole_call(call: Any) -> bool:
+    """A structured function call: type ``function`` or omitted (an empty or false type is neither), a non-blank id
+    and name, and its arguments as text, whole or cut."""
+    function = call.get("function") if isinstance(call, dict) else None
+    return (isinstance(function, dict) and call.get("type", "function") == "function"
+            and all(isinstance(value, str) and value.strip() for value in (call.get("id"), function.get("name")))
+            and isinstance(function.get("arguments"), str))
+
+
+def _call_id_key(call: Any) -> str:
+    if not isinstance(call, dict):
+        return ""
+    for field in ("id", "call_id"):
+        if (value := call.get(field)) is not None and (key := str(value).strip()):
+            return key
+    return ""
+
+
+def _id_counts(calls: list) -> dict[str, int]:
+    """Count non-blank call ids across ALL siblings (any shape), so duplicate ids stay ambiguous."""
+    counts: dict[str, int] = {}
+    for call in calls:
+        if key := _call_id_key(call):
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+# The literal characters strict JSON refuses inside a string that a model writes for their escapes.
+_VALUE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _unique_names(pairs: list) -> dict:
+    """An object naming one field twice holds no single value: readers disagree on which one counts."""
+    if len({name for name, _value in pairs}) != len(pairs):
+        raise ValueError("a field name repeats")
+    return dict(pairs)
+
+
+def _escaped_value_controls(text: str) -> Any:
+    """``(text, count)``: ``text`` with each literal LF, CR and TAB inside a string VALUE written as its escape,
+    when that alone makes it a strict JSON object; ``None`` otherwise. Text the parser already accepts is never
+    touched; one inside a key, any other control character in a string, a bad escape, NaN or Infinity, a field
+    name repeated in any object, broken quotes or structure and cut data stay the parser's error. Escapes already
+    written are kept byte for byte."""
+    try:
+        json.loads(text)
+        return None
+    except (ValueError, RecursionError):
+        pass
+    out, containers, count = [], [], 0
+    in_string = in_key = escaped = key_next = False
+    for char in text:
+        if not in_string:
+            if char == '"':
+                in_string, in_key = True, key_next
+            elif char in "{[":
+                containers.append(char)
+                key_next = char == "{"
+            elif char in ",:]}":
+                if char in "]}" and containers:
+                    containers.pop()
+                key_next = char == "," and bool(containers) and containers[-1] == "{"
+        elif escaped:
+            escaped = False  # the escaped character is the parser's to judge
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            in_string = False
+        elif char in _VALUE_ESCAPES and not in_key:
+            char, count = _VALUE_ESCAPES[char], count + 1
+        elif char < " ":
+            return None
+        out.append(char)
+    if not count:
+        return None
+    repaired = "".join(out)
+    try:
+        parsed = json.loads(repaired, parse_constant=_no_constant, object_pairs_hook=_unique_names)
+        return (repaired, count) if isinstance(parsed, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+
+def admit_tool_calls(ctx: Any, msg: dict, usage: dict, drive_logs: Any) -> tuple[dict, list, str]:
+    """Use attempt facts, not model prose, before forming working history or starting a tool."""
+    from ouroboros._usage_response import LATER_OUTPUT_LIMIT_USAGE_KEY, OUTPUT_LIMIT_FINISH_REASONS
+    from ouroboros.anthropic_native_custody import custody_private_key
+    from ouroboros.utils import append_jsonl, utc_now_iso
+
+    calls = msg.get("tool_calls") or []
+    if not calls:
+        return msg, [], ""
+    finish = str(usage.get("_response_finish_reason") or "").strip().lower()
+    later = str(usage.get(LATER_OUTPUT_LIMIT_USAGE_KEY) or "").strip().lower()
+    cut = finish if finish in OUTPUT_LIMIT_FINISH_REASONS else later if later in OUTPUT_LIMIT_FINISH_REASONS else ""
+    # A configured fallback can have answered after the round's initial metadata copy.
+    meta = usage.get("_last_llm_call_meta") or {}
+    facts = {"ts": utc_now_iso(), "task_id": getattr(ctx, "task_id", ""), **{
+        key: meta[key] for key in ("execution_id", "round_id", "llm_call_id", "response_ref") if meta.get(key)}}
+    if cut:
+        append_jsonl(drive_logs / "events.jsonl", {**facts, "type": "tool_batch_withheld",
+                     "finish_reason": cut, "tool_call_count": len(calls), "tool_start_count": 0})
+        # Never turn fragments into assistant/tool protocol, nor cut a retained
+        # native envelope apart. The full response remains in its source record.
+        from ouroboros.loop_messages import _visible_round_text
+        text = msg.get("content")
+        return {"role": "assistant", "content": text if isinstance(text, str) else _visible_round_text(text)}, [], cut
+    status = str(usage.get("_response_tool_admission_status") or "completed").strip().lower()
+    if (not isinstance(calls, list) or finish not in {"stop", "tool_calls", "function_call", "tool_use"}
+            or status != "completed" or any(custody_private_key(key) for key in msg)
+            or getattr(getattr(ctx, "model_turn_state", None), "envelope", None) is not None):
+        return msg, calls, ""
+    custom = {str(receipt.tool_call_id).strip() for receipt in getattr(ctx, "_request_wire_custom_receipts", ())}
+    counts = _id_counts(calls)
+    working = None
+    for index, call in enumerate(calls):
+        if not _whole_call(call) or counts.get(call["id"].strip()) != 1 or call["id"].strip() in custom:
+            continue
+        fixed = _escaped_value_controls(call["function"]["arguments"])
+        if fixed is None:
+            continue
+        if working is None:
+            working = list(calls)
+        working[index] = {**call, "function": {**call["function"], "arguments": fixed[0]}}
+        append_jsonl(drive_logs / "events.jsonl", {**facts, "type": "tool_arguments_repaired",
+                     "tool_call_id": call["id"], "tool": call["function"]["name"], "escaped_characters": fixed[1]})
+    return (msg, calls, "") if working is None else ({**msg, "tool_calls": working}, working, "")
 
 
 def _loop():

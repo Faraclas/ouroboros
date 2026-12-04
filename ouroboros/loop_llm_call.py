@@ -36,7 +36,9 @@ from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options
 from ouroboros.task_custody import canonical_owner_root
 from ouroboros.transport_custody import ProcessingNotStarted, attempt_custody_event_fields, is_pre_dispatch_transport_failure, is_retryable_transport_death, outcome_unknown_on_chain
-from ouroboros._usage_response import OUTPUT_LIMIT_FINISH_REASONS, output_exhaustion_facts, response_finish_reason
+from ouroboros._usage_response import (
+    LATER_OUTPUT_LIMIT_USAGE_KEY, OUTPUT_LIMIT_FINISH_REASONS, output_exhaustion_facts, response_finish_reason,
+)
 from ouroboros.usage_accounting import PhysicalAttemptContext, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture
 from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
@@ -971,7 +973,8 @@ def _record_llm_call_error(
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
         ctx.accumulated_usage.pop("_last_llm_reset_at", None)
-    from ouroboros.loop_transport import stamp_owner_provider_message
+    from ouroboros.loop_transport import note_withheld_route, stamp_owner_provider_message
+    note_withheld_route(failure, error)
     stamp_owner_provider_message(ctx.accumulated_usage, error)  # the event above keeps the diagnostic provider_message
     for key, value in (("_last_llm_status_code", classification.status_code),
                        ("_last_llm_provider_code", classification.provider_code)):
@@ -1221,6 +1224,10 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     accumulated_usage.pop("_response_finish_reason", None)
     if (finish := response_finish_reason(usage, msg))[0]:
         accumulated_usage["_response_finish_reason"] = finish[1]
+    accumulated_usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, None)
+    if (later := usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, "")) in OUTPUT_LIMIT_FINISH_REASONS:
+        accumulated_usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = later
+    accumulated_usage["_response_tool_admission_status"] = str(usage.get("response_status") or "")
     accumulated_usage["_model_route"] = dict(model_facts.get("route") or {})
     accumulated_usage["_model_substitutions"] = model_facts.get("substituted") or []
     for stale in ("_last_llm_error", "_last_llm_error_kind", "_last_llm_failure", "_acting_route_failure", "_last_llm_retry_same_request",

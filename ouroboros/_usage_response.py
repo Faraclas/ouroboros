@@ -164,9 +164,10 @@ def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False) -> _Re
     return _RefusalPrice(total if not disagreement else None, parts, unlabelled_min, disagreement, malformed)
 
 
-# Finish reasons that mean a reply reached its output allowance: OpenAI-family ``length``
-# and Anthropic ``max_tokens``. The one vocabulary every finish-reason reader shares.
-OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens"})
+# Output allowance finishes shared by completion readers: Chat ``length``, Messages
+# ``max_tokens`` and Responses ``max_output_tokens``. A later Chat mark never replaces the first finish.
+OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+LATER_OUTPUT_LIMIT_USAGE_KEY = "_chat_later_output_limit"
 _CONTENT_REFUSAL_FINISH_REASONS = frozenset({"content_filter", "refusal"})
 _TOOL_CALL_FINISH_REASONS = frozenset({"tool_calls", "tool_use", "function_call"})
 _INTERMEDIATE_FINISH_REASONS = frozenset({"commentary", "pause_turn"})

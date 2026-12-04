@@ -430,3 +430,71 @@ def test_an_exhausted_candidate_after_an_unknown_primary_keeps_its_wait_and_its_
     assert llm.requests[-1]["messages"] != llm.requests[-2]["messages"]
     assert "entered" in [row.get("phase") for row in _events(tmp_path, "network_wait")]
     assert "_pending_transport_outcome" not in usage  # the usable reply closed the unknown record
+
+
+def _note_call(call_id, args):
+    return {"id": call_id, "type": "function", "function": {"name": "fixture_note", "arguments": args}}
+
+
+@pytest.mark.parametrize("finish,later", [("length", ""), ("max_tokens", ""), ("max_output_tokens", ""), ("tool_calls", "length")])
+def test_limit_withholds_every_call_before_dispatch(tmp_path, loop_env, no_sleep, monkeypatch, finish, later):
+    monkeypatch.setattr(loop_mod, "handle_tool_calls", lambda *_a, **_kw: pytest.fail("a cut batch started"))
+    calls = [_note_call("complete", '{"note":"ok"}'), _note_call("fragment", '{"note":"cut')]
+    msg = {"role": "assistant", "content": "Working.", "tool_calls": calls}
+    llm = _ScriptedLLM((msg, {"response_finish_reason": finish, "_chat_later_output_limit": later}), OK_RESPONSE)
+    answer, _, _ = run_llm_loop(**_loop_kwargs(tmp_path, llm, []))
+    assert answer == "done" and llm.calls == 2
+    replay = llm.requests[1]["messages"]
+    assert all("tool_calls" not in row and row["role"] != "tool" for row in replay)
+    assert any("none of its tool calls started" in str(row.get("content")) for row in replay)
+    (event,) = _events(tmp_path, "tool_batch_withheld")
+    assert event["finish_reason"] == (later or finish) and event["tool_call_count"] == 2 and event["tool_start_count"] == 0
+
+
+@pytest.mark.parametrize("args, fixed", [
+    ('{"note":"line\none", "nested":["a\tb\rc"]}', '{"note":"line\\none", "nested":["a\\tb\\rc"]}'),
+    ('{"note":"already\\nescaped"}', None), ('{"n\note":"not a value"}', None),
+    ('{"note":"a\nb", "dupe":1, "dupe":2}', None), ('{"note":"a\nb", "x":NaN}', None),
+    ('{"note":"a\nb', None), ('{"note":"a\x01b\nc"}', None),
+])
+def test_json_repair_only_changes_value_control_characters(tmp_path, args, fixed):
+    from types import SimpleNamespace
+    from ouroboros.loop_output_exhaustion import admit_tool_calls
+
+    msg = {"role": "assistant", "tool_calls": [_note_call("note", args)]}
+    prior = copy.deepcopy(msg)
+    working, calls, cut = admit_tool_calls(SimpleNamespace(), msg, {"_response_finish_reason": "tool_calls"}, tmp_path)
+    assert not cut and msg == prior
+    assert calls == working["tool_calls"] == [_note_call("note", fixed or args)]
+    assert len(_events(tmp_path, "tool_arguments_repaired")) == (1 if fixed else 0)
+
+
+def test_native_copilot_wire_is_not_rewritten_or_included_in_summary_source(tmp_path):
+    from types import SimpleNamespace
+    from ouroboros.context_compaction import _summary_projection
+    from ouroboros.copilot_native_custody import COPILOT_WIRE_KEY
+    from ouroboros.loop_output_exhaustion import admit_tool_calls
+
+    args = '{"note":"line\none"}'
+    msg = {"role": "assistant", "tool_calls": [_note_call("note", args)], COPILOT_WIRE_KEY: {"opaque": "secret-fixture"}}
+    kept, calls, _ = admit_tool_calls(SimpleNamespace(), msg, {"_response_finish_reason": "tool_calls"}, tmp_path)
+    assert kept is msg and calls == msg["tool_calls"]
+    assert COPILOT_WIRE_KEY not in _summary_projection(msg)
+    assert msg[COPILOT_WIRE_KEY] == {"opaque": "secret-fixture"}
+
+
+def test_literal_newline_reaches_the_registered_tool_as_its_original_value(tmp_path, loop_env, no_sleep):
+    from ouroboros.tools.registry import ToolEntry
+
+    arguments = '{"note":"line\none"}'
+    reply = {"role": "assistant", "content": "", "tool_calls": [_note_call("note", arguments)]}
+    llm = _ScriptedLLM((reply, {"response_finish_reason": "tool_calls"}), OK_RESPONSE)
+    kwargs, seen = _loop_kwargs(tmp_path, llm, []), []
+    kwargs["tools"].register(ToolEntry("fixture_note", {"name": "fixture_note", "description": "Record a fixture.",
+        "parameters": {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}},
+        lambda _ctx, note: seen.append(note) or "saved", safety_policy="skip"))
+    result, _, _ = run_llm_loop(**kwargs)
+    assert result == "done" and seen == ["line\none"]
+    replay = next(row for row in llm.requests[1]["messages"] if row.get("tool_calls"))
+    assert replay["tool_calls"][0]["function"]["arguments"] == '{"note":"line\\none"}'
+    assert reply["tool_calls"][0]["function"]["arguments"] == arguments

@@ -82,9 +82,10 @@ _KEPT_REASONS = {
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
                         "artifacts_not_terminal", "child_drive_mismatch"),
-    "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "task_not_terminal", "parent_not_terminal"),
-    "busy": ("custody_busy", "mailbox_busy", "store_busy"),
-    "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable"),
+    "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "task_not_terminal", "parent_not_terminal",
+               "copy_source_in_use"),
+    "busy": ("custody_busy", "mailbox_busy", "store_busy", "copy_records_changed"),
+    "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "copy_records_unreadable"),
     "restart": ("generation_closed",),
 }
 
@@ -459,7 +460,10 @@ class FreeSpace:
         cutoff = age_cutoff(get_gc_retention_days())
         groups: List[Dict[str, Any]] = []
         if GROUP_WORK_FOLDERS in self._offered:
+            from ouroboros.workspace_copies import copy_source_hold
+
             group = {"id": GROUP_WORK_FOLDERS, "candidates": [], "in_use": 0, "unreadable": 0}
+            copy_unknown: List[str] = []
             for layout, base in (("headless", root / HEADLESS_TASKS_DIR), ("direct", root / TASK_DRIVES_DIR)):
                 if not base.is_dir():
                     continue
@@ -471,8 +475,16 @@ class FreeSpace:
                     elif status not in FINAL_STATUSES or live(task_id) is not False:
                         group["in_use"] += 1
                     else:
-                        group["candidates"].append(_Candidate(GROUP_WORK_FOLDERS, f"{layout}:{task_id}", base / task_id,
-                                                              layout, inside_wait=inside, task=task_id))
+                        drive_path = (base / task_id / "data") if layout == "headless" else (base / task_id)
+                        hold = copy_unknown[0] if copy_unknown else copy_source_hold(root, drive_path)
+                        if hold == "copy_records_unreadable":
+                            copy_unknown[:] = [hold]
+                            group["unreadable"] += 1
+                        elif hold:
+                            group["in_use"] += 1
+                        else:
+                            group["candidates"].append(_Candidate(GROUP_WORK_FOLDERS, f"{layout}:{task_id}", base / task_id,
+                                                                  layout, inside_wait=inside, task=task_id))
             groups.append(group)
         from ouroboros.subagent_worktrees import _resolve_root, _task_proven_over, list_worktrees, snapshot_released
 

@@ -1182,7 +1182,8 @@ def _recheck_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Di
 # I/O error) is attempted again on the next pass.
 TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy",
                                    "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed",
-                                   "call_inventory_changed", "task_result_unreadable"})
+                                   "copy_source_in_use", "call_inventory_changed", "task_result_unreadable",
+                                   "copy_records_unreadable", "copy_records_changed"})
 
 
 def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path, drive: pathlib.Path) -> list:
@@ -1322,11 +1323,15 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     outcome: Dict[str, Any] = {"status": "retained", "reason": "", "published": 0}
     staging = canonical / _STAGING_DIR / f"{tid}-{uuid.uuid4().hex[:12]}"
     closed = stop or (lambda: False)
+    from ouroboros.workspace_copies import copy_source_hold
+
     try:
         if drive not in own_child_drives(canonical, tid):
             raise _Retained("not_own_drive")
         if live is None:
             raise _Retained("liveness_unknown")
+        if hold := copy_source_hold(canonical, drive, fresh=True):
+            raise _Retained(hold)
         occupants = _occupants(drive, tid)
         prepared = [_prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
                                       admission_rollback=admission_rollback and occupant == tid, stop=closed)
@@ -1342,8 +1347,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     raise _Retained("custody_busy")
             for item in prepared:
                 outcome["published"] += _secure_occupant(canonical, drive, item, closed)
-        if closed():
-            raise _Retained("generation_closed")
+        if hold := "generation_closed" if closed() else copy_source_hold(canonical, drive, fresh=True):
+            raise _Retained(hold)  # read again after Phase A's long work: Phase B only compares the copy records with it
         with (guard() if guard is not None else contextlib.nullcontext(True)) as allowed:  # Phase B: the move
             if not allowed:
                 raise _Retained("generation_closed")
@@ -1351,6 +1356,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 raise _Retained("drive_occupant_changed")
             if any(live(item["task_id"]) is not False for item in prepared):
                 raise _Retained("task_live")
+            if hold := copy_source_hold(canonical, drive, fresh=False):  # Phase B never reads a copy record under the queue lock
+                raise _Retained(hold)
             with contextlib.ExitStack() as stack:
                 for item in prepared:
                     if not stack.enter_context(task_custody_lock(canonical, item["task_id"],

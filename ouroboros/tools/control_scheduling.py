@@ -40,7 +40,7 @@ from ouroboros.subagent_runtime import (
 )
 from ouroboros.subagent_work_order import declared_words_fact
 from ouroboros.subagents import build_subagent_envelope
-from ouroboros.task_results import STATUS_REQUESTED, write_task_result
+from ouroboros.task_results import STATUS_REQUESTED, new_task_id, write_task_result
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE
 from ouroboros.tools.control_delegation import (
     admitted_depth_cap,
@@ -926,7 +926,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     )
     executor_ref = _resolve_executor_ref(ctx)
     # Dispatch resolves the exact actor later; scheduling records requested intent.
-    tid = uuid.uuid4().hex[:8]
+    tid = new_task_id()
     created_at = utc_now_iso()
     root_task_id = root_task_id_seed or tid
     child_drive, _drive_err = _prepare_child_drive(

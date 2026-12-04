@@ -1,6 +1,6 @@
 # 4. Server API Endpoints
 
-Routes: `gateway/router.py`; shapes: `GET /api/contract`; Host Service: §12. Tests pin it.
+Routes: `gateway/router.py`; shapes: `GET /api/contract`; Host Service: §12. Owner settings partial writes preserve env-seeded defaults via `ouroboros/gateway/owner_authorship.py`. Tests pin it.
 
 `OUROBOROS_NETWORK_PASSWORD` gates non-loopback HTTP and WebSocket access; loopback bypasses it. Health, login/logout and GET/HEAD of the selected public `/auth/` assets stay reachable. A trusted proxy supplies client/TLS facts (`FORWARDED_ALLOW_IPS`; DEPLOYMENT). Browser sessions use an expiring HttpOnly HMAC cookie, `Secure` only under TLS. A pre-accept 4401 WebSocket close appears as a refused handshake (1006); an HTTP 401 confirms sign-out and opens `/auth/login?next=`, resending nothing. Without a password, remote access stays open by operator choice. The gate separately serves `GET/HEAD /api/widget-assets/{token}/{path}` using only the scoped lease (§3), even when a cookie is present; that token never authenticates other requests.
 

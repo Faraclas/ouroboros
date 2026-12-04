@@ -19,6 +19,7 @@ import pytest
 import ouroboros.usage_accounting as ua
 from ouroboros.llm import LLMClient
 from ouroboros.net_transport import openai_client_class
+from ouroboros.credential_refusal import CredentialMissing
 
 pytestmark = pytest.mark.serial
 
@@ -220,9 +221,9 @@ def test_a_route_that_needs_its_key_still_refuses_before_any_http(endpoint, monk
     client = LLMClient()
     target = client._resolve_remote_target(MODEL)
     assert target["base_url"] == endpoint.base_url and target["keyless"] is False
-    with pytest.raises(openai.OpenAIError, match="Missing credentials"):
+    with pytest.raises(CredentialMissing, match="nothing was sent"):
         client._get_remote_client(target)
-    with pytest.raises(Exception, match="Missing credentials"):
+    with pytest.raises(CredentialMissing, match="nothing was sent"):
         LLMClient().chat(messages=MESSAGES, model=MODEL, max_tokens=16, timeout=20, wait_for_resources=False)
     assert endpoint.requests == []
 
@@ -248,12 +249,13 @@ def test_only_the_dedicated_endpoint_saved_without_a_key_is_keyless():
 
 @pytest.mark.parametrize("model", ["openrouter::vendor/model", "openai::m", "minimax::m", "cloudru::m",
                                    "deepseek::m", "zai::m"])
-def test_keyed_sdk_routes_without_their_key_keep_the_sdk_refusal(model):
+def test_keyed_sdk_routes_without_their_key_return_a_typed_refusal(model):
     target = LLMClient()._resolve_remote_target(model, settings={})
     assert target["api_key"] == ""
-    assert openai_client_class(target) is openai.OpenAI
-    assert openai_client_class(target, async_client=True) is openai.AsyncOpenAI
-    with pytest.raises(openai.OpenAIError, match="Missing credentials"):
+    for async_client in (False, True):
+        with pytest.raises(CredentialMissing, match="nothing was sent"):
+            openai_client_class(target, async_client=async_client)
+    with pytest.raises(CredentialMissing, match="nothing was sent"):
         LLMClient._new_remote_client(target)
 
 
@@ -265,7 +267,7 @@ def test_keyless_and_unconfigured_routes_never_share_a_cached_client():
     assert client._get_remote_client(dict(keyless)) is sdk
     try:
         # Same provider, address and blank key, but a route that needs its key: never the keyless client.
-        with pytest.raises(openai.OpenAIError, match="Missing credentials"):
+        with pytest.raises(CredentialMissing, match="nothing was sent"):
             client._get_remote_client({**keyless, "keyless": False})
         # ``with_options`` rebuilds through the keyless form, never back into the SDK's refusal.
         assert type(sdk.with_options(timeout=5)).__name__ == "KeylessOpenAI"

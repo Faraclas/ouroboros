@@ -1167,3 +1167,29 @@ def test_settings_enrichment_does_not_await_the_status_probe():
         "the bounded beat must race the refresh (never cancel it) and clear "
         "the losing timer"
     )
+
+
+def test_single_decision_writes_do_not_freeze_environment_or_rewrite_saved_secret(isolated_settings, monkeypatch):
+    from ouroboros import config as cfg
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+
+    base_key, token_key = "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY"
+    monkeypatch.setenv(base_key, "http://first.invalid/v1")
+    monkeypatch.setenv(token_key, "fixture-env-token")
+    isolated_settings.write_text(json.dumps({token_key: "fixture-saved-token"}), encoding="utf-8")
+    observed = []
+
+    def set_auto_grant(view):
+        observed.append(view[base_key])
+        return {**view, "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true"}
+
+    _owner_update_settings(set_auto_grant, authored_keys=("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",))
+    assert base_key not in json.loads(isolated_settings.read_text())
+    monkeypatch.setenv(base_key, "http://second.invalid/v1")
+    _owner_update_settings(set_auto_grant, authored_keys=("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",))
+    assert observed == ["http://first.invalid/v1", "http://second.invalid/v1"]
+    assert cfg.load_settings()[base_key] == "http://second.invalid/v1"
+    raw = json.loads(isolated_settings.read_text())
+    assert raw[token_key] == "fixture-saved-token" and base_key not in raw
+    _owner_update_settings(fields_on_saved_document({base_key: "http://second.invalid/v1"}))
+    assert json.loads(isolated_settings.read_text())[base_key] == "http://second.invalid/v1"

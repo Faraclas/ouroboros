@@ -102,10 +102,16 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const owner = { syncCurrentQuestions: (...args) => calls.sync.push(args), setConnected: value => calls.connect.push(value),
         appendQuestionPointer: (row, authority) => { calls.mounted.push(row); calls.authority.push(authority); card(row); return true; },
         observedQuestion };
+    // The reading owner's rest (chat_reading_position.js): tasks wait for `rest()`; `seen` names what a reader sees.
+    const restTasks = new Set(), seen = new Set();
+    const reading = { claim: () => { calls.reading += 1; }, stick: true,
+        whenResting: task => { restTasks.add(task); return () => restTasks.delete(task); },
+        unseen: node => !seen.has(node) };
+    const rest = () => { for (const task of [...restTasks]) { restTasks.delete(task); if (task() === false) restTasks.add(task); } };
     const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
         insertMessageNode: node => { calls.inserted.push(node); return insert(node); },
         stampNodeTimestamp: (node, raw, opts) => { calls.stamps.push(raw); return stampNodeTimestamp(node, raw, opts); },
-        decision: () => owner, reading: () => ({ claim: () => { calls.reading += 1; }, stick: true }), ...options });
+        decision: () => owner, reading: () => reading, ...options });
     t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     const shown = () => pill.hidden ? null : {
@@ -117,7 +123,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const press = () => Promise.all(pill.listeners.get('click').map(fn => fn({ target: pill })));
     const actionNode = id => find(feed, node => node.dataset.ownerAction === id);
     const filler = ts => insert(message(ts));
-    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode };
+    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode, rest, seen, restTasks };
 }
 
 test('the pill is one of the composer pills: a button at the end of its row, hidden while nothing waits', t => {
@@ -397,9 +403,31 @@ test('a complete census removes a message whose task no longer waits; an incompl
     assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled], [message, false, false]);
     assert.equal(main.calls.inserted.length, 1);
     main.waiting.snapshot(census());
-    assert.equal(main.actionNode('paused'), null, 'a complete census without the task takes its message away');
+    assert.equal(main.shown(), null, 'a message nothing waits on no longer counts');
+    assert.deepEqual([resume.disabled, control.disabled], [true, true], 'its controls are inert while it still stands');
+    main.seen.add(message);
+    main.rest();
+    assert.equal(main.actionNode('paused'), message, 'a reader still seeing it keeps it, at every rest');
+    main.seen.delete(message);
+    main.rest();
+    assert.equal(main.actionNode('paused'), null, 'a complete census without the task takes its message away, unseen at rest');
     assert.equal(message.isConnected, false);
     assert.equal(main.shown(), null);
+});
+
+test('a message leaving at rest comes back, with live controls, when a census names its task again', t => {
+    const main = mainPage(t);
+    main.feed.scrollTop = 100 * ROW;  // off screen, so the pill counts it
+    const row = action('paused');
+    main.waiting.snapshot(census({ actions: [row] }));
+    const message = main.actionNode('paused');
+    main.waiting.snapshot(census());
+    assert.equal(main.restTasks.size, 1);
+    main.waiting.snapshot(census({ actions: [row] }));
+    assert.equal(main.restTasks.size, 0, 'the census cancelled its departure');
+    main.rest();
+    assert.equal(main.actionNode('paused'), message);
+    assert.equal(main.shown().text, '1 action');
 });
 
 test('a lost connection withdraws every control and tells the question owner; only the next census restores them', async t => {

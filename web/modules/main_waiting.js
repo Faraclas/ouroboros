@@ -160,9 +160,25 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     }
     const identity = t => (t.kind === 'question' ? `q:${t.row.task_id}:${t.row.quiz_id}` : `a:${t.id}`);
     // Question rows carry ISO times, feed nodes epoch milliseconds: both order as milliseconds.
+    // A message a whole census no longer names asks nothing more: its controls are already inert (paint), and it
+    // leaves at a rest where that moves no line read (reading.unseen), as a settled question's Main copy does.
+    function retireAction(id, record) {
+        const go = () => { waits.forget(id); record.bubble.remove(); records.delete(id); };
+        const rest = reading();
+        if (!rest) { go(); return; }
+        record.leaving ||= rest.whenResting(() => {
+            if (records.get(id) !== record || !record.leaving) return true;
+            if (!rest.unseen(record.bubble)) return false;
+            record.leaving = null;
+            mutate(() => { go(); return true; });
+            update();
+            return true;
+        });
+    }
+
     function targets() {
         const list = questions.filter(stillWaits).map(row => ({ kind: 'question', row, at: Date.parse(row.ts || '') || 0 }));
-        for (const [id, record] of records) list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
+        for (const [id, record] of records) if (!record.leaving) list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
         return list.sort((a, b) => a.at - b.at || identity(a).localeCompare(identity(b)));
     }
     function nodeOf(target) {
@@ -275,12 +291,14 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     if (!id) continue;
                     current.add(id);
                     const record = recordFor(row);
+                    record.leaving?.();
+                    record.leaving = null;
                     record.available = true;
                     paint(record, row);
                 }
                 for (const [id, record] of records) if (!current.has(id)) {
-                    if (actionsComplete) { waits.forget(id); record.bubble.remove(); records.delete(id); }
-                    else { record.available = false; paint(record, record.row); }
+                    record.available = false; paint(record, record.row);
+                    if (actionsComplete) retireAction(id, record);
                 }
                 return true;
             });
@@ -297,7 +315,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         },
         destroy() {
             waits.destroy();
-            for (const record of records.values()) record.bubble.remove();
+            for (const record of records.values()) { record.leaving?.(); record.bubble.remove(); }
             records.clear();
             pill.remove();
         },

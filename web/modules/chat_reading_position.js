@@ -9,7 +9,8 @@ import { batch } from './layout_batch.js';  // reads the write defers run after 
 // holds WIDTH_HELD_FRAMES frames (about 200ms at 60Hz) has stopped: a drag paused that long is laid out once.
 const MOVE_FRAMES = 3, WIDTH_HELD_FRAMES = 12;
 
-export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton }) {
+export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
+    band = () => null }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0;
     let viewportAnchor = null, width = feed.clientWidth;
@@ -17,6 +18,33 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     let intent = null;
     // dragging: 'held'/'released' feed scrollbar, or 'owed' to a downward gesture's animation.
     let approximate = false, dragging = '', claimed = null, scrolls = 0, arriving = null, relayout = false;
+    // Rest: no finger on the page, no feed scrollbar held, no animation a downward gesture still owes, and, since the
+    // reader's last gesture (either way), two frames without a scroll. Geometry nothing waits on (a retired Main copy)
+    // changes only then (`whenResting`): under a finger or a moving feed its write would move the passage.
+    let touching = false, moving = false, restArmed = false, restRunning = false;
+    const restTasks = new Set();
+    const resting = () => !touching && !moving && dragging !== 'held' && dragging !== 'owed';
+    const runRest = () => {
+        if (restRunning || !restTasks.size || !alive() || !visible() || intent || !resting()) return;
+        restRunning = true;
+        // A task that answers false waits for the next rest; the others are done.
+        try { for (const task of [...restTasks]) { restTasks.delete(task); if (task() === false) restTasks.add(task); } }
+        finally { restRunning = false; }
+    };
+    const settleRest = () => {
+        if (restArmed) return;
+        restArmed = true;
+        const seen = scrolls;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            restArmed = false;
+            if (scrolls !== seen) { settleRest(); return; }
+            moving = false;
+            // scrollend isn't assured (no movement at an edge, WebKit): an owed downward gesture's tail ends here too.
+            if (!touching && dragging === 'owed') owedEnd();
+            runRest();
+        }));
+    };
+    const restAgain = () => { if (restTasks.size) settleRest(); };
     // The feed's box at a drag's release: the drag's own last scrolls arrive in it, a resize's clamp in another.
     let releasedBox = '';
     const feedBox = () => `${feed.clientWidth}x${feed.clientHeight}`;
@@ -31,6 +59,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         const token = generation, seen = scrolls;
         requestAnimationFrame(() => requestAnimationFrame(() => {
             if ((dragging === 'owed' || dragging === 'released') && token === generation && scrolls === seen) dragging = '';
+            restAgain();
             if (!relayout) return;
             if (dragging !== 'owed') { relayout = false; if (alive()) state.reflow(); }
             else if (wait) owedEnd(true);
@@ -74,6 +103,31 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         get pending() { return Boolean(intent); },
         get target() { return intent; },
         get approximate() { return approximate; },
+        get resting() { return resting(); },
+        /** `task` runs at the feed's next rest while the room shows and no place is pending; one answering false waits
+         * for the rest after. Returns its cancel. */
+        whenResting(task) { restTasks.add(task); settleRest(); return () => restTasks.delete(task); },
+        /** Whether `node` can change by up to `extent` feed px (default: its share of the flow) without moving a line in
+         * the read band: 'above' it (a write keeping what follows it, `keep`), 'below' it, else false while any of it
+         * shows. A node already gone is true. */
+        unseen(node, extent = null) {
+            if (!node?.isConnected || !feed.contains(node)) return true;
+            const rect = node.getBoundingClientRect(), box = feed.getBoundingClientRect(), view = band() || box;
+            if (!(rect.height > 0)) return true;
+            if (rect.bottom > view.top && rect.top < view.bottom) return false;
+            const scale = box.height / (feed.offsetHeight || feed.clientHeight) || 1;
+            if (extent === null) {
+                // Its going takes its share of the flow, the gap beside it included: up to the next drawn row's top,
+                // or for the last, from the row before it.
+                const drawn = (step) => { let row = step(node); while (row && !row.getClientRects?.().length) row = step(row); return row; };
+                const next = drawn((row) => row.nextElementSibling), prev = drawn((row) => row.previousElementSibling);
+                extent = (next ? next.getBoundingClientRect().top - rect.top
+                    : rect.bottom - (prev ? prev.getBoundingClientRect().bottom : rect.top)) / scale;
+            }
+            // Above, the feed scrolls back by as much (never past its top); below, the feed's end keeps that much to spare.
+            if (rect.bottom <= view.top) return feed.scrollTop >= extent ? 'above' : false;
+            return feed.scrollHeight - feed.scrollTop - feed.clientHeight >= extent ? 'below' : false;
+        },
         remember(force = false) {
             if (intent || !visible() || (!force && width !== feed.clientWidth)) return;
             width = feed.clientWidth; viewportAnchor = anchors.capture();
@@ -91,10 +145,12 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (state.stick) feed.scrollTop = feed.scrollHeight;
             else anchors.restore(viewportAnchor);
             state.top = feed.scrollTop; state.remember(true); updateButton();
+            restAgain();
         },
         scroll() {
             scrolls++;
             if (!visible()) return;
+            restAgain();  // a scroll no gesture made (a pill's landing, a reveal) still ends in a rest that looks again
             if (!intent) {
                 // A feed scrollbar drag, and the scrolls it (or a downward
                 // gesture) still owes after its release, follow exactly where
@@ -139,6 +195,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (dragging === 'released' && state.top !== top) placed = state.top;
                     state.remember();
                     updateButton();
+                    restAgain();
                 }
             }
         },
@@ -184,6 +241,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (dragging) {
                         state.stick = feed.scrollHeight > feed.clientHeight && state.nearBottom();
                         dragging = 'released'; releasedBox = feedBox(); placed = null;
+                        moving = true; settleRest();  // its last scrolls may still arrive
                     }
                     return;
                 }
@@ -219,6 +277,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     : Math.sign((touchY ?? y) - y);
                 if (event.type === 'touchmove') touchY = y;
                 if (!direction) return;
+                moving = true; settleRest();  // the reader moves: what the engine animates after it, too
                 // A browser keeps one wheel burst or touch on the scroller it began on,
                 // even once that box reaches its edge; so does this reading.
                 const continuing = latched !== null && (event.type === 'touchmove'
@@ -268,7 +327,19 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const pointer = ['pointerdown', 'pointerup', 'pointercancel'];
             doc.addEventListener('keydown', gesture, { passive: true });
             for (const type of pointer) doc.addEventListener(type, gesture, { passive: true, capture: true });
+            // A finger anywhere on the page, even a still one, holds the rest until the last finger lifts; a fling may
+            // carry the feed on after it.
+            const presence = () => { touching = true; };
+            const lifted = event => {
+                if (!touching || event.touches?.length > 0) return;
+                touching = false; moving = true; settleRest();
+            };
+            const ends = ['touchend', 'touchcancel'];
+            doc.addEventListener('touchstart', presence, { passive: true, capture: true });
+            for (const type of ends) doc.addEventListener(type, lifted, { passive: true, capture: true });
             return () => {
+                doc.removeEventListener('touchstart', presence, true);
+                for (const type of ends) doc.removeEventListener(type, lifted, true);
                 for (const type of types) feed.removeEventListener(type, gesture);
                 feed.removeEventListener('scroll', noteBoxScroll, true);
                 feed.removeEventListener('scrollend', settle);

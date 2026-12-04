@@ -88,6 +88,11 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
     if not _enabled(row):
         raise unavailable(route, "disabled")
     if not _ready(route.kind, row.get):
+        # Endpoint-only and alternate credential schemes keep their own connection diagnosis.
+        if all("api_key" in group for group in spec.ready) and not _text(row.get("api_key")):
+            from ouroboros.credential_refusal import CredentialMissing
+
+            raise CredentialMissing(route.kind, route.connection, route.model)
         raise unavailable(route, "missing")
     return lambda field, default="": row.get(field, default)
 

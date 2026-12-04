@@ -517,6 +517,9 @@ class _AnthropicLaneMixin:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         import requests
 
+        from ouroboros.credential_refusal import require_key
+
+        require_key(target)
         pop_replay_omission()
         reasoning_omitted = False
         payload = self._build_remote_candidate(

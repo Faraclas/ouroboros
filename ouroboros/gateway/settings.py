@@ -435,7 +435,7 @@ def _api_owner_runtime_mode_sync(request: Request, body: Any) -> JSONResponse:
         # refresh here; the digest keeps this request's PRE-lock decision bound to
         # the document that decision was taken from.
         with settings_document_mutation():
-            _owner_update_settings(_set_runtime_mode, digest)
+            _owner_update_settings(_set_runtime_mode, digest, authored_keys=("OUROBOROS_RUNTIME_MODE",))
     _owner_audit(
         request,
         "runtime_mode",
@@ -477,7 +477,7 @@ def _api_owner_auto_grant_sync(request: Request, body: Any) -> JSONResponse:
         return current
 
     with settings_document_mutation():
-        _owner_update_settings(_set_auto_grant)
+        _owner_update_settings(_set_auto_grant, authored_keys=("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",))
         # Projected under the SAME lock as the commit: released first, two
         # writers can commit A->B and project B->A, stranding the live
         # environment on the loser's value.
