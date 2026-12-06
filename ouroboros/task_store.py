@@ -80,7 +80,7 @@ def signature(root: Any, task_id: str, *, txn: Optional[Txn] = None) -> Optional
     if txn is not None:
         return txn.row(str(task_id), "write_seq", "updated_at")
     with open_store(root, write=False) as txn:
-        return signature(root, task_id, txn=txn)
+        return txn.row(str(task_id), "write_seq", "updated_at")
 
 
 def terminal_writes_since(root: Any, counter: int) -> List[str]:
