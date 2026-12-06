@@ -243,3 +243,28 @@ test('clear_draft clears only after a 2xx and only the words it sent; a failure 
     assert.equal(target.text, 'Buy bread and jam', 'a failure keeps the draft');
     assert.deepEqual(notices.at(-1), ['Add to list did not work: skill is not running', 'danger']);
 });
+
+test('open.window opens same-origin extension route with project_id and refuses non-extension URLs', async () => {
+    const opened = [];
+    const notices = [];
+    const notice = (text, tone) => notices.push([text, tone]);
+    const openWindow = (url, entry, project) => opened.push({ url, key: entry.key, projectId: project?.id ?? null });
+    const entry = item('demo:open', {
+        label: 'Open View',
+        placement: 'project.action',
+        action: { verb: 'open.window', url: '/api/extensions/demo/app' },
+    });
+    assert.equal(await runContributionAction(entry, { project: { id: 'proj alpha/1' }, openWindow, notice }), true);
+    assert.equal(await runContributionAction(entry, { openWindow, notice }), true);
+    const bad = item('demo:evil', {
+        label: 'Bad Link',
+        placement: 'project.action',
+        action: { verb: 'open.window', url: 'https://evil.example/phish' },
+    });
+    assert.equal(await runContributionAction(bad, { project: { id: 'p1' }, openWindow, notice }), false);
+    assert.deepEqual(opened, [
+        { url: '/api/extensions/demo/app?project_id=proj%20alpha%2F1', key: 'demo:open', projectId: 'proj alpha/1' },
+        { url: '/api/extensions/demo/app', key: 'demo:open', projectId: null },
+    ]);
+    assert.deepEqual(notices, [['Bad Link has no valid destination to open.', 'warn']]);
+});

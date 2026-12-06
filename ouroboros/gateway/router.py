@@ -63,6 +63,7 @@ def collect_routes(
         api_extension_manifest,
         api_extension_module,
         api_extension_settings_section,
+        api_extension_ws,
         api_extensions_index,
         api_skill_daemons,
         api_skill_delete,
@@ -199,6 +200,7 @@ def collect_routes(
         Route("/api/extensions/{skill}/module/{entry:path}", endpoint=api_extension_module, methods=["GET"]),
         Route("/api/extensions/{skill}/ui/{revision}/{path:path}", endpoint=api_extension_host_asset, methods=["GET"]),
         Route("/api/extensions/{skill}/settings_section", endpoint=api_extension_settings_section, methods=["GET"]),
+        WebSocketRoute("/api/extensions/{skill}/ws/{name:path}", endpoint=api_extension_ws),
         Route(
             "/api/extensions/{skill}/{rest:path}",
             endpoint=api_extension_dispatch,

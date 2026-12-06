@@ -206,16 +206,17 @@ export function openSkillWidgets(skill) {
 }
 
 const defaultNotice = (text, tone = 'info') => showToast(text, tone);
+const defaultOpenWindow = (url) => { globalThis.window?.open?.(url, '_blank', 'noopener'); };
 
 /**
- * Perform a placed control's verb (`draft.insert`, `skill.request`, `open.tab`, `notice`). `draft` is the visible
- * room's draft (`draftPort`), `row` the message a `message.action` was pressed on (message_actions.js `messageRow`),
- * `notice(text, tone)` the one honest line. Resolves true when the verb did its work; a failure says so in one line
- * and leaves the draft as it was. `skill.request` clears the draft only after a 2xx answer, and only while the draft
- * is still the text it sent.
+ * Perform a placed control's verb (`draft.insert`, `skill.request`, `open.tab`, `open.window`, `notice`). `draft` is
+ * the visible room's draft (`draftPort`), `row` the message a `message.action` was pressed on (message_actions.js
+ * `messageRow`), `project` the project a `project.action` was invoked for, `notice(text, tone)` the one honest line.
+ * Resolves true when the verb did its work; a failure says so in one line and leaves the draft as it was.
+ * `skill.request` clears the draft only after a 2xx answer, and only while the draft is still the text it sent.
  */
-export async function runContributionAction(item, { draft = null, row = null, notice = defaultNotice,
-    post = jsonPost, openTab = openSkillWidgets } = {}) {
+export async function runContributionAction(item, { draft = null, row = null, project = null, notice = defaultNotice,
+    post = jsonPost, openTab = openSkillWidgets, openWindow = defaultOpenWindow } = {}) {
     const action = item?.action || {};
     const label = item?.label || item?.skill_label || item?.skill || '';
     if (action.verb === 'draft.insert') {
@@ -229,6 +230,19 @@ export async function runContributionAction(item, { draft = null, row = null, no
     }
     if (action.verb === 'open.tab') {
         openTab(item.skill);
+        return true;
+    }
+    if (action.verb === 'open.window') {
+        const base = String(action.url || item?.route_url || '').trim();
+        if (!base || !base.startsWith('/api/extensions/') || /[\s\u0000-\u001f]/.test(base)) {
+            notice(fmt('{label} has no valid destination to open.', { label }), 'warn');
+            return false;
+        }
+        const projectId = project?.id != null ? String(project.id).trim() : '';
+        const target = projectId
+            ? `${base}${base.includes('?') ? '&' : '?'}project_id=${encodeURIComponent(projectId)}`
+            : base;
+        openWindow(target, item, project);
         return true;
     }
     if (action.verb !== 'skill.request') {

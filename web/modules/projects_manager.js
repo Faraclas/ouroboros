@@ -44,7 +44,7 @@ function deliveredFile(row) {
     return { source, reader: base64 ? { base64 } : source && (address === canonical || upload) ? { url: source } : null };
 }
 
-export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged, onPin, onWorkItems, onSelection, onStorage }) {
+export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged, onPin, onWorkItems, onSelection, onStorage, contributions = null, onProjectAction = null }) {
     const root = el('section', 'projects-manager');
     root.setAttribute('aria-label', 'Projects');
     root.innerHTML = `<header class="pm-toolbar"><div class="pm-heading"><h2>Projects</h2><p>Rooms and their working context</p></div><button type="button" class="btn btn-primary" data-pm-create>New project</button></header>
@@ -56,6 +56,21 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
     let catalogRequest = 0, detailRequest = 0, catalogController = null, detailController = null, historyController = null;
     let search = '', lifecycle = 'all', historyCursor = null, historyBusy = false, historyInterrupted = false, mutationBusy = false;
     let pageSize = 30, parentScope = null, resourcePreview = null;
+    let activeActionsHost = null, activeActionsProject = null;
+    function paintContributedActions() {
+        if (!activeActionsHost || !activeActionsProject || !activeActionsHost.isConnected) return;
+        for (const node of activeActionsHost.querySelectorAll('[data-pm-contribution]')) node.remove();
+        if (projectLifecycle(activeActionsProject) !== 'active') return;
+        const items = contributions?.byPlacement?.('project.action') || [];
+        for (const item of items) {
+            if (!item || !item.key) continue;
+            const btn = button(String(item.label || item.key), () => void onProjectAction?.(item, activeActionsProject));
+            btn.dataset.pmContribution = String(item.key);
+            if (item.title) btn.title = String(item.title);
+            activeActionsHost.append(btn);
+        }
+    }
+    const stopContributions = contributions?.onChange?.(() => { if (!dead) paintContributedActions(); }) || (() => {});
     const historySeen = new Set();
     // Page memory only. Saved text lives in the registry; unsaved drafts never use browser storage.
     const contentEditors = new Map(), contentControllers = new Set();
@@ -210,6 +225,8 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
             detail.append(el('p', 'pm-note', 'Closed room · inspect below, or reopen to continue the conversation.'));
         } else detail.append(el('p', 'pm-note', life === 'closing' ? 'Closure is in progress. Reopen becomes available after work has stopped.' : 'Project state unavailable. Refresh to check it.'));
         detail.append(actions, el('p', 'pm-action-status'));
+        activeActionsHost = actions; activeActionsProject = project;
+        paintContributedActions();
         detail.lastElementChild.dataset.pmActionStatus = ''; detail.lastElementChild.setAttribute('role', 'status');
         detail.append(content);
         appendCleanupHistory(detail, project);
@@ -536,5 +553,5 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
     window.addEventListener('ouro:page-shown', exposure);
     window.addEventListener('ouro:dashboard-subtab-shown', exposure);
     exposure();
-    return { root, select: selectProject, refresh: () => loadCatalog(), destroy() { dead = true; live = false; ++catalogRequest; catalogController?.abort(); for (const controller of contentControllers) controller.abort(); contentEditors.clear(); parentController.abort(); parentEditors.clear(); locationEditors.clear(); for (const model of modelEditors.values()) model.destroy(); modelEditors.clear(); stopDetailReads(); reader.destroy(); cleanRich(detail); window.removeEventListener('ouro:page-shown', exposure); window.removeEventListener('ouro:dashboard-subtab-shown', exposure); root.remove(); } };
+    return { root, select: selectProject, refresh: () => loadCatalog(), destroy() { dead = true; live = false; stopContributions(); activeActionsHost = activeActionsProject = null; ++catalogRequest; catalogController?.abort(); for (const controller of contentControllers) controller.abort(); contentEditors.clear(); parentController.abort(); parentEditors.clear(); locationEditors.clear(); for (const model of modelEditors.values()) model.destroy(); modelEditors.clear(); stopDetailReads(); reader.destroy(); cleanRich(detail); window.removeEventListener('ouro:page-shown', exposure); window.removeEventListener('ouro:dashboard-subtab-shown', exposure); root.remove(); } };
 }

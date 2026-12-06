@@ -9,6 +9,7 @@ publication snapshot before anything is installed.
 
 from __future__ import annotations
 
+import pathlib
 from typing import TYPE_CHECKING, Any, Dict
 
 from ouroboros.contracts.plugin_api import ExtensionRegistrationError, normalize_extension_route_methods
@@ -81,15 +82,26 @@ def _stage_out_of_process_surfaces(
         "tools": (_validate_child_tool_descriptor, "name"),
         "routes": (_validate_child_route_descriptor, "path"),
         "ws_handlers": (_validate_child_ws_descriptor, "type"),
+        "ws_routes": (_validate_child_ws_route_descriptor, "path"),
         "ui_tabs": (_validate_child_ui_descriptor, None),
         "settings_sections": (_validate_child_settings_descriptor, None),
     }
+    proxy_kinds = {"tools", "routes", "ws_handlers"}
     with _lock:
         for kind, live, label in SURFACE_KINDS:
             validate, key_field = validators[kind]
             staged = getattr(api._staged, kind)
             for raw in catalog.get(kind) or []:
                 item = validate(skill.name, dict(raw or {}))
+                if kind == "ws_routes":
+                    state_root = api._state_dir.resolve()
+                    resolved = (state_root / item["socket_path"]).resolve()
+                    if resolved == state_root or not resolved.is_relative_to(state_root):
+                        raise ExtensionRegistrationError(
+                            f"out-of-process ws route socket_path {item['socket_path']!r} escapes state directory"
+                        )
+                    item["state_dir"] = str(state_root)
+                    item["skill"] = skill.name
                 key = (
                     str(item.get(key_field) or "") if key_field
                     else str(item.pop("key", "") or "")
@@ -97,7 +109,7 @@ def _stage_out_of_process_surfaces(
                 if not key:
                     continue
                 api._stage_surface_locked(
-                    live, staged, key, _proxy(item) if key_field else item, label,
+                    live, staged, key, _proxy(item) if kind in proxy_kinds else item, label,
                 )
         api._staged.module_sources.update(module_sources)
         api._staged.widget_sources.update(widget_sources)
@@ -110,6 +122,8 @@ def _validate_child_catalog_namespace(skill_name: str, surface_kind: str, value:
         expected = extension_name_prefix(skill_name)
     elif surface_kind == "route":
         expected = f"/api/extensions/{skill_name}/"
+    elif surface_kind == "ws route":
+        expected = f"/api/extensions/{skill_name}/ws/"
     elif surface_kind in {"ui tab", "settings section"}:
         expected = f"{skill_name}:"
     else:
@@ -155,6 +169,24 @@ def _validate_child_ws_descriptor(skill_name: str, item: Dict[str, Any]) -> Dict
     _validate_child_catalog_namespace(skill_name, "ws handler", msg_type)
     if not _EXTENSION_NAME_RE.match(msg_type):
         raise ExtensionRegistrationError(f"out-of-process ws handler {msg_type!r} is not provider-safe")
+    return item
+
+
+def _validate_child_ws_route_descriptor(skill_name: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    path = str(item.get("path") or "")
+    _validate_child_catalog_namespace(skill_name, "ws route", path)
+    prefix = f"/api/extensions/{skill_name}/ws/"
+    rel = path[len(prefix):]
+    if not rel or any(ch in rel for ch in ("\\", "\0", "?", "#")) or any(part in {"", ".", ".."} for part in rel.split("/")):
+        raise ExtensionRegistrationError(f"out-of-process ws route {path!r} has an invalid name")
+    sock = str(item.get("socket_path") or "").strip()
+    if (
+        not sock or sock.startswith("/") or "\\" in sock or "\0" in sock
+        or any(part in {"", ".", ".."} for part in pathlib.PurePosixPath(sock).parts)
+    ):
+        raise ExtensionRegistrationError(f"out-of-process ws route {path!r} has an invalid socket_path {sock!r}")
+    item["name"] = rel
+    item["socket_path"] = sock
     return item
 
 

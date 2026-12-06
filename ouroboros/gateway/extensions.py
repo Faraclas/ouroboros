@@ -12,8 +12,10 @@ from typing import Any, Dict
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.websockets import WebSocket
 
 from ouroboros.extension_loader import list_routes, snapshot
+from ouroboros.extension_registry_state import list_ws_routes
 from ouroboros.gateway.contributions import contribution_catalog
 from ouroboros.gateway._helpers import (
     coerce_bool,
@@ -242,6 +244,10 @@ def _build_extensions_index(drive_root, repo_path):
         prefix = extension_name_prefix(skill_name)
         return sum(1 for name in live_snapshot.get("ws_handlers", []) if str(name).startswith(prefix))
 
+    def _live_ws_route_count(skill_name: str) -> int:
+        prefix = f"/api/extensions/{skill_name}/ws/"
+        return sum(1 for name in live_snapshot.get("ws_routes", []) if str(name).startswith(prefix))
+
     # Inline ClawHub provenance so Installed UI avoids a second round-trip.
     try:
         from ouroboros.marketplace.provenance import read_provenance, read_publication_record
@@ -356,6 +362,7 @@ def _build_extensions_index(drive_root, repo_path):
                 _live_tool_count(s.name)
                 or _live_route_count(s.name)
                 or _live_ws_count(s.name)
+                or _live_ws_route_count(s.name)
             ),
             "review_findings": list(s.review.findings or []),
             "skill_review": skill_review_ui_projection(drive_root, s.name),
@@ -827,12 +834,149 @@ async def api_skill_delete(request: Request) -> JSONResponse:
     return JSONResponse(payload, status_code=int(payload.get("status_code") or 200))
 
 
+def _lookup_ws_route(skill: str, name: str) -> Dict[str, Any] | None:
+    """Resolve an exact or longest segment-prefix companion WS route for *skill*."""
+    routes = list_ws_routes()
+    mount = f"/api/extensions/{skill}/ws/{name}"
+    if mount in routes:
+        return routes[mount]
+    prefix = f"/api/extensions/{skill}/ws/"
+    matches = [(len(k), spec) for k, spec in routes.items() if k.startswith(prefix) and mount.startswith(k + "/")]
+    return max(matches, key=lambda pair: pair[0])[1] if matches else None
+
+
+def _resolve_ws_route_socket(spec: Dict[str, Any]) -> pathlib.Path | None:
+    """Re-verify the companion Unix socket path stays inside the skill state dir."""
+    raw_state, raw_sock = str(spec.get("state_dir") or "").strip(), str(spec.get("socket_path") or "").strip()
+    if not raw_state or not raw_sock or raw_sock.startswith("/") or "\\" in raw_sock or "\0" in raw_sock:
+        return None
+    state_root = pathlib.Path(raw_state).resolve()
+    resolved = (state_root / raw_sock).resolve()
+    return None if (resolved == state_root or not resolved.is_relative_to(state_root)) else resolved
+
+
+def _safe_ws_close_code(code: Any) -> int:
+    try:
+        numeric = int(code)
+    except (TypeError, ValueError):
+        return 1000
+    return numeric if (1000 <= numeric <= 4999 and numeric not in {1005, 1006, 1015}) else 1000
+
+
+async def _bridge_ws_frames(websocket: WebSocket, upstream: Any) -> None:
+    """Bidirectionally proxy binary and text WebSocket frames until either side closes."""
+
+    async def _c2u() -> None:
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                await upstream.close(code=_safe_ws_close_code(msg.get("code")))
+                return
+            if msg.get("bytes") is not None:
+                await upstream.send(msg["bytes"])
+            elif msg.get("text") is not None:
+                await upstream.send(msg["text"])
+
+    async def _u2c() -> None:
+        async for frame in upstream:
+            if isinstance(frame, (bytes, bytearray)):
+                await websocket.send_bytes(bytes(frame))
+            else:
+                await websocket.send_text(str(frame))
+
+    c2u, u2c = asyncio.create_task(_c2u()), asyncio.create_task(_u2c())
+    try:
+        _done, pending = await asyncio.wait({c2u, u2c}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        for task in (c2u, u2c):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(c2u, u2c, return_exceptions=True)
+        if websocket.application_state.name == "CONNECTED":
+            try:
+                await websocket.close(code=_safe_ws_close_code(getattr(upstream, "close_code", 1000)))
+            except Exception:
+                pass
+
+
+async def api_extension_ws(websocket: WebSocket) -> None:
+    """Proxy ``WS /api/extensions/{skill}/ws/{name:path}`` to a companion Unix socket."""
+    from ouroboros.config import get_skills_repo_path, load_settings
+    from ouroboros.extension_loader import reconcile_extension, runtime_state_for_skill_name
+    from ouroboros.extension_registry_state import extension_work_scope
+    from ouroboros.gateway.ws import validate_ws_origin
+
+    if not validate_ws_origin(websocket):
+        log.warning("Rejected cross-origin extension WS (origin=%r host=%r)",
+                    websocket.headers.get("origin"), websocket.headers.get("host"))
+        await websocket.close(code=1008)
+        return
+    skill = str(websocket.path_params.get("skill") or "").strip()
+    name = str(websocket.path_params.get("name") or "").strip("/")
+    if not skill or not name or "\\" in name or "\0" in name or any(p in {"", ".", ".."} for p in name.split("/")):
+        await websocket.close(code=1008)
+        return
+    drive_root, repo_path = _request_drive_root(websocket), get_skills_repo_path()  # type: ignore[arg-type]
+    spec = _lookup_ws_route(skill, name)
+    if spec is None:
+        state = await asyncio.to_thread(runtime_state_for_skill_name, skill, drive_root, repo_path=repo_path)
+        if state.get("desired_live"):
+            await asyncio.to_thread(reconcile_extension, skill, drive_root, load_settings, repo_path=repo_path)
+            spec = _lookup_ws_route(skill, name)
+    if spec is None:
+        await websocket.close(code=1008)
+        return
+    target_skill = str(spec.get("skill") or skill)
+    state = await asyncio.to_thread(runtime_state_for_skill_name, target_skill, drive_root, repo_path=repo_path)
+    if not state.get("desired_live") or not state.get("live_loaded"):
+        await asyncio.to_thread(reconcile_extension, skill, drive_root, load_settings, repo_path=repo_path)
+        spec = _lookup_ws_route(skill, name)
+        state = await asyncio.to_thread(runtime_state_for_skill_name, skill, drive_root, repo_path=repo_path)
+    sock_path = _resolve_ws_route_socket(spec) if (spec and state.get("desired_live") and state.get("live_loaded")) else None
+    if spec is None or sock_path is None:
+        await websocket.close(code=1008)
+        return
+    import websockets
+    from ouroboros.contracts.plugin_api import ExtensionRegistrationError
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+
+    class _ThreadSafeCancel:
+        def cancel(self) -> None:
+            if task is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+
+    query = websocket.url.query
+    upstream_uri = f"ws://localhost/{name}" + (f"?{query}" if query else "")
+    try:
+        with extension_work_scope(spec, _ThreadSafeCancel()):
+            async with websockets.unix_connect(str(sock_path), uri=upstream_uri, open_timeout=5.0) as upstream:
+                await websocket.accept()
+                await _bridge_ws_frames(websocket, upstream)
+    except ExtensionRegistrationError:
+        if websocket.application_state.name == "CONNECTING":
+            await websocket.close(code=1012, reason="extension reloading")
+    except Exception as exc:
+        if websocket.application_state.name == "CONNECTING":
+            log.warning("Extension WS companion unavailable (%s/%s -> %s): %s", skill, name, sock_path, exc)
+            await websocket.accept()
+            await websocket.close(code=1013, reason="companion unavailable")
+        else:
+            log.debug("Extension WS bridge ended (%s/%s): %s", skill, name, exc)
+
+
 __all__ = [
     "api_extensions_index",
     "api_extension_manifest",
     "api_extension_module",
     "api_extension_settings_section",
     "api_extension_dispatch",
+    "api_extension_ws",
     "api_skill_daemons",
     "api_skill_delete",
     "api_skill_toggle",

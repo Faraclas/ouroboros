@@ -27,6 +27,7 @@ class _ExtensionRegistrations:
     tools: List[str] = field(default_factory=list)
     routes: List[str] = field(default_factory=list)
     ws_handlers: List[str] = field(default_factory=list)
+    ws_routes: List[str] = field(default_factory=list)
     ui_tabs: List[str] = field(default_factory=list)
     settings_sections: List[str] = field(default_factory=list)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
@@ -125,6 +126,7 @@ class _StagedRegistrations:
     tools: Dict[str, Any] = field(default_factory=dict)
     routes: Dict[str, Any] = field(default_factory=dict)
     ws_handlers: Dict[str, Any] = field(default_factory=dict)
+    ws_routes: Dict[str, Any] = field(default_factory=dict)
     ui_tabs: Dict[str, Any] = field(default_factory=dict)
     settings_sections: Dict[str, Any] = field(default_factory=dict)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
@@ -181,19 +183,21 @@ _lifecycle_locks: Dict[str, threading.RLock] = {}
 _tools: Dict[str, Any] = {}            # {"ext_<len>_<token>_<name>": ToolEntry-like}
 _routes: Dict[str, Any] = {}           # {"/api/extensions/<skill>/<path>": handler_spec}
 _ws_handlers: Dict[str, Any] = {}      # {"ext_<len>_<token>_<message_type>": handler}
+_ws_routes: Dict[str, Any] = {}        # {"/api/extensions/<skill>/ws/<name>": ws_route_spec}
 _ui_tabs: Dict[str, Any] = {}          # {"<skill>:<tab_id>": tab_spec}
 # Declarative settings sections keyed like UI tabs.
 _settings_sections: Dict[str, Any] = {}
 
-# The five surface kinds, each naming the field that carries it on a staged
+# The six surface kinds, each naming the field that carries it on a staged
 # snapshot AND on a published bundle, its live registry, and the word used in
 # refusals. Every walk over "all surfaces" — conflict detection, the atomic
-# swap, the child-catalog staging — reads this, so a sixth kind cannot be
+# swap, the child-catalog staging — reads this, so another kind cannot be
 # added to some walks and forgotten by others.
 SURFACE_KINDS: Sequence[tuple[str, Dict[str, Any], str]] = (
     ("tools", _tools, "tool"),
     ("routes", _routes, "route"),
     ("ws_handlers", _ws_handlers, "ws handler"),
+    ("ws_routes", _ws_routes, "ws route"),
     ("ui_tabs", _ui_tabs, "ui tab"),
     ("settings_sections", _settings_sections, "settings section"),
 )
@@ -201,7 +205,7 @@ SURFACE_KINDS: Sequence[tuple[str, Dict[str, Any], str]] = (
 # Dispatch surfaces: a physical call arrives on these, so each descriptor is
 # stamped with the publication that owns it. UI kinds are read as a snapshot
 # and carry no per-surface provenance.
-DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers"})
+DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers", "ws_routes"})
 
 
 def _lifecycle_lock_for(skill_name: str) -> threading.RLock:
@@ -330,6 +334,11 @@ def list_ws_handlers() -> Dict[str, Any]:
         return {k: dict(v) for k, v in _ws_handlers.items()}
 
 
+def list_ws_routes() -> Dict[str, Any]:
+    with _lock:
+        return {k: dict(v) for k, v in _ws_routes.items()}
+
+
 def list_routes() -> Dict[str, Any]:
     with _lock:
         return {k: dict(v) for k, v in _routes.items()}
@@ -420,6 +429,7 @@ def snapshot() -> Dict[str, Any]:
             "tools": sorted(_tools.keys()),
             "routes": sorted(_routes.keys()),
             "ws_handlers": sorted(_ws_handlers.keys()),
+            "ws_routes": sorted(_ws_routes.keys()),
             "ui_tabs": [
                 dict(copy.deepcopy(value), key=key)
                 for key, value in sorted(_ui_tabs.items())

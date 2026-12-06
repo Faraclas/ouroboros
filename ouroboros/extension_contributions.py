@@ -114,7 +114,7 @@ def project_contributions(skill: str, entries: list[dict], revision: str, label:
                 row["tools"].append({**{k: copy.deepcopy(tool[k]) for k in ("effect", "target", "conversation", "thread") if k in tool},
                                      "name": full_name})
         route = row.pop("route", "")
-        if row.get("action", {}).get("verb") == "skill.request":
+        if row.get("action", {}).get("verb") in ("skill.request", "open.window"):
             route = row["action"].pop("route")
             row["action"]["url"] = prefix + quote(route, safe="/")
         if route:

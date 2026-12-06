@@ -10,7 +10,7 @@ import { IDLE_SUMMARY, buildProjectActivityIndex, markWords, reconcileProjectRoo
 import { createStatusMark, markView, paintStatusMark, syncMarkPhases } from './modules/status_mark.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
 import { initFiles } from './modules/files.js';
-import { draftPort, getContributions } from './modules/contributions.js';
+import { draftPort, getContributions, runContributionAction } from './modules/contributions.js';
 import { bridgeContributedActions } from './modules/message_actions.js';
 import { startHostModules } from './modules/host_modules.js';
 import { getHolds, reportFoundHolds } from './modules/holds.js';
@@ -1326,8 +1326,8 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
         isPinPending: () => pendingProjectPins.has(project.id),
         onPin: (pinned) => setProjectPin(project, pinned),
         onOpenBeside: () => openProjectPanel(project, { openOnly: true, besideSource: true }),
-        onAddWorkItem: () => workItems.openCapture(workItemProject),
-        onGoToWorkItems: () => goToProjectWorkItems(workItemProject),
+        onAddWorkItem: () => workItems.openCapture(workItemProject), onGoToWorkItems: () => goToProjectWorkItems(workItemProject),
+        projectActions: contributions.byPlacement('project.action'), onProjectAction: (entry) => runContributionAction(entry, { project }),
         onChanged: (change = {}) => {
             if (change.optimistic && change.projectId) {
                 const row = lastProjectRows.find(p => p.id === change.projectId);
@@ -1530,8 +1530,8 @@ const projectsManager = initProjectsManager({ mount: document.getElementById('da
     onSelection: project => workItems.followProject(project),
     onStorage: () => { dashboardControls.activateTab('storage'); document.getElementById('dashboard-tab-storage')?.focus(); },
     onOpen: (project, beside) => openProjectPanel(project, { openOnly: true, besideSource: beside, composerFocus: !beside }),
-    onChanged: () => { knownProjectsJson = ''; return refreshProjectsNav(); },
-    onPin: (project, pinned) => setProjectPin(project, pinned),
+    onChanged: () => { knownProjectsJson = ''; return refreshProjectsNav(); }, onPin: (project, pinned) => setProjectPin(project, pinned),
+    contributions, onProjectAction: (entry, project) => runContributionAction(entry, { project }),
 });
 initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs') });
 evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-panel-evolution') });

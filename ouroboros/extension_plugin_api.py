@@ -61,6 +61,7 @@ from ouroboros.extension_registry_state import (
     _ui_tabs,
     _unloading,
     _ws_handlers,
+    _ws_routes,
 )
 from ouroboros.extension_surface_names import (
     _assert_namespace_path,
@@ -438,6 +439,38 @@ class PluginAPIImpl:
                 **({"_model_credential_probe": self._model_credential_available}
                    if current_execution_mode() is ExecutionMode.IN_PROCESS else {}),
             }, "ws handler")
+
+    def register_companion_ws(
+        self,
+        name: str,
+        *,
+        socket_path: str,
+    ) -> None:
+        self._require("route")
+        self._require("companion_process")
+        rel = _assert_namespace_path(name)
+        if any(ch in rel for ch in ("\\", "\0", "?", "#")) or any(part in {"", ".", ".."} for part in rel.split("/")):
+            raise ExtensionRegistrationError(f"ws route name must be a plain relative path: {name!r}")
+        raw_sock = str(socket_path or "").strip()
+        if not raw_sock or "\\" in raw_sock or "\0" in raw_sock:
+            raise ExtensionRegistrationError(f"companion ws socket_path must be non-empty: {socket_path!r}")
+        state_root = self._state_dir.resolve()
+        candidate = pathlib.Path(raw_sock)
+        resolved = candidate.resolve() if candidate.is_absolute() else (state_root / candidate).resolve()
+        if resolved == state_root or not resolved.is_relative_to(state_root):
+            raise ExtensionRegistrationError(
+                f"companion ws socket_path {socket_path!r} escapes extension state directory"
+            )
+        rel_socket = resolved.relative_to(state_root).as_posix()
+        mount = f"/api/extensions/{self._skill}/ws/{rel}"
+        with _lock:
+            self._stage_surface_locked(_ws_routes, self._staged.ws_routes, mount, {
+                "path": mount,
+                "name": rel,
+                "socket_path": rel_socket,
+                "state_dir": str(state_root),
+                "skill": self._skill,
+            }, "ws route")
 
     def register_ui_tab(
         self,

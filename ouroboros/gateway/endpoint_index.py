@@ -153,6 +153,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/extensions/{skill}/ui/{revision}/{path:path}",
     "GET /api/ui/contributions",
     "GET /api/extensions/{skill}/settings_section",
+    "WS /api/extensions/{skill}/ws/{name:path}",
     "ANY /api/extensions/{skill}/{rest:path}",
     "GET /api/skills/daemons",
     "POST /api/skills/{skill}/toggle",

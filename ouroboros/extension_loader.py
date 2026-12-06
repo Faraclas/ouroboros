@@ -121,6 +121,7 @@ from ouroboros.extension_registry_state import (
     _ui_tabs,
     _unloading,
     _ws_handlers,
+    _ws_routes,
     extension_generation_digest,  # noqa: F401 — ABI-9 dispatch-provenance API
     get_tool_stamped as _registry_get_tool_stamped,
 )
@@ -876,6 +877,8 @@ def _unload_extension_locked(skill_name: str) -> None:
                     _routes.pop(key, None)
                 for key in bundle.ws_handlers:
                     _ws_handlers.pop(key, None)
+                for key in bundle.ws_routes:
+                    _ws_routes.pop(key, None)
                 for key in bundle.ui_tabs:
                     _ui_tabs.pop(key, None)
                 for key in bundle.settings_sections:

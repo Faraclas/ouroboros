@@ -228,7 +228,7 @@ const shown = (node) => Boolean(node?.isConnected && node.getClientRects().lengt
 export function openProjectRowMenu(project, {
     apiClient, anchorEl, point = null, menuButton = null, fallbackFocus = null,
     onChanged, onPin, onOpenBeside, isPinPending = () => false,
-    onAddWorkItem, onGoToWorkItems,
+    onAddWorkItem, onGoToWorkItems, projectActions = [], onProjectAction = null,
 }) {
     const pinPending = isPinPending();
     const maxNameLength = PROJECT_NAME_MAX;
@@ -249,6 +249,28 @@ export function openProjectRowMenu(project, {
         ${onAddWorkItem ? '<button type="button" role="menuitem" data-prm="add-work-item">Add Work Item…</button>' : ''}
         ${onGoToWorkItems ? '<button type="button" role="menuitem" data-prm="work-items">Go to Work Items</button>' : ''}
     `;
+    const contributedItems = new Map();
+    const isActive = String(project.lifecycle || 'active') === 'active';
+    const contributedList = isActive && Array.isArray(projectActions)
+        ? projectActions.filter((entry) => entry && entry.key) : [];
+    if (contributedList.length) {
+        const sep = document.createElement('div');
+        sep.className = 'project-row-menu-separator';
+        sep.setAttribute('role', 'separator');
+        menu.appendChild(sep);
+        for (const entry of contributedList) {
+            const key = String(entry.key);
+            contributedItems.set(key, entry);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.setAttribute('role', 'menuitem');
+            btn.dataset.prm = 'contribution';
+            btn.dataset.contributionKey = key;
+            btn.textContent = String(entry.label || key);
+            if (entry.title) btn.title = String(entry.title);
+            menu.appendChild(btn);
+        }
+    }
     // After a dialog the keyboard returns to the row, or to the fallback when the row has gone or hidden meanwhile.
     const focusBack = () => (shown(anchorEl) ? anchorEl : fallbackFocus)?.focus();
     let binding;
@@ -259,6 +281,10 @@ export function openProjectRowMenu(project, {
         if (!action || item.getAttribute('aria-disabled') === 'true') return;
         close({ restoreFocus: true });
         if (action === 'beside') onOpenBeside?.();
+        else if (action === 'contribution') {
+            const entry = contributedItems.get(item.dataset.contributionKey || '');
+            if (entry) onProjectAction?.(entry, project);
+        }
         else if (action === 'add-work-item') onAddWorkItem?.();
         else if (action === 'work-items') onGoToWorkItems?.();
         else if (action === 'pin') onPin?.(!pinned);

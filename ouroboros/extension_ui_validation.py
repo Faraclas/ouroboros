@@ -636,11 +636,11 @@ def read_module_sources(skill_dir: pathlib.Path | None, *entries: str) -> Dict[s
 
 
 # Contribution catalog: the projection publishes icons so clients share this vocabulary.
-CONTRIBUTION_PLACEMENTS = ("composer.plus", "composer.chips", "message.action")
+CONTRIBUTION_PLACEMENTS = ("composer.plus", "composer.chips", "message.action", "project.action")
 CONTRIBUTION_PROVIDERS = ("stt", "tts", "place")
 CONTRIBUTION_RUNTIMES = ("server", "client")
 CONTRIBUTION_DESTINATIONS = ("device", "host")  # or vendor:<nonblank name>
-CONTRIBUTION_VERBS = ("draft.insert", "skill.request", "open.tab", "notice")
+CONTRIBUTION_VERBS = ("draft.insert", "skill.request", "open.tab", "open.window", "notice")
 CONTRIBUTION_RENDER_KINDS = ("declarative", "host")
 from ouroboros.icon_geometry import HOST_ICON_NAMES, validate_icon
 
@@ -689,6 +689,9 @@ def _contribution_action(value: Any) -> dict:
     if verb in ("draft.insert", "notice"):
         allowed.add("text")
         action["text"] = _contribution_text(action.get("text"), "action.text", 4000 if verb == "draft.insert" else 300)
+    elif verb == "open.window":
+        allowed.add("route")
+        action["route"] = _contribution_path(action.get("route"), "action.route")
     elif verb == "skill.request":
         allowed.update(("route", "with", "then"))
         action["route"] = _contribution_path(action.get("route"), "action.route")

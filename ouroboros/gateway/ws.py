@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -437,7 +438,79 @@ def _close_facts(stats: _ConnStats, code: int | None, reason: Any) -> str:
     return " ".join(facts)
 
 
+def _normalize_origin_host_port(origin: str) -> tuple[str, int] | None:
+    """Parse an HTTP(S) Origin header into ``(lowercase_host, effective_port)``."""
+    raw = origin.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return host.lower(), (port if port is not None else (443 if scheme == "https" else 80))
+
+
+def _normalize_host_header(host_header: str, *, default_port: int) -> tuple[str, int] | None:
+    """Parse a Host header into ``(lowercase_host, effective_port)``."""
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    parsed = urlsplit(f"http://{raw}")
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return host.lower(), (port if port is not None else default_port)
+
+
+def validate_ws_origin(websocket: WebSocket) -> bool:
+    """Verify browser WebSocket handshakes originate from the same Host.
+
+    Non-browser clients that omit ``Origin`` remain allowed; any handshake that
+    supplies an ``Origin`` header (including ``Origin: null``) must match the
+    request ``Host`` header on both hostname and effective port.
+    """
+    headers = getattr(websocket, "headers", None)
+    if headers is None or "origin" not in headers:
+        return True
+    origin = headers.get("origin") or ""
+    origin_pair = _normalize_origin_host_port(origin)
+    if origin_pair is None:
+        return False
+    default_port = 443 if origin.strip().lower().startswith("https://") else 80
+    host_pair = _normalize_host_header(headers.get("host") or "", default_port=default_port)
+    if host_pair is None:
+        return False
+    return origin_pair == host_pair
+
+
 async def ws_endpoint(websocket: WebSocket) -> None:
+    if not validate_ws_origin(websocket):
+        log.warning(
+            "Rejected cross-origin WebSocket handshake on /ws (origin=%r host=%r)",
+            websocket.headers.get("origin"),
+            websocket.headers.get("host"),
+        )
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     stats = _ConnStats()
     with _ws_lock:

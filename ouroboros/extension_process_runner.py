@@ -959,6 +959,7 @@ def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: p
 
 def _surface_catalog() -> Dict[str, Any]:
     from ouroboros.extension_loader import get_tool, list_companion_names, list_routes, list_ws_handlers, snapshot
+    from ouroboros.extension_registry_state import list_ws_routes
 
     snap = snapshot()
     return {
@@ -986,6 +987,14 @@ def _surface_catalog() -> Dict[str, Any]:
                 if key != "handler"
             }
             for spec in list_ws_handlers().values()
+        ],
+        "ws_routes": [
+            {
+                key: _json_safe(value)
+                for key, value in spec.items()
+                if key not in {"handler", "state_dir"}
+            }
+            for spec in list_ws_routes().values()
         ],
         "ui_tabs": snap.get("ui_tabs", []),
         "settings_sections": snap.get("settings_sections", []),

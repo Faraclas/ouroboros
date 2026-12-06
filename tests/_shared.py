@@ -229,6 +229,7 @@ def clean_extension_runtime_state() -> None:
         extension_loader._tools.clear()
         extension_loader._routes.clear()
         extension_loader._ws_handlers.clear()
+        extension_loader._ws_routes.clear()
         extension_loader._ui_tabs.clear()
         extension_loader._settings_sections.clear()
         extension_loader.set_ws_broadcaster(None)
