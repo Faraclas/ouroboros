@@ -129,3 +129,94 @@ def test_test_group_cleanup_reaps_live_helper(tmp_path):
     finally:
         reap_test_process_group(supervisor)
         supervisor.stdout.close()
+
+
+def test_platform_process_group_id_distinguishes_gone_denied_and_pid_is_zombie_threads(monkeypatch):
+    import io
+    from ouroboros import platform_layer
+
+    gone, denied = object(), object()
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: 4242, raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) == 4242
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()), raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()), raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is denied
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+
+    # pid_is_zombie shares multi-thread zombie interpretation with the Linux group census
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_containment.os.path, "isdir", lambda path: True if path == "/proc" else os.path.isdir(path))
+    middle = " ".join(["0"] * 13)
+    two_threads = f"101 (t) Z 1 101 101 {middle} 2".encode()
+    one_thread = f"101 (t) Z 1 101 101 {middle} 1".encode()
+    monkeypatch.setattr(process_containment, "open", lambda *_a, **_k: io.BytesIO(two_threads), raising=False)
+    assert process_containment.pid_is_zombie(101) is False
+    monkeypatch.setattr(process_containment, "open", lambda *_a, **_k: io.BytesIO(one_thread), raising=False)
+    assert process_containment.pid_is_zombie(101) is True
+
+
+@pytest.mark.parametrize("rows,expected,expected_reads", [
+    pytest.param({"10": ("Z", 10, 1), "50": ("S", 50, 1), "90": "gone"}, "ended", ["10"], id="foreign-and-gone-skipped"),
+    pytest.param({"10": ("Z", 10, 2)}, "live", ["10"], id="multithread-zombie-leader-is-live"),
+    pytest.param({"10": ("Z", 10, 1), "11": ("S", 10, 1), "90": "denied"}, "live", ["10", "11"], id="live-witness-beats-denied"),
+    pytest.param({"10": ("Z", 10, 1), "90": "denied"}, "unknown", ["10"], id="denied-getpgid-blocks-ended"),
+    pytest.param({"10": ("Z", 10, 1), "11": ("stat_gone", 10)}, "unknown", ["10", "11"], id="member-vanish-mid-read-blocks-ended"),
+    pytest.param({"10": ("Z", 10, 1, 99)}, "unknown", ["10"], id="pgid-change-mid-read-blocks-ended"),
+    pytest.param({"10": ("malformed", 10)}, "unknown", ["10"], id="malformed-stat-blocks-ended"),
+    pytest.param({}, "unknown", [], id="empty-proc-while-group-alive-stays-unknown"),
+])
+def test_process_group_state_proc_prefilters_getpgid_and_handles_multithread_zombies(
+    monkeypatch, rows, expected, expected_reads,
+):
+    import io
+    from ouroboros import platform_layer
+
+    real_isdir, real_listdir = process_containment.os.path.isdir, process_containment.os.listdir
+    reads = []
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer, "process_group_is_alive", lambda _pgid: True)
+    monkeypatch.setattr(process_containment.os.path, "isdir", lambda path: True if path == "/proc" else real_isdir(path))
+    monkeypatch.setattr(process_containment.os, "listdir", lambda path: list(rows) if path == "/proc" else real_listdir(path))
+
+    def fake_pgid(pid, *, gone=0, denied=0):
+        row = rows.get(str(pid))
+        if row is None or row == "gone":
+            return gone
+        if row == "denied":
+            return denied
+        return row[1]
+
+    def fake_open(path, *_a, **_k):
+        name = str(path).split("/")[2]
+        reads.append(name)
+        row = rows[name]
+        if row[0] == "stat_gone":
+            raise FileNotFoundError(path)
+        if row[0] == "malformed":
+            return io.BytesIO(b"malformed")
+        state, group = row[0], row[1]
+        threads = row[2] if len(row) > 2 else 1
+        stat_group = row[3] if len(row) > 3 else group
+        middle = " ".join(["0"] * 13)
+        return io.BytesIO(f"{name} (name )) {state} 1 {stat_group} {stat_group} {middle} {threads}".encode())
+
+    monkeypatch.setattr(platform_layer, "process_group_id", fake_pgid)
+    monkeypatch.setattr(process_containment, "open", fake_open, raising=False)
+    assert process_containment.process_group_state(10, allow_subprocess=False) == expected
+    assert reads == expected_reads
+
+
+def test_process_group_state_dead_group_short_circuits_without_listing_proc(monkeypatch):
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "process_group_is_alive", lambda _pgid: False)
+    monkeypatch.setattr(
+        process_containment.os, "listdir",
+        lambda path: pytest.fail("dead group must not list /proc") if path == "/proc" else os.listdir(path),
+    )
+    assert process_containment.process_group_state(999999, allow_subprocess=False) == "ended"

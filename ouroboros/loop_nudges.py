@@ -628,6 +628,15 @@ def _maybe_inject_finalization_nudges(
             "for interrupted-run delivery only while no later tool call has made it stale.",
             "Final-answer marker nudge injected before final response.",
         )
+    if not getattr(tools._ctx, "_live_task_scope_nudged", False):
+        from ouroboros.process_census import live_task_scope_notice
+
+        if live_note := live_task_scope_notice(tools._ctx, drive_root, task_id):
+            tools._ctx._live_task_scope_nudged = True
+            return _inject(
+                live_note,
+                "Live task-scope command processes notice injected before final response.",
+            )
     return False
 
 

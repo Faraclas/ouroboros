@@ -131,8 +131,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for current-byte capture: explicit eligible outputs need no same-run write.
     # Rolled for 0bdaef87: both cwd descriptions clarify user_files (Deliverables;
     # user_files/<subdir> for non-runtime home subdirs).
+    # Rolled for #4741: run_command notes that background children of completed
+    # service_teardown=keep tasks also outlive the task.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "ab5becec482d6f9a235a4924fd58252d2e607e204b2dbebe94e65a92e9b65b39"
+        "08b7e78e6aef3050ba0d340b2af2cc224028ca4c0b9d32e8e2c3685f0d728443"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -146,10 +148,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
         "The underlying command result echoes the resolved cwd."
     )
     # The reconstruction keeps run_command's CURRENT description (the 2A background-child
-    # sentence and its local-POSIX limit), so this derived digest rolled with the one above.
+    # sentence, its local-POSIX limit, and the service_teardown=keep clause), so this derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "60a7353172991f5b5818688647c14420477e6c989a69cacc5e0a1a926ded092c"
+        "eb688059439849b0f3fb04680797f7c93e628bd4c6156f6b9a24e849efe57bce"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

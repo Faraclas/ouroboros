@@ -121,6 +121,19 @@ def pid_environment_assignment_state(pid: int, key: str, value: str) -> str:
     return ENV_ASSIGNMENT_UNREADABLE
 
 
+_PGID_GONE = object()
+_PGID_DENIED = object()
+
+
+def _stat_fields_live(fields: "list[bytes]") -> bool:
+    """Whether parsed Linux ``/proc/<pid>/stat`` suffix fields (after ')') represent a live process.
+
+    A thread-group leader in state ``Z`` with ``num_threads > 1`` (field 20 -> suffix index 17)
+    still has executing non-leader threads and is live.
+    """
+    return fields[0] != b"Z" or (len(fields) > 17 and int(fields[17]) > 1)
+
+
 def pid_is_zombie(pid: int) -> bool:
     """Whether ``pid`` is an already-exited process still holding a table slot. A SIGKILLed child of
     THIS process keeps its pid, pgid and ``ps`` row until someone ``wait()``s it, and the preflight
@@ -132,7 +145,7 @@ def pid_is_zombie(pid: int) -> bool:
             # comm is parenthesised and may contain ')', so state is the field after the LAST.
             with open(f"/proc/{int(pid)}/stat", "rb") as handle:
                 fields = handle.read().rpartition(b")")[2].split()
-            return bool(fields) and fields[0] == b"Z"
+            return bool(fields) and not _stat_fields_live(fields)
         out = subprocess.run(["ps", "-o", "state=", "-p", str(int(pid))],
                              capture_output=True, text=True, timeout=10)
         return out.returncode == 0 and (out.stdout or "").strip().startswith("Z")
@@ -145,21 +158,37 @@ def process_group_state(pgid: int, *, allow_subprocess: bool = True) -> str:
     if not _pl.process_group_is_alive(pgid):
         return "ended"
     if not allow_subprocess and os.path.isdir("/proc"):
+        target_pgid = int(pgid)
         visible, unreadable = False, False
         try:
             for name in os.listdir("/proc"):
                 if not name.isdigit():
                     continue
+                member_pgid = _pl.process_group_id(
+                    int(name), gone=_PGID_GONE, denied=_PGID_DENIED,
+                )
+                if member_pgid is _PGID_DENIED:
+                    unreadable = True
+                    continue
+                if member_pgid is _PGID_GONE or member_pgid != target_pgid:
+                    continue
                 try:
-                    with open(f"/proc/{name}/stat", "rb") as handle:
-                        fields = handle.read().rpartition(b")")[2].split()
-                    if len(fields) > 2 and fields[2] == str(pgid).encode():
-                        visible = True
-                        if fields[0] != b"Z":
-                            return "live"
-                except FileNotFoundError:
+                    with open(f"/proc/{name}/stat", "rb", buffering=0) as handle:
+                        fields = handle.read(4096).rpartition(b")")[2].split()
+                except (FileNotFoundError, ProcessLookupError):
+                    unreadable = True  # confirmed member exited mid-read
                     continue
                 except OSError:
+                    unreadable = True
+                    continue
+                try:
+                    if len(fields) < 3 or int(fields[2]) != target_pgid:
+                        unreadable = True  # malformed row or process moved groups mid-read
+                        continue
+                    visible = True
+                    if _stat_fields_live(fields):
+                        return "live"
+                except ValueError:
                     unreadable = True
         except OSError:
             return "unknown"

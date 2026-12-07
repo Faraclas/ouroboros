@@ -152,6 +152,75 @@ class TestStripReasoningWrappers(unittest.TestCase):
         self.assertEqual(reasoning, "reasoning")
         self.assertNotIn("<THINK>", cleaned)
 
+    def test_think_blocks_after_the_leading_pair_are_removed_exactly(self):
+        """Multiple consecutive and spaced <think> blocks before <tool_call> are all removed cleanly."""
+        from ouroboros.llm import LLMClient
+        text = "<think>a</think><think>b</think> <think>c</think><tool_call>{}</tool_call>"
+        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("<tool_call>{}</tool_call>", "a\n\nb\n\nc"))
+
+    def test_prose_between_reasoning_blocks_stays_before_the_call(self):
+        """The scanner keeps the text between two blocks in its place."""
+        from ouroboros.llm import LLMClient
+        text = "<reasoning>a</reasoning>x<reasoning>b</reasoning>\n<tool_call>{}</tool_call>"
+        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("x\n<tool_call>{}</tool_call>", "a\n\nb"))
+
+    def test_repeated_unclosed_reasoning_openers_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        for opener in ("<think>", "<reasoning>"):
+            text = opener * 25_000
+            start = time.process_time()
+            cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+            elapsed = time.process_time() - start
+            self.assertEqual(cleaned, text)
+            self.assertEqual(reasoning, "")
+            self.assertLess(elapsed, 2.0)
+
+    def test_trailing_unclosed_openers_after_closed_block_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        tail = "<think>" * 25_000
+        text = f"<think>ok</think>{tail}"
+        start = time.process_time()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.process_time() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, "ok")
+        self.assertLess(elapsed, 2.0)
+
+    def test_unicode_expanding_lowercase_before_closed_block_stays_linear(self):
+        """'İ' lowercases to two code points, so offsets read from a lowercased copy would cut the wrong text;
+        scanning directly on the original string stays linear and exact."""
+        import time
+        from ouroboros.llm import LLMClient
+
+        block = "İ" * 20_000
+        tail = "<reasoning>" * 25_000
+        text = "<think>" + block + "</think><reasoning>" + block + "</reasoning>" + tail
+        start = time.process_time()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.process_time() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, block + "\n\n" + block)
+        self.assertLess(elapsed, 2.0)
+
+    def test_reasoning_tags_keep_unicode_case_folding_before_a_call(self):
+        """The linear scanner (#4846) matches reasoning tags Unicode case-insensitively:
+        '\\u017f' (long s) folds to 's', so <rea\\u017foning> still wraps reasoning before a tool call."""
+        from ouroboros.llm import LLMClient
+
+        call = '<tool_call>\n{"name": "get_time", "arguments": {}}\n</tool_call>'
+        text = "<rea\u017foning>plan</rea\u017foning>\n" + call
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        self.assertEqual(cleaned, call)
+        self.assertEqual(reasoning, "plan")
+        parsed = LLMClient._parse_tool_calls_from_content({"content": text, "tool_calls": []}, {"get_time"})
+        self.assertEqual(parsed["content"], "plan")
+        self.assertEqual(len(parsed["tool_calls"]), 1)
+        self.assertEqual(parsed["tool_calls"][0]["function"]["name"], "get_time")
+
 
 class TestParseToolCallsWithThink(unittest.TestCase):
     """Tests for _parse_tool_calls_from_content with Qwen3 think blocks."""

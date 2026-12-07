@@ -1005,9 +1005,13 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="ERROR: COMPLETION_ARGUMENT: silent requires action=finish"))
     if (summary or silent) and not self_started:
+        hint = (
+            " (pass the complete final response in answer; summary is only a short card/gist, not the answer)"
+            if summary and answer is None and not answer_sha256 else ""
+        )
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="ERROR: COMPLETION_ARGUMENT: silent and summary are available only on a self-started run: "
-                 "a consciousness wake's own turn, or a schedule-born root without a Presence binding"))
+                 "a consciousness wake's own turn, or a schedule-born root without a Presence binding" + hint))
     allow_empty = False
     if silent:
         allow_empty = True
@@ -1018,11 +1022,11 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
         "rationale": rationale, "acceptance_subject": acceptance_subject,
         "pending_review": pending_review, "wake_silent": bool(silent) or None, "wake_summary": summary or None,
         "swarm_comparison": swarm_comparison,
-    }, allow_empty=allow_empty)
+    }, allow_empty=allow_empty, had_summary=bool(summary))
 
 
 def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "finish_task",
-                             allow_empty: bool = False, reply_later: bool = False) -> str:
+                             allow_empty: bool = False, reply_later: bool = False, had_summary: bool = False) -> str:
     import copy
     import json
     from ouroboros.task_results import resolve_task_lineage
@@ -1042,7 +1046,11 @@ def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "
     elif action == "stop" and not str(request.get("rationale") or "").strip():
         error = "stop requires a rationale naming unfinished work"
     elif not reply_later and ((answer is None) == (selector is None)):
-        error = "select exactly one of answer and answer_sha256"
+        hint = (
+            " (pass the complete final response in answer; summary is only a short card/gist, not the answer)"
+            if answer is None and selector is None and (had_summary or request.get("wake_summary")) else ""
+        )
+        error = "select exactly one of answer and answer_sha256" + hint
     elif not reply_later and answer is not None and (not isinstance(answer, str) or (not allow_empty and not answer.strip())):
         error = "answer must be complete nonempty text"
     elif selector is not None and (not isinstance(selector, str) or not selector.strip()):

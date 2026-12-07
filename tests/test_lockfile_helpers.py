@@ -137,11 +137,12 @@ def test_a_pid_that_refuses_our_signal_is_alive_and_its_lock_is_not_reclaimed(tm
     assert platform_layer.pid_is_alive(4242) is False and platform_layer.pid_provably_gone(4242) is True
 
 
-def test_enforced_tier_reclaims_unheld_lock_of_live_execv_pid_only_past_stale_sec(tmp_path):
-    """On an enforced tier, an alive PID (such as ``server.py`` after ``os.execv``
-    keeping the same PID with its ``FD_CLOEXEC`` lock fd closed) still protects
-    an unheld lock within ``stale_sec``, keeps a lock with an active kernel hold
-    indefinitely, and is reclaimed once past ``stale_sec`` when unheld."""
+@pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="recovery unlinks under the POSIX flock")
+def test_enforced_tier_reclaims_marked_unheld_lock_of_live_execv_pid_immediately(tmp_path):
+    """On an enforced POSIX tier, an active kernel hold is kept indefinitely, an
+    acquired owner-aware lock whose descriptor closed (as on ``os.execv`` with
+    ``FD_CLOEXEC``) recovers immediately via ``_POSIX_LOCK_WON`` under a fresh
+    flock, and an unmarked live-PID sidecar stays protected."""
     lock_path = tmp_path / "custody.lock"
     # 1. Held kernel lock by our own live PID, aged past stale_sec: MUST NOT be reclaimed.
     held_fd = acquire_exclusive_file_lock(
@@ -155,21 +156,21 @@ def test_enforced_tier_reclaims_unheld_lock_of_live_execv_pid_only_past_stale_se
         ) is None
         assert lock_path.exists()
     finally:
-        release_exclusive_file_lock(lock_path, held_fd)
+        os.close(held_fd)  # Simulates FD_CLOEXEC closing the fd across os.execv
 
-    # 2. Unheld lock with our own live PID, fresh (age <= stale_sec): MUST NOT be reclaimed.
-    lock_path.write_text(f"pid={os.getpid()} ts={time.time()}\n", encoding="utf-8")
-    assert acquire_exclusive_file_lock(
-        lock_path, timeout_sec=0.2, stale_sec=90.0, poll_sec=0.02, owner_aware_stale=True,
-    ) is None
-
-    # 3. Unheld lock with our own live PID, aged past stale_sec: MUST be reclaimed via probe.
-    os.utime(lock_path, (0.0, 0.0))
+    # 2. Marked lock left unheld by the same live PID recovers immediately (even with huge stale_sec).
     reclaimed = acquire_exclusive_file_lock(
-        lock_path, timeout_sec=1.0, stale_sec=1.0, poll_sec=0.02, owner_aware_stale=True,
+        lock_path, timeout_sec=0, stale_sec=600.0, owner_aware_stale=True,
     )
     assert reclaimed is not None
     release_exclusive_file_lock(lock_path, reclaimed)
+
+    # 3. Unmarked lock with our own live PID stays protected even past stale_sec.
+    lock_path.write_text(f"pid={os.getpid()} ts={time.time()}\n", encoding="utf-8")
+    os.utime(lock_path, (0.0, 0.0))
+    assert acquire_exclusive_file_lock(
+        lock_path, timeout_sec=0, stale_sec=1.0, owner_aware_stale=True,
+    ) is None
 
 
 @pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="the test itself unlinks or rewrites a lock file its owner holds open, which Windows refuses; the protocol it pins runs on both tiers of both OSes")

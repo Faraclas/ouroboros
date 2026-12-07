@@ -881,9 +881,13 @@ def _verify_and_record(
             ) + f"\n\n{shown}"
         verdict = "PASS" if passed else "FAIL"
         exp_note = f" expected={expected_s!r}" if expected_s else ""
+        src_note = (
+            "; criterion_source=agent_defined"
+            if passed and receipt.get("criterion_source") == "agent_defined" else ""
+        )
         return _publish_verification(ctx, (
             f"verify_and_record [{kind}] {verdict}: exit={rc}{exp_note}; "
-            f"root={binding.root}, cwd={binding.target_path}. Host-attested receipt recorded.\n\n"
+            f"root={binding.root}, cwd={binding.target_path}{src_note}. Host-attested receipt recorded.\n\n"
             f"{shown}"
         ), receipt, compared=compared, detail=_cmp_detail if match_mode == "bytes_equal" else "")
 

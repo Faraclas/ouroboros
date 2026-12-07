@@ -310,6 +310,7 @@ def test_passive_group_state_is_tri_state_without_ps(monkeypatch, state, expecte
     from ouroboros import process_containment as pc
     real_open, real_listdir = builtins.open, pc.os.listdir
     monkeypatch.setattr(pc._pl, "process_group_is_alive", lambda pgid: True)
+    monkeypatch.setattr(pc._pl, "process_group_id", lambda pid, *, gone=0, denied=0: 77 if pid == 999 else gone)
     monkeypatch.setattr(pc.os, "listdir", lambda path: ["999"] if path == "/proc" else real_listdir(path))
     monkeypatch.setattr(pc.os.path, "isdir", lambda path: path == "/proc")
     def opened(path, *args, **kwargs):

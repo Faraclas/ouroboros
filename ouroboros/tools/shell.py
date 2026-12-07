@@ -703,7 +703,7 @@ def get_tools() -> List[ToolEntry]:
                 "is refused: use cwd= or [\"sh\", \"-c\", \"cd x && a | b\"] (also pipes/chaining). "
                 "A background child (&, nohup) is no service: holding stdout/stderr it stalls the call until "
                 "timeout_sec; it ends with this task (local POSIX runs only; start_service keep_alive=true "
-                "outlives the task). "
+                "outlives the task; so does one of a completed service_teardown=keep task). "
                 "Prefer read_file, search_code/query_code, write_file/edit_text to cat/head/sed, grep/find, redirects."
             ),
             "parameters": {"type": "object", "properties": {

@@ -32,7 +32,9 @@ from ouroboros import process_scope as ps
 from ouroboros.tools.shell import _SHELL_BUILTINS, _run_shell, get_tools
 from ouroboros.tools.shell_process import _active_subprocesses
 
-_DESCRIPTION_CHARS_BEFORE = 481  # measured on ef33a0a956c2; T1 allowance ~80
+# measured on ef33a0a956c2 (481); re-measured on d1c46d56dfa5 (560) before adding the #4741
+# service_teardown=keep exception clause (+55 chars).
+_DESCRIPTION_CHARS_BEFORE = 560
 _ALLOWANCE = 80
 
 
@@ -95,7 +97,7 @@ def test_description_states_what_happens_to_a_background_child():
     # What the empirical tests below prove: the call stalls until timeout_sec while the
     # child holds stdio, and on a local POSIX run the TASK's end ends it by scope.
     for word in ("&", "nohup", "stalls the call until timeout_sec", "it ends with this task",
-                 "start_service keep_alive=true outlives the task"):
+                 "start_service keep_alive=true outlives the task", "service_teardown=keep"):
         assert word in description, word
     assert "nothing tracks it" not in description, "the old untracked-forever contract is gone (owner 2A)"
     assert "cleaned up" not in description  # no promise the host does not keep

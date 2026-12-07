@@ -121,7 +121,8 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
     if drive_root is None or not task_id:
         return ""
     try:
-        from ouroboros.task_status import FINAL_STATUSES, format_subagent_absorption_message
+        from ouroboros.child_result_handoff import claim_changed_reminder, shown_child_readers
+        from ouroboros.task_status import format_subagent_absorption_message
 
         metadata = getattr(tools._ctx, "task_metadata", {}) if isinstance(getattr(tools._ctx, "task_metadata", {}), dict) else {}
         status_drive_root = pathlib.Path(
@@ -142,28 +143,11 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
             child for child in children
             if _loop()._child_disposition_state(child) not in HANDLED_CHILD_DISPOSITIONS
         ]
-        from ouroboros.tools.join_ledger import _child_result_sha256
-
-        signature = "|".join(
-            f"{child.get('task_id') or child.get('id')}:{_child_result_sha256(child)}"
-            for child in children
-        )
-        previous = getattr(tools._ctx, "_subagent_handoff_signature", "")
-        nonterminal_children = [
-            child for child in children
-            if str(child.get("status") or "").strip().lower() not in FINAL_STATUSES
-        ]
-        # P5: the reminder is suppressed ONLY by structured signals — a
-        # child discarded/cancelled (filtered above) or absorbed (unchanged
-        # signature), NEVER by parsing final PROSE; fires once per CHANGE, and
-        # finalizing with unhandled children appends a loud orphan note (P1).
-        _ = nonterminal_children  # (kept for readability; trigger is change-based)
-        if children and signature and signature != previous:
-            tools._ctx._subagent_handoff_signature = signature
-            tools._ctx._child_absorption_reminded = False
+        if claim_changed_reminder(tools._ctx, children):
             _absorb_budget = 160_000 if str(get_context_mode()).lower() == "max" else 60_000
             return format_subagent_absorption_message(
                 children, parent_task_id=task_id, budget_chars=_absorb_budget,
+                shown_whole=shown_child_readers(tools._ctx),
             )
     except Exception:
         log.debug("Failed to build subagent handoff reminder", exc_info=True)
@@ -1121,7 +1105,11 @@ def _no_tool_final_answer(
         if handoff_msg:
             if content and content.strip():
                 messages.append({"role": "assistant", "content": content})
-            _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}")
+            from ouroboros.child_result_handoff import CHILD_HANDOFF_KIND, stage_whole_children
+            _loop()._append_or_merge_user_message(
+                messages, f"[SYSTEM REMINDER]\n{handoff_msg}", slot=tools._ctx, kind=CHILD_HANDOFF_KIND,
+            )
+            stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
             emit_progress("Subagent handoff status refreshed before final response.")
             llm_trace["reasoning_notes"].append("Subagent handoff status refreshed before final response.")
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)

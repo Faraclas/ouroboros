@@ -715,3 +715,44 @@ def test_run_llm_loop_does_not_include_current_subagent_in_own_handoff(tmp_path,
     assert calls["count"] == 1
     assert not any("Subagent handoff status refreshed" in item for item in progress)
     assert not any("Subagent handoff status refreshed" in item for item in trace["reasoning_notes"])
+
+
+def test_concurrent_child_result_reads_keep_each_calls_own_handoff_evidence(tmp_path):
+    """Concurrent children publish candidates on their own call, never to a shared pending hash set."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools.control_task_results import _get_task_result
+    from ouroboros.tools.join_ledger import _child_result_sha256
+    from ouroboros.tools.registry import ToolRegistry
+    from ouroboros.tools.tool_result import (
+        _install_tool_result_sidecar,
+        _published_tool_result,
+        _restore_tool_result_sidecar,
+    )
+
+    ctx = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)._ctx
+    ctx.task_id = "parent"
+    for cid in ("kid-a", "kid-b"):
+        write_task_result(
+            tmp_path, cid, "completed",
+            parent_task_id="parent", root_task_id="parent", delegation_role="subagent",
+            result=f"Report for {cid}",
+        )
+
+    def read(cid):
+        sentinel = object()
+        token = _install_tool_result_sidecar(ctx, sentinel)
+        try:
+            text = _get_task_result(ctx, cid)
+            typed = _published_tool_result(ctx, sentinel)
+        finally:
+            _restore_tool_result_sidecar(token)
+        sha = _child_result_sha256(load_effective_task_result(tmp_path, cid))
+        assert f"Report for {cid}" in text
+        assert typed.meta[WHOLE_CHILD_CANDIDATE] == f"{cid}:{sha}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(read, ("kid-a", "kid-b")))

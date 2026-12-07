@@ -422,3 +422,66 @@ def test_harmless_item_note_preserves_inner_write_refusal(tmp_path, monkeypatch)
     assert result.meta["operation_outcome"] == "completed_no_effect"
     assert "WRITE_BLOCKED_SYNTAX" in result.text and "ignored" in result.text
     assert not (ctx.repo_dir / "bad.py").exists()
+
+
+@pytest.mark.serial
+def test_write_file_rejects_omitted_content_but_allows_explicit_empty_string(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+
+    omitted = registry.execute_result("write_file", {"path": "empty.txt"})
+    assert omitted.status == "error" and omitted.code == "TOOL_ARG_ERROR", omitted
+    assert "missing `content`" in omitted.text
+    assert not (ctx.repo_dir / "empty.txt").exists()
+
+    (ctx.repo_dir / "keep.txt").write_text("existing\n", encoding="utf-8")
+    empty_batch = registry.execute_result("write_file", {"path": "keep.txt", "files": []})
+    assert empty_batch.status == "error" and empty_batch.code == "TOOL_ARG_ERROR", empty_batch
+    assert (ctx.repo_dir / "keep.txt").read_text(encoding="utf-8") == "existing\n"
+
+    explicit = registry.execute_result("write_file", {"path": "empty.txt", "content": ""})
+    assert explicit.status == "ok", explicit
+    assert (ctx.repo_dir / "empty.txt").read_text(encoding="utf-8") == ""
+
+
+def test_finish_task_summary_without_answer_explains_answer_field(tmp_path):
+    from ouroboros.tools.control_runtime import _finish_task, stage_completion_request
+
+    ctx = _ctx(tmp_path)
+    err = stage_completion_request(ctx, {"action": "finish", "wake_summary": "All done."})
+    assert "select exactly one of answer and answer_sha256" in err and "summary" in err
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_ctx = _ctx(child_dir)
+    child_ctx.task_id = "child-1"
+    child_ctx.parent_task_id = "root-1"
+    child_ctx.task_metadata = {"parent_task_id": "root-1"}
+    child_err = _finish_task(child_ctx, action="finish", summary="Child gist.")
+    assert "pass the complete final response in answer" in child_err and "summary" in child_err
+    ok = json.loads(stage_completion_request(ctx, {"action": "finish", "answer": "All done."}))
+    assert ok["status"] == "completion_requested" and ctx._completion_request["answer"] == "All done."
+
+
+@pytest.mark.serial
+def test_verify_and_record_surfaces_criterion_source_agent_defined_on_pass(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path)
+    ctx.task_id = "t-verify-src"
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+
+    res_agent = registry.execute_result(
+        "verify_and_record",
+        {"contract_kind": "explicit_command", "check": ["python3", "-c", "print('ok')"]},
+    )
+    assert res_agent.status == "ok", res_agent
+    assert "; criterion_source=agent_defined. Host-attested receipt recorded." in res_agent.text
+
+    res_stated = registry.execute_result(
+        "verify_and_record",
+        {"contract_kind": "explicit_command", "criterion_source": "task_stated", "check": ["python3", "-c", "print('ok')"]},
+    )
+    assert res_stated.status == "ok", res_stated
+    assert "criterion_source=agent_defined" not in res_stated.text

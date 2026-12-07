@@ -1441,11 +1441,8 @@ def process_tool_results(
             from ouroboros.delegate_output import acknowledge_staged_output_delivery
 
             acknowledge_staged_output_delivery(ctx, exec_result, view)
-        fn_name = exec_result["fn_name"]
-        is_error = exec_result["is_error"]
-
-        if is_error:
-            error_count += 1
+        fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
+        error_count += bool(is_error)
 
         truncated_result = str(view["result"])
         result_partial = bool(view.get("result_partial"))
@@ -1463,6 +1460,8 @@ def process_tool_results(
                 exec_result, shown_result, facts=typed_result_facts(exec_result),
                 source_ref=result_source_ref),
         })
+        from ouroboros.child_result_handoff import stage_tool_result
+        stage_tool_result(ctx, exec_result, view, shown_result, messages)
         published = (exec_result.get("result_meta") or {}).get("tool_result_meta") or {}
         if ctx is not None and published.get("sleep_question_notice") and not (is_error or result_partial):
             from ouroboros.model_sleep import acknowledge_question_delivery
