@@ -50,13 +50,29 @@ export function flySent({ from, row, win = globalThis.window, doc = globalThis.d
     // The copy's words start where the draft's did: its start edge is the draft's words less the bubble's own inset.
     const left = from.rtl ? from.left : from.textStart - (parseFloat(look.paddingLeft) || 0);
     const right = from.rtl ? from.textStart + (parseFloat(look.paddingRight) || 0) : from.right;
+    // A gradient voice (a dark Project's bubble) cannot interpolate from the field's flat surface, and its stops are
+    // translucent: the copy fades one captured gradient in on its own layer and hands the place to the row once, at
+    // the end, rather than cross-fading two translucent paints over each other.
+    const grad = look.backgroundImage && look.backgroundImage !== 'none' ? look.backgroundImage : '';
+    const edge = Boolean(grad && look.borderTopStyle && look.borderTopStyle !== 'none');
     const start = { left: px(left), top: px(from.top), width: px(Math.max(0, right - left)),
         height: px(Math.max(0, from.bottom - from.top)), backgroundColor: from.background, borderRadius: from.radius,
-        boxShadow: from.shadow };
+        boxShadow: from.shadow, ...(edge ? { borderColor: 'transparent' } : {}) };
     const end = (box) => ({ left: px(box.left), top: px(box.top), width: px(box.width), height: px(box.height),
-        backgroundColor: look.backgroundColor, borderRadius: look.borderTopLeftRadius, boxShadow: look.boxShadow });
+        backgroundColor: look.backgroundColor, borderRadius: look.borderTopLeftRadius, boxShadow: look.boxShadow,
+        ...(edge ? { borderColor: look.borderTopColor } : {}) });
     const ghost = copyOf(row);
     Object.assign(ghost.style, start);
+    if (edge) Object.assign(ghost.style, { borderStyle: look.borderTopStyle, borderWidth: look.borderTopWidth });
+    let paint = null;
+    if (grad) {
+        paint = doc.createElement('span');
+        const out = edge ? `calc(-1 * ${look.borderTopWidth})` : '0';
+        Object.assign(paint.style, { position: 'absolute', inset: out, borderRadius: 'inherit', backgroundImage: grad,
+            opacity: '0', pointerEvents: 'none', zIndex: '-1' });
+        Object.assign(ghost.style, { backgroundImage: 'none', isolation: 'isolate' });
+        ghost.prepend(paint);
+    }
     // The sender line is not in the draft: it grows in over the flight, so the words start where the draft's were.
     const sender = row.querySelector(':scope > .sender');
     const name = ghost.querySelector(':scope > .sender');
@@ -80,9 +96,13 @@ export function flySent({ from, row, win = globalThis.window, doc = globalThis.d
         const view = row.parentElement?.getBoundingClientRect?.();
         if (!at.height || (view && (at.bottom <= view.top || at.top >= view.bottom))) { done(); return; }
         const timing = { duration: FLIGHT.ms, easing: FLIGHT.easing, fill: 'forwards' };
-        landing = row.animate([{ opacity: 0 }, { opacity: 0, offset: FLIGHT.landing }, { opacity: 1 }],
-            { duration: FLIGHT.ms, easing: 'linear', fill: 'both' });
+        // A flat voice cross-fades in as the copy lands; a gradient one stays hidden until the copy leaves on it.
+        if (!paint) {
+            landing = row.animate([{ opacity: 0 }, { opacity: 0, offset: FLIGHT.landing }, { opacity: 1 }],
+                { duration: FLIGHT.ms, easing: 'linear', fill: 'both' });
+        }
         const flight = ghost.animate([start, end(at)], timing);
+        paint?.animate([{ opacity: 0 }, { opacity: 1 }], timing);
         if (sender && name) {
             const height = px(sender.getBoundingClientRect().height);
             const gap = win.getComputedStyle(sender).marginBottom;

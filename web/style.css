@@ -10608,15 +10608,23 @@ dialog.document-reader[open] { position: fixed; inset: auto; left: var(--reader-
    resting object without an edge. */
 :root[data-theme] :is(#chat-messages, .chat-messages) { gap: 14px; }
 :root[data-theme] .chat-bubble { padding: 12px 18px 10px; border-radius: var(--radius-object); }
-:root[data-theme] :is(.chat-bubble.user, .chat-bubble.assistant, .chat-bubble.system) {
+:root[data-theme="light"] :is(.chat-bubble.user, .chat-bubble.assistant),
+:root[data-theme] .chat-bubble.system,
+:root[data-theme]:where(:not([data-theme="light"])) :is(.chat-bubble.user, .chat-bubble.assistant):where(:not(.project-panel *)) {
     border-color: transparent; box-shadow: var(--elev-rest);
 }
-:root[data-theme] .chat-bubble.user { background: var(--voice-owner); }
-:root[data-theme] .chat-bubble.assistant { background: var(--voice-ouroboros); }
-:root[data-theme] :is(.chat-live-card, .chat-live-card[data-finished="1"]) {
+:root[data-theme="light"] .chat-bubble.user,
+:root[data-theme]:where(:not([data-theme="light"])) .chat-bubble.user:where(:not(.project-panel *)) { background: var(--voice-owner); }
+:root[data-theme="light"] .chat-bubble.assistant,
+:root[data-theme]:where(:not([data-theme="light"])) .chat-bubble.assistant:where(:not(.project-panel *)) { background: var(--voice-ouroboros); }
+/* Project threads in dark theme opt out of the flat voice fills above so they share the single-source
+   gradient bubble and dark root report card recipes (lines 1851–1865, 2154–2178) with Project Workspace,
+   while nested .chat-live-card.subagent cards keep their opaque backing. */
+:root[data-theme] .chat-live-card { border-radius: var(--radius-object); }
+:root[data-theme="light"] :is(.chat-live-card, .chat-live-card[data-finished="1"]),
+:root[data-theme]:where(:not([data-theme="light"])) :is(.chat-live-card, .chat-live-card[data-finished="1"]):where(:not(.project-panel .chat-live-card:not(.subagent))) {
     border-color: transparent;
     background: var(--voice-ouroboros-card);
-    border-radius: var(--radius-object);
     box-shadow: var(--elev-rest);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

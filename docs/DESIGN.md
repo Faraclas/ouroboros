@@ -44,7 +44,10 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
 1. **The room is plain.** Page, sidebar and panel backgrounds are the room colour or
    one step off it. Never a gradient, glow, wash, texture or animation behind content.
 2. **Objects rest; they are not outlined.** A bubble, card or group is one flat fill
-   on the *rest* shadow: no gradient on it and no light along its edge. What floats over moving content (the work list, menus, the
+   on the *rest* shadow: no gradient on it and no light along its edge. One scoped exception (owner 2026-12-09, Project
+   Workspace room): in the dark theme a Project's owner and Ouroboros bubbles and its top-level work cards keep the base
+   recipes the Project Workspace chat shows (the voice gradient with its edge; the dark card backing), so a Project thread
+   reads as that room does; Main, the light theme, System rows and nested helper cards stay flat. What floats over moving content (the work list, menus, the
    composer field, dialogs, the drawer, ↓ latest) takes the *float* shadow. Inside an object a
    group or row is a *tray*, a soft neutral fill without a shadow, and fills never
    stack. Only fields keep a hairline, because an editable box must read as editable;

@@ -206,3 +206,38 @@ test('a row outside its feed\'s view, or gone before the flight, shows without o
     assert.equal(gone.ghost.isConnected, false);
     assert.equal(gone.row.style.opacity, '');
 });
+
+test('a gradient voice fades in on one layer of the copy and hands over once, without double paint', async () => {
+    const r = rig();
+    const grad = 'linear-gradient(135deg, rgba(139, 154, 100, 0.18), rgba(139, 154, 100, 0.12))';
+    const rowLook = r.win.getComputedStyle(r.row);
+    Object.assign(rowLook, { backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: grad, borderTopStyle: 'solid',
+        borderTopWidth: '1px', borderTopColor: 'rgba(139, 154, 100, 0.24)' });
+    const layers = [];
+    r.doc.createElement = (tag) => ({ tag, style: {}, animate: (f, o) => anim(r.log, 'paint', f, o) });
+    r.ghost.prepend = (node) => layers.push(node);
+    const ghost = fly(r);
+    assert.equal(layers.length, 1, 'one transient paint layer');
+    const [paint] = layers;
+    assert.equal(paint.style.backgroundImage, grad);
+    assert.equal(paint.style.opacity, '0');
+    assert.equal(paint.style.inset, 'calc(-1 * 1px)', 'the layer covers the border box, as the row\'s own paint does');
+    assert.equal(ghost.style.backgroundImage, 'none', 'the copy\'s own surface never paints a second gradient');
+    assert.equal(ghost.style.borderStyle, 'solid');
+    r.tick();
+    r.tick();
+    const flight = r.log.find((a) => a.el === 'ghost');
+    assert.equal(flight.frames[0].borderColor, 'transparent');
+    assert.equal(flight.frames[1].borderColor, 'rgba(139, 154, 100, 0.24)');
+    assert.equal(flight.frames[1].backgroundColor, 'rgba(0, 0, 0, 0)');
+    assert.ok(!('backgroundImage' in flight.frames[0]) && !('backgroundImage' in flight.frames[1]),
+        'no discrete background-image switch');
+    const fade = r.log.find((a) => a.el === 'paint');
+    assert.deepEqual(fade.frames, [{ opacity: 0 }, { opacity: 1 }]);
+    assert.equal(r.log.filter((a) => a.el === 'row').length, 0, 'the row does not fade in under the painted copy');
+    assert.equal(r.row.style.opacity, '0');
+    flight.finish();
+    await r.settle();
+    assert.equal(ghost.isConnected, false);
+    assert.equal(r.row.style.opacity, '', 'handed over once, at the matched place');
+});
