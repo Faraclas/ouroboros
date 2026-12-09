@@ -73,6 +73,11 @@ KIND_CARD_INPUT = "card_input"
 # a warm owner wait so the member reaches its safe boundary without buying a
 # model round; a member whose fence is already open again ignores it.
 KIND_OWNER_PAUSE = "owner_pause"
+# Owner-requested manual context compaction for a running task (Context capsule
+# hint action): a typed control ACKed once on drain that nudges the running mind
+# to fold older tool context via compact_context(working_note=...) at the next
+# tool boundary without stopping or resetting the work. Never owner dialogue.
+KIND_COMPACT_CONTEXT = "compact_context"
 # A model-call waiter consumes this control itself, not the conversation loop.
 # The default drain withholds it so it cannot become forged owner dialogue.
 KIND_MODEL_WAIT = "model_wait"
@@ -598,7 +603,7 @@ def reset_attempt_controls_for_retry(
         for row in rows:
             kind = str(row.get("kind") or KIND_OWNER_TEXT)
             msg_id = str(row.get("msg_id") or "")
-            if kind not in {KIND_HURRY, KIND_FINALIZE_NOW, KIND_MODEL_WAIT} or not msg_id or msg_id in revoked:
+            if kind not in {KIND_HURRY, KIND_FINALIZE_NOW, KIND_MODEL_WAIT, KIND_COMPACT_CONTEXT} or not msg_id or msg_id in revoked:
                 continue
             if revoke_owner_control(drive_root, task_id, msg_id):
                 revoked.add(msg_id)

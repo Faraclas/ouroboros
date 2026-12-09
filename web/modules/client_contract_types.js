@@ -508,6 +508,23 @@
  */
 
 /**
+ * `POST /api/owner/compact-context`.
+ * @typedef {Object} OwnerCompactContextRequest
+ * @property {string=} project_id
+ * @property {string=} request_id
+ */
+
+/**
+ * @typedef {Object} OwnerCompactContextResponse
+ * @property {boolean} ok
+ * @property {'nudged_running_task'|'started_room_compaction'|'already_queued'|'nothing_to_compact'} action
+ * @property {string} project_id
+ * @property {number} chat_id
+ * @property {string} task_id
+ * @property {string} message
+ */
+
+/**
  * @typedef {Object} OwnerEffortRangeRequest
  * @property {string} min
  * @property {string} recommended

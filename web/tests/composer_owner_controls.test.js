@@ -888,3 +888,49 @@ for (const failed of ['context', 'effort']) for (const accepts of [true, false])
         } finally { m.controls.destroy(); }
     });
 }
+
+test('Context capsule hint offers state-aware manual compaction (Option A)', async () => {
+    const m = mountPair({ projectId: 'alpha' });
+    try {
+        const ctxHint = m.contextEl.querySelector('.ui-hint');
+        const actionBtn = ctxHint.querySelector('.ui-hint-action');
+        const ruleEl = ctxHint.querySelector('.ui-hint-rule');
+
+        // Idle room -> "Compact room memory"
+        m.controls.syncState({
+            context_mode: 'max',
+            projects: [{ id: 'alpha', chat_id: 42, cognition: { context_mode: 'max' } }],
+            rooms: { '42': { activity: 'idle' } },
+        });
+        assert.equal(actionBtn.textContent, 'Compact room memory');
+        assert.equal(actionBtn.hidden, false);
+
+        // Busy room -> "Compact running task"
+        m.controls.syncState({
+            context_mode: 'max',
+            projects: [{ id: 'alpha', chat_id: 42, cognition: { context_mode: 'max' } }],
+            rooms: { '42': { activity: 'working' } },
+        });
+        assert.equal(actionBtn.textContent, 'Compact running task');
+
+        // Clicking action posts /api/owner/compact-context scoped to project_id and shows feedback
+        m.answer.value = {
+            ok: true,
+            json: async () => ({
+                ok: true,
+                action: 'nudged_running_task',
+                project_id: 'alpha',
+                chat_id: 42,
+                task_id: 't1',
+                message: 'Compaction requested for the running task.',
+            }),
+        };
+        for (const fn of actionBtn.listeners.get('click') || []) await fn({});
+        assert.deepEqual(m.posts.at(-1), ['/api/owner/compact-context', { project_id: 'alpha' }]);
+        assert.equal(ruleEl.textContent, 'Compaction requested for the running task.');
+        assert.equal(m.toasts.at(-1)[0], 'Compaction requested for the running task.');
+        assert.equal(m.toasts.at(-1)[1], 'success');
+    } finally {
+        m.controls.destroy();
+    }
+});

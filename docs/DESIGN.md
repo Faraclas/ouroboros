@@ -477,7 +477,7 @@ on 26.10 were withdrawn on 27.10); its value yields to the strip. Context's is N
 choice posts at once and the strip waits for the answer. Subagents' is Off · Auto · Swarm the same way. While any
 capsule is open, the one hint ("Hints") stands above it (owner 28.10): the value's word and what it means (a mouse
 resting on another of Subagents' or Context's modes previews that one's) and «Applies to new steps; running work
-finishes.» When Settings turns subagents off or they are not set up yet, Subagents says `Off` with a lock; open, Auto
+finishes.» Context's hint also carries a state-aware manual compaction action (owner 2026-12-09, Option A: `Compact room memory` when idle, `Compact running task` when active), whose feedback replaces the rule line while open. When Settings turns subagents off or they are not set up yet, Subagents says `Off` with a lock; open, Auto
 and Swarm are disabled and the hint says why with `Open Settings`, the keyboard's next stop after the strip; the room
 keeps its own value. Effort's seven levels carry
 a primary pill and two helper bounds; the primary may lie outside them. A

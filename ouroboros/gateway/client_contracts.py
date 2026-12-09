@@ -287,6 +287,22 @@ class OwnerContextModeRequest(TypedDict):
     project_id: NotRequired[str]
 
 
+class OwnerCompactContextRequest(TypedDict, total=False):
+    """State-aware manual compaction request for Main or a Project room."""
+
+    project_id: str
+    request_id: str
+
+
+class OwnerCompactContextResponse(TypedDict):
+    ok: bool
+    action: Literal["nudged_running_task", "started_room_compaction", "already_queued", "nothing_to_compact"]
+    project_id: str
+    chat_id: int
+    task_id: str
+    message: str
+
+
 class OwnerEffortRangeRequest(TypedDict):
     min: str
     recommended: str
@@ -1017,7 +1033,7 @@ __all__ = [
     "SettingsReadResponse", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
-    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
+    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerCompactContextRequest", "OwnerCompactContextResponse", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
     "RecentWake", "RecentWakeCheck", "RecentWakesView",
     "PlaceConnectRequest", "PlaceIcon", "PlaceReadiness", "PlaceSummary", "PlaceDisconnectRequest",
     "PlaceOwnerAccountRequest", "PlaceUpdateRequest",

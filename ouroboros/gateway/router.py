@@ -75,6 +75,7 @@ def collect_routes(
         api_skill_review_history_detail,
         api_skill_toggle,
     )
+    from ouroboros.gateway.context_compaction import api_owner_compact_context
     from ouroboros.gateway.widgets import api_widget_fault_post, api_widgets
     from ouroboros.gateway.widget_assets import api_widget_asset_lease
     from ouroboros.gateway.contributions import api_extension_host_asset
@@ -255,6 +256,7 @@ def collect_routes(
         Route("/api/owner/runtime-mode", endpoint=api_owner_runtime_mode, methods=["POST"]),
         Route("/api/owner/auto-grant", endpoint=api_owner_auto_grant, methods=["POST"]),
         Route("/api/owner/context-mode", endpoint=api_owner_context_mode, methods=["POST"]),
+        Route("/api/owner/compact-context", endpoint=api_owner_compact_context, methods=["POST"]),
         Route("/api/owner/effort-range", endpoint=api_owner_effort_range, methods=["POST"]),
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
         Route("/api/owner/primary-model", endpoint=api_owner_primary_model, methods=["GET", "POST"]),

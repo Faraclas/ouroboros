@@ -99,6 +99,7 @@ Files routes: `gateway/files.py::file_browser_routes()` (envelopes/parity: §11)
 | POST | `/api/owner/runtime-mode` | |
 | POST | `/api/owner/auto-grant` | |
 | POST | `/api/owner/context-mode` | |
+| POST | `/api/owner/compact-context` | State-aware manual compaction (nudges running room root or starts idle room memory compaction) |
 | POST | `/api/owner/effort-range` | |
 | GET | `/api/owner/primary-model` | optional `project_id`; saved binding |
 | POST | `/api/owner/primary-model` | expected binding CAS; Main global, Project local |
