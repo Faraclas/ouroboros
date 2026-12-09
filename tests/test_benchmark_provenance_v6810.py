@@ -815,6 +815,9 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "unexpected_publish_error": (False, "tools/skill_publish.py recoverable typed tool failure; never a task terminal"),
     "index_not_built": (False, "gateway/memory.py HTTP 503 memory search reason; never a task terminal"),
+    "invalid_project_id": (False, "gateway/context_compaction.py HTTP 400 invalid project_id refusal; never a task terminal"),
+    "invalid_request_id": (False, "gateway/context_compaction.py HTTP 400 invalid request_id refusal; never a task terminal"),
+    "project_unavailable": (False, "gateway/context_compaction.py HTTP 404 unavailable/closed project refusal; never a task terminal"),
 }
 
 _REASON_CODE_LITERAL = re.compile(r"""reason_code(?:=|["']\s*:\s*)\s*["']([a-z0-9_]+)["']""")
