@@ -686,8 +686,10 @@ export function createEffortRangeControl({
     };
 }
 
-/** Context saves apply to future room participants; a refusal retains the saved mode. */
-function createContextModeControl({ el, row, saveContextMode, showToast, refreshState, onLayout, onSettled, win, doc }) {
+/** Context saves apply to future room participants; a refusal retains the saved mode.
+ * The floating hint also carries the state-aware manual compaction action (Option A):
+ * compacts room memory when idle, or nudges the running task to fold tool context when busy. */
+function createContextModeControl({ el, row, saveContextMode, compactContext, showToast, refreshState, onLayout, onSettled, win, doc }) {
     el.classList.add('chat-capsule');
     el.setAttribute('role', 'group');
     el.setAttribute('aria-label', 'Context size mode');
@@ -700,6 +702,9 @@ function createContextModeControl({ el, row, saveContextMode, showToast, refresh
     const chosen = () => segs.find((seg) => seg.dataset.mode === current());
     let capsule = null;
     let named = '';  // the mode the value names (an overlay may have translated the word)
+    let roomBusy = false;
+    let compacting = false;
+    let compactFeedback = '';
 
     function render() {
         const mode = current();
@@ -716,12 +721,41 @@ function createContextModeControl({ el, row, saveContextMode, showToast, refresh
         }
         capsule?.sayHint();
     }
-    // What the hint says: the chosen mode, or the one a mouse rests on.
+    // What the hint says: the chosen mode, or the one a mouse rests on, plus the state-aware compaction action.
     const say = (preview) => {
         const mode = CONTEXT_MODES.includes(preview) ? preview : current();
-        return { word: CONTEXT_LABELS[mode], text: CONTEXT_MEANINGS[mode] };
+        const hint = { word: CONTEXT_LABELS[mode], text: CONTEXT_MEANINGS[mode] };
+        if (compactContext) {
+            hint.action = compacting ? 'Compacting…' : (roomBusy ? 'Compact running task' : 'Compact room memory');
+            if (compacting) hint.rule = 'Requesting compaction…';
+            else if (compactFeedback) hint.rule = compactFeedback;
+        }
+        return hint;
     };
     let saving = null, lastOk = true, destroyed = false;
+    async function triggerCompact() {
+        if (!compactContext || compacting || destroyed) return;
+        compacting = true;
+        compactFeedback = '';
+        haptic('tick');
+        capsule?.sayHint();
+        try {
+            const reply = await compactContext();
+            if (destroyed) return;
+            const msg = String(reply?.message || 'Compaction requested.');
+            compactFeedback = msg;
+            const tone = reply?.action === 'nothing_to_compact' ? 'info' : 'success';
+            showToast(msg, tone);
+            refreshState(true);
+        } catch (e) {
+            if (destroyed) return;
+            compactFeedback = '';
+            showToast(e?.message || 'Could not trigger compaction.', 'error');
+        } finally {
+            compacting = false;
+            if (!destroyed) capsule?.sayHint();
+        }
+    }
     function choose(mode) {
         const next = contextModeOf(mode);
         if (saving || destroyed || next === current()) return;
@@ -772,7 +806,9 @@ function createContextModeControl({ el, row, saveContextMode, showToast, refresh
     };
 
     capsule = createCapsule({
-        el, row, kind: 'context', strip, segs, render, focusTarget: chosen, say, padMax: SEG_PAD.max + 3, onLayout, onSettled, win, doc,
+        el, row, kind: 'context', strip, segs, render, focusTarget: chosen, say, onHintAction: triggerCompact,
+        padMax: SEG_PAD.max + 3, onLayout, onSettled, win, doc,
+        onClosed: () => { if (!compacting && compactFeedback) { compactFeedback = ''; } },
         afterOpen: () => revealMode(chosen()),
         afterOverflow: () => revealMode(segs.find((seg) => seg === doc.activeElement) || chosen()),
     });
@@ -783,11 +819,19 @@ function createContextModeControl({ el, row, saveContextMode, showToast, refresh
     return {
         el,
         capsule,
-        /** A save in flight answers for itself; the composer supplies this room's value. */
-        syncState(data) {
-            if (typeof data?.context_mode !== 'string' || el.dataset.disabled === 'true') return;
-            el.dataset.contextMode = contextModeOf(data.context_mode);
-            render();
+        /** A save in flight answers for itself; the composer supplies this room's value and activity. */
+        syncState(data, { roomBusy: nextBusy } = {}) {
+            let hintChanged = false;
+            if (typeof nextBusy === 'boolean' && nextBusy !== roomBusy) {
+                roomBusy = nextBusy;
+                hintChanged = true;
+            }
+            if (typeof data?.context_mode === 'string' && el.dataset.disabled !== 'true') {
+                el.dataset.contextMode = contextModeOf(data.context_mode);
+                render();
+                return;
+            }
+            if (hintChanged) capsule?.sayHint();
         },
         hasPendingSave: () => Boolean(saving),
         pendingSave: () => saving || Promise.resolve(lastOk),
@@ -829,6 +873,14 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         if (!response.ok) throw new Error(reply?.error || 'Could not change context mode.');
         return readback(reply);
     };
+    const compactContext = async () => {
+        const response = await apiFetch('/api/owner/compact-context', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(scoped({})),
+        });
+        const reply = await response.json();
+        if (!response.ok) throw new Error(reply?.error || 'Could not trigger compaction.');
+        return reply;
+    };
     const saveRoomEffort = async range => readback(await saveEffortRange(scoped(range)));
     const capsules = [];
     // Measure the settled, closed row synchronously: keep names while it fits, else rings and
@@ -869,7 +921,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     }
     const shared = { showToast, refreshState, onLayout, onSettled: fitNames, win, doc };
     const contextEl = byId('context-mode');
-    const context = contextEl ? createContextModeControl({ el: contextEl, row: row || contextEl.parentElement, saveContextMode, ...shared }) : null;
+    const context = contextEl ? createContextModeControl({ el: contextEl, row: row || contextEl.parentElement, saveContextMode, compactContext, ...shared }) : null;
     const effort = row ? createEffortRangeControl({ row, saveEffortRange: saveRoomEffort, ...shared }) : null;
     const subagentsEl = row && saveSubagentsMode ? byId('subagents-mode') : null;
     const saveRoomSubagents = async ({ mode }) => {
@@ -919,11 +971,18 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         // offers subagents at all (`subagents_availability`).
         syncState(data) {
             if (destroyed) return;
-            const values = projectId ? data?.projects?.find(project => project.id === projectId)?.cognition : data;
+            const project = projectId ? data?.projects?.find(p => p.id === projectId) : null;
+            const values = projectId ? project?.cognition : data;
+            const roomChatId = projectId ? String(project?.chat_id || '') : '1';
+            const roomActivity = roomChatId && data?.rooms && typeof data.rooms === 'object' ? data.rooms[roomChatId]?.activity : undefined;
+            const roomBusy = typeof roomActivity === 'string' ? roomActivity === 'working' : undefined;
             subagents?.syncState(values, data?.subagents_availability);
             model?.syncState(values);
-            if (!values) return;
-            context?.syncState(values); effort?.syncState(values); fitNames();
+            if (!values) {
+                if (typeof roomBusy === 'boolean') context?.syncState(null, { roomBusy });
+                return;
+            }
+            context?.syncState(values, { roomBusy }); effort?.syncState(values); fitNames();
         },
         hasPendingSave: () => controls.some((control) => control.hasPendingSave()),
         pendingSave: async () => (await Promise.all(controls

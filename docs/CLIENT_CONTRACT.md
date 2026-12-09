@@ -487,6 +487,7 @@ All settings writers (Settings, setup, owner controls, language, desktop backgro
 **Owner controls.** Each saves through the same writer; room controls default to Main when `project_id` is omitted:
 - `POST /api/owner/runtime-mode` `{mode}`: `light`, `advanced`, `pro` or `cyber_pro`; applies when the core next starts.
 - `POST /api/owner/context-mode` `{mode, project_id?}`: `nano`, `low` or `max`; applies to new participants in that room, including while others run.
+- `POST /api/owner/compact-context` `{project_id?, request_id?}`: state-aware manual compaction for the room; nudges an actively executing root via `KIND_COMPACT_CONTEXT` (never waking parked waits/Pause) or starts a focused room-memory compaction task when idle (`nothing_to_compact` if no open rows and <2 unfolded pages, `already_queued` if already pending).
 - `POST /api/owner/safety-mode` `{mode}`: `full`, `light` or `off`.
 - `POST /api/owner/auto-grant` `{enabled}`.
 - `POST /api/owner/effort-range` `{min, recommended, max, project_id?}`: effort tiers (`none` to `ultra`), min ≤ max; primary `recommended` is independent. Context/Effort keep actor snapshots.

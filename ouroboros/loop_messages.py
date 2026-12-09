@@ -418,11 +418,13 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     independent task) wakes the mind but is not the owner's input — the same
     provenance boundary the ordinary drain uses for the owner corpus.
     """
-    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE
+    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_COMPACT_CONTEXT, KIND_OWNER_TEXT, KIND_TASK_MESSAGE
 
     kinds: List[str] = []
     for entry in entries:
         kind = str(entry.get("kind") or KIND_OWNER_TEXT)
+        if kind == KIND_COMPACT_CONTEXT:
+            continue
         if kind == KIND_TASK_MESSAGE:
             provenance = str(entry.get("provenance") or "ancestor_task")
             if provenance in CONTEXT_ONLY_TASK_PROVENANCES:

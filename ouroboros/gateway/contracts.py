@@ -1471,7 +1471,7 @@ class OnboardingPresetFailureResponse(TypedDict):
 # Human/test-visible contract index; routers own executable Route objects.
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import FileBrowserListResponse, ServedUiState, ProjectEntry, ProjectResource  # noqa: E402,F401
-from ouroboros.gateway.client_contracts import PrimaryModel, OwnerPrimaryModelRequest  # noqa: E402,F401
+from ouroboros.gateway.client_contracts import PrimaryModel, OwnerPrimaryModelRequest, OwnerCompactContextResponse  # noqa: E402,F401
 from ouroboros.gateway.client_contracts import ProjectContent, ProjectContentConflictResponse  # noqa: E402,F401
 from ouroboros.gateway.client_contracts import ProjectLocation, ProjectLocationConflictResponse  # noqa: E402,F401
 
@@ -1535,7 +1535,7 @@ __all__ = [
     "AvailableSubagentsSettingsMeta",
     "SettingsPolicyAxis", "SettingsPolicyState", "SettingsMeta",
     "SettingsSaveResponse",
-    "OwnerRuntimeModeResponse", "OwnerAutoGrantResponse", "OwnerContextModeResponse", "OwnerSafetyModeResponse",
+    "OwnerRuntimeModeResponse", "OwnerAutoGrantResponse", "OwnerContextModeResponse", "OwnerCompactContextResponse", "OwnerSafetyModeResponse",
     "OwnerSkillPresenceRuntimeRequest", "OwnerSkillPresenceRuntimeResponse",
     "OnboardingCompleteRequest", "OnboardingCompleteResponse", "OnboardingAttemptResponse",
     "OnboardingSubagentsPreviewResponse",

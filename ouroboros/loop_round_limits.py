@@ -172,7 +172,7 @@ def _drain_incoming_messages(
             break
 
     if drive_root is not None and task_id:
-        from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_PAUSE, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, acknowledge_transcript_entry, deliver_quiz_answer, deliver_task_message, drain_owner_entries
+        from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_CARD_INPUT, KIND_COMPACT_CONTEXT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_PAUSE, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, acknowledge_transcript_entry, deliver_quiz_answer, deliver_task_message, drain_owner_entries
 
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
@@ -191,6 +191,23 @@ def _drain_incoming_messages(
                 # ACK receipt of this wake signal, not settlement of the Pause.
                 # The launch boundary still reads the durable root fence.
                 acknowledge_transcript_entry(drive_root, task_id, entry, wake_id="owner_pause_wake")
+                continue
+            if kind == KIND_COMPACT_CONTEXT:
+                # Typed manual compaction nudge from the Context capsule hint:
+                # ACK once so it never loops, and surface as a non-dialogue
+                # [SYSTEM NOTICE] so the mind authors compact_context(working_note=...)
+                # at its next tool boundary (BIBLE P1/P5) without altering owner corpus.
+                _loop()._append_or_merge_user_message(
+                    messages,
+                    "[SYSTEM NOTICE] The owner requested manual context compaction for this running task. "
+                    "At your next convenient tool boundary, call compact_context(working_note=...) to fold "
+                    "older completed tool calls and results into a concise sourced working note while "
+                    "preserving all operative decisions, open work, and exact recoverable sources.",
+                    slot=owner_ctx,
+                    kind="",
+                )
+                acknowledge_transcript_entry(drive_root, task_id, entry, wake_id="compact_context_nudge")
+                controls["compact_context"] = str(entry.get("msg_id") or "compact_context")
                 continue
             if kind == KIND_HURRY:
                 # HQ1 no-chat contract (§19.7.2 item 6): a typed hurry

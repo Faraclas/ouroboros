@@ -82,13 +82,21 @@ def classify_wake(entries: list[dict], quiz_id: str) -> str:
 
 
 def _wait_entries(ctx: Any) -> list[dict]:
-    """Observe on a private seen-set; only the loop may ACK or deliver."""
-    from ouroboros.owner_mailbox import drain_owner_entries
+    """Observe on a private seen-set; only the loop may ACK or deliver.
 
-    return drain_owner_entries(
-        pathlib.Path(ctx.drive_root), ctx.task_id,
-        set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1,
-    )
+    Excludes ``KIND_COMPACT_CONTEXT`` so a manual compaction nudge never wakes a
+    parked owner-question, Pause, or sleep wait; it remains in the mailbox for
+    the next active round instead.
+    """
+    from ouroboros.owner_mailbox import KIND_COMPACT_CONTEXT, drain_owner_entries
+
+    return [
+        entry for entry in drain_owner_entries(
+            pathlib.Path(ctx.drive_root), ctx.task_id,
+            set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1,
+        )
+        if str(entry.get("kind") or "") != KIND_COMPACT_CONTEXT
+    ]
 
 
 def _fresh_wake(ctx: Any, quiz_id: str, outcome: str) -> str:
@@ -502,9 +510,11 @@ def worker_owner_wait(wid: int, in_q: Any, out_q: Any, ctx: Any,
             elif peek.pending(
                     pathlib.Path(ctx.drive_root), ctx.task_id,
                     set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1):
-                outcome = classify_wake(_wait_entries(ctx), str(checkpoint.get("quiz_id") or ""))
-                out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
-                resume_requested = True
+                waking_entries = _wait_entries(ctx)
+                if waking_entries:
+                    outcome = classify_wake(waking_entries, str(checkpoint.get("quiz_id") or ""))
+                    out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
+                    resume_requested = True
             elif deadline is not None and utc_now() >= deadline:
                 outcome = "timeout"
                 out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
