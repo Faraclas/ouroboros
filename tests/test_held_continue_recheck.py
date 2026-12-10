@@ -45,6 +45,7 @@ def _tick(monkeypatch, run=()):
         return True
 
     monkeypatch.setattr(sm, "_start_maintenance_thread", start)
+    monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [0.0])
     sm._periodic_supervisor_maintenance([time.time()], [time.time()])

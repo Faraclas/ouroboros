@@ -279,6 +279,31 @@ def test_placed_continue_keeps_the_resource_its_predecessor_chose(host, body, tm
     assert carried == [chosen, chosen]  # the queue row, and the result a never-started successor hands on
 
 
+def test_placed_main_direct_turn_with_body_candidate_keeps_system_repo_on_continue(host, body, tmp_path, monkeypatch):
+    from ouroboros import body_candidate
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_owner_continue import _interrupted
+
+    serving, data = body
+    destination = _room(data, tmp_path)
+    _interrupted(
+        data, "pred-direct-body", chat_id=1, project_id="", _is_direct_chat=True,
+        origin_message_ref={"chat_id": 1, "client_message_id": "owner-direct-body"},
+    )
+    body_candidate.prepare(make_ctx(serving, data, "pred-direct-body", is_direct_chat=True))
+    bind_task_to_project(data, "pred-direct-body", "room", 1, origin=ORIGIN)
+    ack = admit_continuation("pred-direct-body", action_nonce="press-0002-abcdef")
+    assert ack["ok"] is True and ack["held"] is False, ack
+    successor = ack["successor_task_id"]
+    admitted = next(row for row in host.pending if row["id"] == successor)
+    assert admitted["metadata"]["resource_intent"] == {"kind": "system_repo"}
+    assert load_task_result(data, successor)["metadata"]["resource_intent"] == {"kind": "system_repo"}
+    assert not admitted.get("workspace_root")
+    assert not list(destination.iterdir())
+
+
 def test_notice_reports_actual_boundary_folder_once_after_prior_move(host, tmp_path):
     destination = tmp_path / "destination"
     destination.mkdir()

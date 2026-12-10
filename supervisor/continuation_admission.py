@@ -425,6 +425,24 @@ def _work_identity(q: Any, predecessor: str, result: Dict[str, Any]) -> tuple[st
     return predecessor, _work_name(result)
 
 
+def _direct_turn_resource_intent(q: Any, predecessor: str, result: Dict[str, Any], binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Derive ``resource_intent`` when continuing an interrupted direct turn that carries none."""
+    if not result.get("_is_direct_chat"):
+        return None
+    if binding.get("workspace_root"):
+        return {"kind": "explicit_resource", "root": str(binding["workspace_root"])}
+    pid = str(binding.get("project_id") or "").strip()
+    if not pid:
+        return {"kind": "system_repo"}
+    if not str(result.get("project_id") or "").strip():
+        # A Main direct turn moved to a Project room before Continue keeps its owned body candidate.
+        from ouroboros.body_candidate import find
+
+        if find(predecessor, q.DRIVE_ROOT, strict=True):
+            return {"kind": "system_repo"}
+    return {"kind": "room_default", "project_id": pid}
+
+
 def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: Dict[str, Any],
                     verdict: Dict[str, Any], sources: Dict[str, Any], admission: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.owner_continue import owner_corpus_rows, recorded_system_checkout, work_order_text
@@ -473,6 +491,8 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     # The recorded resource choice rides with the folder (#1315), so placement keeps an explicit
     # folder or opt-out instead of the destination room's default (``project_placement``).
     intent = metadata.get("resource_intent")
+    if not (isinstance(intent, dict) and intent.get("kind")):
+        intent = _direct_turn_resource_intent(q, predecessor, result, binding)
     task: Dict[str, Any] = {
         **({"reasoning_effort": effort} if effort in EFFORT_SCALE else {}),
         **({"context_requires_self_body_docs": self_body_docs} if isinstance(self_body_docs, bool) else {}),
@@ -713,6 +733,43 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str) -> Dict[s
             # The claim stays: the same nonce retries once the authority is readable.
             return {"ok": False, "error": getattr(exc, "reason", "project_routing_fence_lookup_failed"),
                     "successor_task_id": successor}
+        if (result.get("_is_direct_chat")
+                and ((task.get("metadata") or {}).get("resource_intent") or {}).get("kind") == "room_default"
+                and not str(task.get("workspace_root") or "").strip()):
+            from ouroboros.headless import prepare_task_drive
+            from ouroboros.projects_registry import project_admission_view
+            from ouroboros.workspace_admission import (
+                bounded_workspace_preflight, compose_workspace_block, resolve_room_workspace,
+            )
+            from supervisor import workers as _workers
+
+            current_admission = project_admission_view(q.DRIVE_ROOT, task["project_id"])
+            resolved_ws, ws_error = resolve_room_workspace(
+                drive_root=q.DRIVE_ROOT,
+                system_repo_dir=_workers.REPO_DIR,
+                project_id=task["project_id"],
+                project_admission=current_admission,
+            )
+            if ws_error:
+                return {"ok": False, "error": "workspace_unusable", "detail": ws_error,
+                        "successor_task_id": successor}
+            if resolved_ws:
+                task.update(workspace_root=resolved_ws, workspace_mode="external", memory_mode="forked")
+                child_drive = prepare_task_drive(q.DRIVE_ROOT, successor, "forked", project_id=task["project_id"])
+                if child_drive is not None:
+                    task.update(drive_root=str(child_drive), budget_drive_root=str(q.DRIVE_ROOT))
+                preflight = bounded_workspace_preflight(resolved_ws)
+                task["metadata"].update(workspace_root=resolved_ws, workspace_preflight=preflight)
+                task["text"] = (
+                    f"{task['text']}\n\n[HEADLESS_WORKSPACE]\n"
+                    + compose_workspace_block(
+                        workspace_root=resolved_ws,
+                        workspace_mode="external",
+                        memory_mode="forked",
+                        workspace_preflight=preflight,
+                    )
+                    + "[END_HEADLESS_WORKSPACE]"
+                )
     token = binding["admission_token"]
     reservation = q.reserve_task_admission(successor, token)
     if reservation.get("status") == "existing_same_token":
