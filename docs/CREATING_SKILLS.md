@@ -1535,6 +1535,12 @@ choices win. Selection affects delivery, never access or physical limits; declar
 range-key behavior through a registration adapter; explicit policies override it.
 In-process and child catalogs carry the same resolved declaration.
 
+In 2.2, `api.read_memory(operation, parameters=None)` reads the installation's
+whole memory (`ouroboros.memory/1`, `catalog`/`document`/`changes`) under host
+authority (`MemoryReadError` on typed refusals). Call it off the event loop
+(a sync handler or `asyncio.to_thread`) and declare `plugin_api: "2.2"` when
+relying on it.
+
 ```python
 def register(api):
     # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills

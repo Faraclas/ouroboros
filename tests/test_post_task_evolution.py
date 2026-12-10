@@ -158,7 +158,9 @@ def test_v5_apply_pending_request_activates_gated_campaign(tmp_path, monkeypatch
     saved = {}
 
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     import supervisor.state as st
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(
         lifecycle,
@@ -199,7 +201,9 @@ def test_evolution_owner_stopped_blocks_post_task_rearm(tmp_path, monkeypatch):
     started = {}
     saved = {}
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     import supervisor.state as st
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(lifecycle, "start_evolution_campaign",
                         lambda objective, source="", **_kwargs: started.update(objective=objective, source=source))
@@ -232,7 +236,9 @@ def test_post_task_apply_still_defers_when_already_enabled(tmp_path, monkeypatch
         "objective": "X", "requires_plan_review": False,
     }), encoding="utf-8")
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     import supervisor.state as st
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(st, "load_state", lambda: {"owner_chat_id": 7, "evolution_mode_enabled": True})
 
@@ -331,6 +337,7 @@ def test_toggle_evolution_off_wires_owner_stop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(state, "update_state", _fake_update_state)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)  # real drop_pending_request target
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "complete_evolution_campaign",
                         lambda reason="", *, status="stopped": calls["complete"].append((reason, status)))
     monkeypatch.setattr(lifecycle, "start_evolution_campaign",
@@ -430,7 +437,9 @@ def test_apply_pending_request_atomic_recheck_aborts_on_raced_owner_stop(tmp_pat
     }), encoding="utf-8")
 
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     calls = {"start": [], "complete": []}
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(lifecycle, "start_evolution_campaign",
                         lambda objective, source="", **_kwargs: calls["start"].append((objective, source)) or {"id": "test"})
@@ -571,7 +580,9 @@ def test_v5_apply_pending_refused_when_budget_floor_unmet(tmp_path, monkeypatch)
     (tmp_path / "state" / "post_task_evolution_request.json").write_text(
         json.dumps({"objective": "x"}), encoding="utf-8")
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     import supervisor.state as st
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(st, "load_state", lambda: {"owner_chat_id": 7, "spent_usd": 9.0})
     monkeypatch.setattr(st, "budget_remaining", lambda s: 1.0)  # below the 5.0 floor
@@ -644,8 +655,10 @@ def _apply_with_request(tmp_path, monkeypatch, backlog_id):
         "objective": "obj", "backlog_id": backlog_id, "requires_plan_review": False,
     }), encoding="utf-8")
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
     import supervisor.state as stt
     camp: dict = {}
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     monkeypatch.setattr(
         lifecycle,
@@ -698,6 +711,8 @@ def test_v5_apply_pending_blocked_in_light_mode(tmp_path, monkeypatch):
     (tmp_path / "state" / "post_task_evolution_request.json").write_text(
         json.dumps({"objective": "x"}), encoding="utf-8")
     import supervisor.evolution_lifecycle as lifecycle
+    import supervisor.queue as queue
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "light mode")
     assert pte.apply_pending_request(tmp_path) is False
     # stale request dropped
@@ -777,7 +792,8 @@ def test_promotion_chooser_uses_main_model_slot(tmp_path, monkeypatch):
 @pytest.mark.parametrize("missing", ["evolution_owner_stopped", "evolution_mode_enabled", "owner_chat_id"])
 def test_apply_pending_preserves_request_while_control_is_unknown(tmp_path, monkeypatch, missing):
     monkeypatch.setenv("OUROBOROS_POST_TASK_EVOLUTION", "true")
-    from supervisor import evolution_lifecycle, state
+    from supervisor import evolution_lifecycle, queue, state
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     request = tmp_path / "state/post_task_evolution_request.json"
     request.parent.mkdir()
     request.write_text(json.dumps({"objective": "improve"}))

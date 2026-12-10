@@ -112,12 +112,14 @@ def option_wire(monkeypatch, tmp_path):
                         return client._normalize_remote_response(
                             result.model_dump(), target, skip_cost_fetch=True, wire_completion=result)
                     finally:
+                        state["last_physical_attempt_capture"] = ua.last_physical_attempt_capture()
                         for remote in client._async_remote_clients.values():
                             await remote.close()
                 return asyncio.run(run())
             try:
                 return client.chat(**call)
             finally:
+                state["last_physical_attempt_capture"] = ua.last_physical_attempt_capture()
                 for remote in client._remote_clients.values():
                     remote.close()
 

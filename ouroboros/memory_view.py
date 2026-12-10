@@ -120,6 +120,9 @@ def _labeler(root: pathlib.Path) -> Callable[..., str]:
     return label
 
 
+room_labeler = _labeler
+
+
 # --- what a role sees ------------------------------------------------------------------------------
 
 @dataclasses.dataclass(frozen=True)
@@ -475,6 +478,9 @@ def _capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..
 
         status["helper_route"] = get_light_model()
     return story + pages, status, refusals
+
+
+capture_story = _capture_story
 
 
 # --- the live part: marks, live rooms, this room -----------------------------------------------------

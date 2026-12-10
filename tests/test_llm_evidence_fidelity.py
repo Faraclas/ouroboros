@@ -451,7 +451,7 @@ def test_pre_dispatch_release_diagnostic_keeps_primary_and_unresolved(option_wir
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_settlement_and_unresolved_diagnostic_double_fault_keeps_paid_body(option_wire, monkeypatch, asynchronous):
     from ouroboros import usage_accounting as ua
-    invoke, sent, _, root, task = option_wire
+    invoke, sent, state, root, task = option_wire
     def fail(*args, **kwargs):
         raise OSError("post-response store unavailable")
     monkeypatch.setattr(ua, "settle_attempt", fail)
@@ -463,5 +463,5 @@ def test_settlement_and_unresolved_diagnostic_double_fault_keeps_paid_body(optio
     assert json.loads(result["content"]) == {"ok": True}
     rows = [row for row in ledger_rows(root) if row.get("task_id") == task]
     assert len(sent) == len(rows) == 1 and rows[0]["state"] == "dispatched"
-    assert ua.last_physical_attempt_capture().state == "dispatched"
+    assert state["last_physical_attempt_capture"].state == "dispatched"
     assert ua.usage_projection(root)["cost_final"] is False

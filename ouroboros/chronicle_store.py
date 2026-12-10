@@ -269,27 +269,31 @@ class _IndexLookups:
         row = self.db.execute("SELECT sequence,body FROM records WHERE id=?", (str(record_id),)).fetchone()
         return {**json.loads(row[1]), "sequence": row[0]} if row else None
 
-    def targeting(self, record_id, kinds):
-        """``(sequence, body)`` of the records of ``kinds`` aimed at a record, in publication order."""
+    def targeting(self, record_id, kinds, after=0, limit=-1):
+        """``(sequence, body)`` of the records of ``kinds`` aimed at a record after ``after`` (at most ``limit``), in order."""
         return [(seq, json.loads(body)) for seq, body in self.db.execute(
-            "SELECT sequence,body FROM records WHERE target=? AND kind IN (%s) ORDER BY sequence"
-            % ",".join("?" * len(kinds)), (str(record_id), *kinds))]
+            "SELECT sequence,body FROM records WHERE target=? AND kind IN (%s) AND sequence>? ORDER BY sequence LIMIT ?"
+            % ",".join("?" * len(kinds)), (str(record_id), *kinds, int(after), int(limit)))]
 
     def part_of(self, record_id):
         row = self.db.execute("SELECT part_id FROM folded WHERE member_id=?", (str(record_id),)).fetchone()
         return row[0] if row else None
 
-    def rows(self, room=None, kinds=(), after=0):
-        """``(sequence, stored body)`` of the records after ``after`` (one room's, of ``kinds``), in order."""
+    def rows(self, room=None, kinds=(), after=0, limit=-1, author_kind=None, unfolded=False):
+        """``(sequence, stored body)`` of at most ``limit`` records after ``after`` (one room's, of ``kinds``, of one
+        author kind, none a part folds), in order."""
         where, args = ["sequence > ?"], [int(after)]
-        if room is not None:
-            where.append("room=?")
-            args.append(str(room))
+        for clause, value in (("room=?", room), ("json_extract(body,'$.author.kind')=?", author_kind)):
+            if value is not None:
+                where.append(clause)
+                args.append(str(value))
         if kinds:
             where.append("kind IN (%s)" % ",".join("?" * len(kinds)))
             args.extend(kinds)
-        return self.db.execute("SELECT sequence,body FROM records WHERE " + " AND ".join(where) + " ORDER BY sequence",
-                               args).fetchall()
+        if unfolded:
+            where.append("id NOT IN (SELECT member_id FROM folded)")
+        return self.db.execute("SELECT sequence,body FROM records WHERE " + " AND ".join(where)
+                               + " ORDER BY sequence LIMIT ?", [*args, int(limit)]).fetchall()
 
     def sealed(self, room):
         return {ref for (ref,) in self.db.execute("SELECT row_ref FROM page_rows WHERE room=?", (str(room),))}
@@ -381,15 +385,20 @@ class _Snapshot:
         row = self.by_id.get(str(record_id))
         return {**json.loads(row[5]), "sequence": row[0]} if row else None
 
-    def targeting(self, record_id, kinds):
-        return [(row[0], json.loads(row[5])) for row in self.by_target.get(str(record_id), ()) if row[2] in kinds]
+    def targeting(self, record_id, kinds, after=0, limit=-1):
+        out = [(row[0], json.loads(row[5])) for row in self.by_target.get(str(record_id), ())
+               if row[2] in kinds and row[0] > int(after)]
+        return out[:None if int(limit) < 0 else int(limit)]
 
     def part_of(self, record_id):
         return self.folded.get(str(record_id))
 
-    def rows(self, room=None, kinds=(), after=0):
+    def rows(self, room=None, kinds=(), after=0, limit=-1, author_kind=None, unfolded=False):
         rows = self.records if room is None else self.by_room.get(str(room), ())
-        return [(row[0], row[5]) for row in rows if row[0] > int(after) and (not kinds or row[2] in kinds)]
+        out = [(row[0], row[5]) for row in rows if row[0] > int(after) and (not kinds or row[2] in kinds)
+               and not (unfolded and row[1] in self.folded)
+               and (author_kind is None or _mapping(json.loads(row[5]).get("author")).get("kind") == author_kind)]
+        return out[:None if int(limit) < 0 else int(limit)]
 
     def sealed(self, room):
         return set(self.page_rows.get(str(room), ()))
@@ -1184,16 +1193,24 @@ class ChronicleStore:
                                              incomplete=any(not t or t.get("incomplete") for t in stamps))
         return covers
 
-    def _interpret(self, db, record) -> Dict[str, Any]:
+    def _interpret(self, db, record, *, revision: Optional[str] = None, sources: bool = True) -> Dict[str, Any]:
         """The record as it acts: its own words, then every correction of the mind under them, each signed.
 
         ``current_text`` keeps the original and adds each correction in publication order under
         ``correction_line``; the author stays the record's. ``revision`` is the last correction's id
         (what ``expected_revision`` names) and ``corrections`` lists them all. A correction never
         replaces a record's words: to say a record anew the mind folds it into a part over it.
+        As of a ``revision`` (its own id or a correction's; else ValueError) only corrections up to it,
+        the rest named in ``later_corrections``; without ``sources`` an account keeps frozen references;
+        a mark gets ``view``/``released``.
         """
         record, look = dict(record), _lookups(db)
         fixes = [fix for _seq, fix in look.targeting(record["id"], ("correction",))]
+        if revision is not None:
+            revisions = [record["id"], *(fix["id"] for fix in fixes)]
+            if revision not in revisions:
+                raise ValueError(f"{revision} is not a revision of {record['id']}; its revisions: " + ", ".join(revisions))
+            fixes, record["later_corrections"] = fixes[:revisions.index(revision)], revisions[revisions.index(revision) + 1:]
         record["current_text"] = "\n\n".join([str(record.get("text", "")),
                                               *(f"{correction_line(fix)}\n{fix.get('text', '')}" for fix in fixes)])
         record["revision"] = fixes[-1]["id"] if fixes else record["id"]
@@ -1203,8 +1220,13 @@ class ChronicleStore:
             record["status"] = status
         record["folded_into"] = look.part_of(record["id"])
         if record.get("kind") == "account":
-            record["sources"] = [self._source_state(look, ref) for ref in record.get("sources") or ()]
+            if sources:
+                record["sources"] = [self._source_state(look, ref) for ref in record.get("sources") or ()]
             record["selection"] = self._selection_of(look, record["id"])
+        elif record.get("kind") == "mark":
+            decided = look.targeting(record["id"], ("mark_view", "mark_release"))[::-1]
+            record["view"], record["released"] = (next((e for _s, e in decided if e["kind"] == k), None)
+                                                  for k in ("mark_view", "mark_release"))
         return record
 
     def _source_state(self, db, ref) -> Dict[str, Any]:
@@ -1354,12 +1376,40 @@ class ChronicleStore:
                     return True
         return False
 
-    def records(self, room_id: Any = None, *, kinds: Optional[Iterable[str]] = None,
-                after_seq: int = 0) -> List[Dict[str, Any]]:
+    def records(self, room_id: Any = None, *, kinds: Optional[Iterable[str]] = None, after_seq: int = 0,
+                limit: Optional[int] = None, author_kind: Optional[str] = None, unfolded: bool = False) -> List[Dict[str, Any]]:
         """Records in publication order; the caller bounds a page."""
         with self._reading() as look:
             return [{**json.loads(body), "sequence": seq}
-                    for seq, body in look.rows(room_id, tuple(kinds or ()), after_seq)]
+                    for seq, body in look.rows(room_id, tuple(kinds or ()), after_seq,
+                                               -1 if limit is None else int(limit), author_kind, unfolded)]
+
+    def interpret(self, records: Iterable[Mapping[str, Any]], *, revision: Optional[str] = None,
+                  sources: bool = True) -> List[Dict[str, Any]]:
+        with self._reading() as look:
+            return [self._interpret(look, record, revision=revision, sources=sources) for record in records]
+
+    def interpreted(self, room_id: Any = None, *, kinds: Iterable[str] = (), after_seq: int = 0,
+                    limit: Optional[int] = None, author_kind: Optional[str] = None, unfolded: bool = False,
+                    sources: bool = True) -> List[Dict[str, Any]]:
+        with self._reading() as look:
+            return [self._interpret(look, {**json.loads(body), "sequence": seq}, sources=sources)
+                    for seq, body in look.rows(room_id, tuple(kinds), after_seq,
+                                               -1 if limit is None else int(limit), author_kind, unfolded)]
+
+    def targeting(self, record_id: Any, kinds: Iterable[str], *, after_seq: int = 0,
+                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self._index() as db:
+            return [{**body, "sequence": seq} for seq, body in
+                    _IndexLookups(db).targeting(record_id, tuple(kinds), after_seq, -1 if limit is None else int(limit))]
+
+    def rooms(self, *, after_room: Optional[str] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self._index() as db:
+            return [{"room_id": room, "records": count, "newest_sequence": newest, "head": _IndexLookups(db).head(room)}
+                    for room, count, newest in db.execute(
+                        "SELECT room,COUNT(*),MAX(sequence) FROM records WHERE ? IS NULL "
+                        "OR room>? GROUP BY room ORDER BY room LIMIT ?",
+                        (after_room, after_room, -1 if limit is None else int(limit)))]
 
     def room_records(self, room_id: Any, *, after_seq: int = 0,
                      kinds: Iterable[str] = STORY_KINDS) -> List[Dict[str, Any]]:
@@ -1454,7 +1504,7 @@ class ChronicleStore:
         with self._reading() as look:
             return [json.loads(body) for body in look.marks(room_id, include_global)]
 
-    def observation_snapshot(self, boundary: Optional[Dict[str, Any]] = None):
+    def observation_snapshot(self, boundary: Optional[Dict[str, Any]] = None, *, limit: Optional[int] = None):
         """New immutable records plus their exact accepted position, under one read lock.
 
         Without a previous position, establish a baseline using only the index;
@@ -1471,7 +1521,8 @@ class ChronicleStore:
             anchor = db.execute("SELECT id FROM records WHERE sequence=?", (sequence,)).fetchone()
             if sequence and (not anchor or anchor[0] != boundary.get("record_id")):
                 raise ValueError("accepted memory boundary no longer matches source")
-            rows = db.execute("SELECT sequence,body FROM records WHERE sequence>? ORDER BY sequence", (sequence,))
+            rows = db.execute("SELECT sequence,body FROM records WHERE sequence>? ORDER BY sequence LIMIT ?",
+                              (sequence, -1 if limit is None else int(limit)))
             return [{**json.loads(body), "sequence": seq} for seq, body in rows], current
 
     def scan_state(self) -> Dict[str, Any]:

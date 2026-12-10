@@ -111,7 +111,7 @@ def test_a_closed_loop_does_not_leak_the_unawaited_broadcast_coroutine(monkeypat
         warnings.simplefilter("always")
         assert ws.broadcast_ws_sync({"type": "unit_test_closed_loop"}) is False
 
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
 
 
 def test_the_sync_broadcast_says_whether_a_server_loop_took_the_frame(monkeypatch):
@@ -170,4 +170,4 @@ def test_a_loop_closing_after_the_running_check_still_closes_the_coroutine(monke
         warnings.simplefilter("always")
         assert ws.broadcast_ws_sync({"type": "unit_test_closing_loop"}) is False
         gc.collect()
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []

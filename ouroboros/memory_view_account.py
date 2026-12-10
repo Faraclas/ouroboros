@@ -14,7 +14,7 @@ Only facts of the records, never a reason to read them. Nothing here reads a fil
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Mapping
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ouroboros import memory_inventory
 from ouroboros.chronicle_store import ChronicleStore, draft_signer
@@ -126,6 +126,19 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
                         "selection": selection.get("id"), "selection_sequence": selection["sequence"],
                         "sequence": record["sequence"]})
     return entries
+
+
+def told_by(store: ChronicleStore, ids: List[str]) -> Dict[str, Optional[str]]:
+    """``record id -> account`` that tells it in the common view: each account's acting selection only."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    for sel in store.records(kinds=("selection",)):
+        acct = str(sel.get("target_id") or sel.get("target") or "")
+        if acct:
+            latest[acct] = {"id": acct, "shown": bool(sel.get("shown")),
+                            "replaces": [str(r) for r in sel.get("replaces") or ()],
+                            "selection_sequence": sel["sequence"]}
+    told = told_map([e for e in latest.values() if e["shown"]])
+    return {str(ident): told.get(str(ident)) for ident in ids}
 
 
 def told_map(entries: List[Dict[str, Any]]) -> Dict[str, str]:
