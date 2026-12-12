@@ -33,6 +33,7 @@ from ouroboros.provider_models import (
     normalize_model_identity,
     parse_claudexor_model,
     parse_model_route,
+    resolve_anthropic_base_url,
     resolve_minimax_base_url,
 )
 from ouroboros.config import runtime_setting
@@ -157,8 +158,8 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
         return {"api_key": get("api_key", ""), "base_url": "https://api.openai.com/v1", "default_headers": {},
                 **_DIRECT_LANE}
     if provider == "anthropic":
-        return {"api_key": get("api_key", ""), "base_url": "https://api.anthropic.com/v1", "default_headers": {},
-                "contract_headers": {"anthropic-version": "2023-06-01"}, **_DIRECT_LANE}
+        return {"api_key": get("api_key", ""), "base_url": resolve_anthropic_base_url(get("base_url", "")),
+                "default_headers": {}, "contract_headers": {"anthropic-version": "2023-06-01"}, **_DIRECT_LANE}
     if provider == "minimax":
         # Request separate reasoning carriers and replay them unchanged
         # on this direct lane so interleaved thinking survives tool calls.

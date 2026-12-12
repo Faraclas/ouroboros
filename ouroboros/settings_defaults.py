@@ -71,7 +71,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # PEM file with CA certificates ADDED to the default trust bundle for every
     # first-party provider call (net_transport.extra_ca_bundle); "" = defaults only.
     "OUROBOROS_EXTRA_CA_BUNDLE": "",
-    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_API_KEY": "", "ANTHROPIC_BASE_URL": "",
     "MINIMAX_API_KEY": "",
     "MINIMAX_REGION": "",
     "DEEPSEEK_API_KEY": "",

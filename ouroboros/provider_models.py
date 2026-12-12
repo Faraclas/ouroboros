@@ -37,6 +37,16 @@ def resolve_minimax_base_url(region: str = "") -> str:
 # the fingerprint is already unique per provider+model).
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
+ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+
+
+def resolve_anthropic_base_url(base_url: str = "") -> str:
+    """Return the configured Anthropic Messages API root (stripping a pasted /messages suffix)."""
+    url = str(base_url or "").strip().rstrip("/")
+    if url.endswith("/messages"):
+        url = url[: -len("/messages")].rstrip("/")
+    return url or ANTHROPIC_BASE_URL
+
 # Z.ai (Zhipu / GLM) serves one OpenAI-compatible API surface on two plans that
 # share the same key: pay-as-you-go and the subscription Coding Plan. The plan
 # selects the endpoint (analogous to MiniMax regions); the PAYG endpoint is the
@@ -129,7 +139,9 @@ class KindSpec:
 PROVIDER_KINDS: dict[str, KindSpec] = {
     "openrouter": KindSpec("OpenRouter", (("api_key", "OPENROUTER_API_KEY", True),)),
     "openai": KindSpec("OpenAI", (("api_key", "OPENAI_API_KEY", True),)),
-    "anthropic": KindSpec("Anthropic", (("api_key", "ANTHROPIC_API_KEY", True),)),
+    "anthropic": KindSpec("Anthropic", (
+        ("api_key", "ANTHROPIC_API_KEY", True),
+        ("base_url", "ANTHROPIC_BASE_URL", False))),
     "deepseek": KindSpec("DeepSeek", (("api_key", "DEEPSEEK_API_KEY", True),)),
     "zai": KindSpec("Z.ai (GLM)", (("api_key", "ZAI_API_KEY", True), ("plan", "ZAI_PLAN", False))),
     "minimax": KindSpec("MiniMax", (("api_key", "MINIMAX_API_KEY", True), ("region", "MINIMAX_REGION", False))),
@@ -764,6 +776,9 @@ def capability_base_url(model: str, settings: Mapping[str, Any] | None = None) -
         return resolve_zai_base_url(get("plan") or "")
     if route.kind == "openai":
         return "" if route.connection else str(read("OPENAI_BASE_URL", "") or "")
+    if route.kind == "anthropic":
+        raw_url = str(get("base_url") or "").strip()
+        return resolve_anthropic_base_url(raw_url) if raw_url else ""
     field = _FINGERPRINT_ENDPOINT_FIELD.get(route.kind)
     return str(get(field) or "") if field else ""
 
