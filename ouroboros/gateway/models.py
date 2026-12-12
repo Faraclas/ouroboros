@@ -27,6 +27,7 @@ from ouroboros.provider_connections import (
 from ouroboros.provider_models import (
     ALL_PROVIDER_CREDENTIAL_KEYS,
     ACTIVE_MODEL_SETTING_KEYS,
+    ANTHROPIC_BASE_URL,
     BUILTIN_CONNECTION,
     COMPATIBLE_LEGACY_PAIR,
     CONNECTIONS_KEY,
@@ -36,6 +37,7 @@ from ouroboros.provider_models import (
     choice_error,
     connection_id,
     parse_model_route,
+    resolve_anthropic_base_url,
 )
 
 log = logging.getLogger(__name__)
@@ -175,10 +177,12 @@ async def _fetch_anthropic_model_catalog(
     client: httpx.AsyncClient,
     api_key: str,
     *,
+    base_url: str = "",
     record_image_input: bool = False,
 ) -> list[dict[str, str]]:
+    api_root = resolve_anthropic_base_url(base_url)
     response = await client.get(
-        "https://api.anthropic.com/v1/models",
+        f"{api_root}/models",
         headers={
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
@@ -191,7 +195,7 @@ async def _fetch_anthropic_model_catalog(
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
 
-        await asyncio.to_thread(record_catalog_image_input, "anthropic", "https://api.anthropic.com/v1",
+        await asyncio.to_thread(record_catalog_image_input, "anthropic", api_root,
                                 raw_models, source="the Anthropic /models catalog", api_key=api_key)
 
     models: list[dict[str, str]] = []
@@ -265,7 +269,8 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool):
     if kind == "openrouter":
         return lambda client: _fetch_openrouter_model_catalog(client, key)
     if kind == "anthropic":
-        return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
+        extra = {"base_url": base} if base and base != ANTHROPIC_BASE_URL else {}
+        return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input, **extra)
     if kind == "gigachat":
         # GigaChat isn't OpenAI-compatible; the loader ignores the shared httpx
         # client and uses the gigachat library directly (auth via key or basic).
@@ -648,6 +653,23 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     return f"{connection_id(provider_id, connection)}::{native}"
 
 
+_NON_CHAT_PROBE_TOKENS = (
+    "dall-e",
+    "gpt-image",
+    "tts",
+    "whisper",
+    "embedding",
+    "rerank",
+    "moderation",
+    "sora",
+)
+
+
+def _is_likely_non_chat_probe_model(model_id: str) -> bool:
+    lowered = model_id.strip().lower()
+    return any(token in lowered for token in _NON_CHAT_PROBE_TOKENS)
+
+
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
     """Catalog discovery for the sole kind without a maintained default (a compatible connection)."""
     if parse_model_route(f"{source_id}::").kind != "openai-compatible":
@@ -659,7 +681,13 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
             return ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC), **verify_kwargs()) as client:
             items = await loader(client)
-        return str((items[0] if items else {}).get("value") or "").strip()
+        if not items:
+            return ""
+        chosen = next(
+            (item for item in items if not _is_likely_non_chat_probe_model(str(item.get("id") or ""))),
+            items[0],
+        )
+        return str(chosen.get("value") or "").strip()
 
     return asyncio.run(load_first())
 

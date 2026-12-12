@@ -138,8 +138,11 @@ export const PROVIDER_CARDS = [
     },
     {
         id: 'anthropic', kind: 'anthropic', title: 'Anthropic', icon: '/static/providers/anthropic.png', hint: 'Direct Anthropic API access',
-        fields: [{ id: 's-anthropic', rowField: 'api_key', settingKey: 'ANTHROPIC_API_KEY', secret: true, label: 'API key', placeholder: 'sk-ant-...' }],
-        note: 'Pick Anthropic as the source in Models or Agents to route a role directly through this key.',
+        fields: [
+            { id: 's-anthropic', rowField: 'api_key', settingKey: 'ANTHROPIC_API_KEY', secret: true, label: 'API key', placeholder: 'sk-ant-...' },
+            { id: 's-anthropic-base-url', rowField: 'base_url', settingKey: 'ANTHROPIC_BASE_URL', label: 'Base URL', placeholder: 'https://api.anthropic.com/v1' },
+        ],
+        note: 'Pick Anthropic as the source in Models or Agents to route a role directly through this key. Leave Base URL empty for the official Anthropic API.',
     },
 ];
 

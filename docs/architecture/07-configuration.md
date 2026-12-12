@@ -61,6 +61,7 @@ One row per key (`settings_defaults.py`). Env-only rows have no settings.json ca
 | GIGACHAT_PROFANITY_CHECK | "" | GigaChat profanity filter passthrough |
 | OUROBOROS_EXTRA_CA_BUNDLE | "" | PEM file added to every first-party provider call's trust bundle |
 | ANTHROPIC_API_KEY | "" | Official direct-Anthropic credential |
+| ANTHROPIC_BASE_URL | "" | Optional custom Anthropic Messages API base URL (empty = `https://api.anthropic.com/v1`) |
 | MINIMAX_API_KEY | "" | MiniMax credential |
 | MINIMAX_REGION | "" | MiniMax region (empty = `global_en`) |
 | DEEPSEEK_API_KEY | "" | DeepSeek credential (`deepseek::`) |

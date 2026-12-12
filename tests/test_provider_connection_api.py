@@ -202,3 +202,70 @@ def test_review_model_warning_reads_a_named_route_by_its_native_id(monkeypatch):
         ["openrouter@byok::anthropic/claude-opus-5.5", "openrouter::anthropic/claude-opus-5.5"]) == []
     assert gateway_settings._unrecognised_review_models(["openrouter@byok::anthropic/claude-opus-5"]) == [
         "openrouter@byok::anthropic/claude-opus-5"]  # the twin: a truncated id is still named
+
+
+def test_anthropic_custom_base_url_routing_catalog_and_capability():
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import ANTHROPIC_BASE_URL, capability_base_url, resolve_anthropic_base_url
+
+    assert resolve_anthropic_base_url("") == ANTHROPIC_BASE_URL
+    assert resolve_anthropic_base_url("https://foundry.example/anthropic/v1/messages") == "https://foundry.example/anthropic/v1"
+
+    settings = {
+        "ANTHROPIC_API_KEY": "sk-ant-builtin",
+        CONNECTIONS_KEY: [{
+            "kind": "anthropic",
+            "name": "azure-anthropic",
+            "label": "Azure-Anthropic",
+            "api_key": "sk-ant-azure",
+            "base_url": "https://foundry.example/anthropic/v1/messages",
+        }],
+    }
+    target = resolve_target("anthropic@azure-anthropic::claude-sonnet-4-5", settings)
+    assert target["base_url"] == "https://foundry.example/anthropic/v1"
+    assert target["api_key"] == "sk-ant-azure"
+    assert capability_base_url("anthropic::claude-sonnet-4-5", settings) == ""
+    assert capability_base_url("anthropic@azure-anthropic::claude-sonnet-4-5", settings) == "https://foundry.example/anthropic/v1"
+
+    seen = []
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"}]}
+
+    class _FakeClient:
+        async def get(self, url, headers=None):
+            seen.append((url, headers))
+            return _FakeResp()
+
+    loader = dict(models_api._provider_specs(settings))["anthropic@azure-anthropic"]
+    items = asyncio.run(loader(_FakeClient()))
+    assert seen == [("https://foundry.example/anthropic/v1/models", {
+        "x-api-key": "sk-ant-azure",
+        "anthropic-version": "2023-06-01",
+    })]
+    assert items[0]["value"] == "anthropic@azure-anthropic::claude-sonnet-4-5"
+
+
+def test_discover_provider_test_model_skips_non_chat_models(monkeypatch):
+    settings = {
+        CONNECTIONS_KEY: [{
+            "kind": "openai-compatible",
+            "name": "azure-oaic",
+            "base_url": "https://foundry.example/openai/v1",
+            "api_key": "k",
+        }],
+    }
+
+    async def fake_compatible(_client, provider_id, label, _api_key, _base_url, **_kwargs):
+        return [
+            models_api._build_model_catalog_entry(provider_id, label, "dall-e-3-3.0", "dall-e-3-3.0"),
+            models_api._build_model_catalog_entry(provider_id, label, "text-embedding-3-large", "text-embedding-3-large"),
+            models_api._build_model_catalog_entry(provider_id, label, "gpt-5.2", "gpt-5.2"),
+        ]
+
+    monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", fake_compatible)
+    assert models_api._discover_provider_test_model("openai-compatible@azure-oaic", settings) == "openai-compatible@azure-oaic::gpt-5.2"
