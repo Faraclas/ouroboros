@@ -213,6 +213,44 @@ def _content(row: dict) -> dict[str, str]:
     return content
 
 
+def validate_conversation_name(value: Any) -> str:
+    if (not isinstance(value, str) or not value.strip() or len(value) > 100
+            or any(c in value for c in "\r\n\0")):
+        raise ProjectManagementError("invalid_conversation_name", "Conversation name must be one nonempty line of at most 100 characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProjectManagementError("invalid_conversation_name", "Conversation name must be valid Unicode") from exc
+    return value
+
+
+def conversation_name(row: dict) -> str:
+    """Legacy rooms derive a label without applying new validation to their names."""
+    if "external_conversation_name" in row:
+        return row["external_conversation_name"]
+    name = str(row.get("name") or "").replace("\0", " ")
+    return " ".join(name.splitlines()).strip()[:100].rstrip() or row["id"]
+
+
+def update_conversation_name(drive_root: Any, project_id: str, *, name: str, expected: str) -> dict:
+    validate_conversation_name(name)
+    if not isinstance(expected, str):
+        raise ProjectManagementError("invalid_conversation_name", "Expected saved name must be a string")
+    pid = registry.sanitize_project_id(project_id)
+    with registry._file_write_lock(registry._registry_path(drive_root)):
+        data = registry._load(drive_root, strict=True, project_id=pid)
+        row = next((r for r in data["projects"] if r["id"] == pid), None)
+        if row is None:
+            raise ProjectManagementError("project_not_found", "Unknown project", 404)
+        if row["lifecycle"] == registry.PROJECT_DELETING:
+            raise ProjectManagementError("project_closing", "Project is closing", 409)
+        if conversation_name(row) != expected:
+            raise ProjectManagementError("conversation_name_conflict", "Saved conversation name changed; read it before retrying", 409)
+        row["external_conversation_name"] = name
+        registry._save(drive_root, data)
+        return _view(row, projects=data["projects"])
+
+
 def project_parent_path(row: dict, projects: dict[str, dict]) -> dict:
     """Current breadcrumb names from one snapshot; invalid legacy edges stay gaps."""
     path, seen, cursor = [], {row["id"]}, row.get("parent_id", "")
@@ -231,7 +269,7 @@ def project_parent_path(row: dict, projects: dict[str, dict]) -> dict:
 def _view(row: dict, *, include_notes: bool = True, projects: list[dict] | None = None,
           by_id: dict[str, dict] | None = None) -> dict:
     hierarchy = project_parent_path(row, by_id or {item["id"]: item for item in projects or [row]})
-    view = {**row, **_content(row), "parent_id": row.get("parent_id", ""), **hierarchy,
+    view = {**row, **_content(row), "external_conversation_name": conversation_name(row), "parent_id": row.get("parent_id", ""), **hierarchy,
             "lifecycle_label": {"active": "active", "deleting": "closing",
                                 "tombstoned": "closed"}[row["lifecycle"]],
             "resources": resources_for_project(row), "location": project_location(row)}

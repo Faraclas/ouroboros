@@ -9,6 +9,7 @@ import { createLocationSection } from './project_location.js';
 import { createResourcePreview } from './project_resource_preview.js';
 import { createRoomModel } from './room_model.js';
 import { openProjectCleanup, appendCleanupHistory } from './project_cleanup.js';
+import { createConversationSection } from './project_conversation.js';
 
 // Installation-local labels/policy, not a core lifecycle rule or a name heuristic.
 export const MANAGED_PROJECT_IDS = Object.freeze(['viper-interface', 'viper-discord']);
@@ -76,6 +77,7 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
     const contentEditors = new Map(), contentControllers = new Set();
     // Parent writes outlive detail GETs/navigation, just like per-room content drafts.
     const parentEditors = new Map(), locationEditors = new Map(), modelEditors = new Map(), parentController = new AbortController();
+    const conversationEditors = new Map();
     const reader = createDocumentReader({ actions: { download(file) { const a = el('a'); a.href = file.url; a.download = file.filename; a.click(); } } });
     const isHere = () => live && !dead;
     const validSelection = id => isHere() && selectedId === id;
@@ -274,6 +276,13 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
         }
         location.updateProject(project); detail.append(location.root);
         locationFocus?.focus({ preventScroll: true });
+        let conversation = conversationEditors.get(project.id);
+        if (!conversation) {
+            conversation = createConversationSection(project, parentController.signal);
+            conversationEditors.set(project.id, conversation);
+        }
+        conversation.updateProject(project);
+        detail.append(conversation.root);
         const resources = el('section', 'pm-section pm-resources'); resources.append(el('h3', '', 'Resources'), el('p', 'pm-note', MANAGED_PROJECT_IDS.includes(project.id) ? 'Working context, not an access boundary.' : 'Working context, not an access boundary. Detaching removes the association, not files or the starting folder.'));
         if (!project.resources.length) resources.append(el('p', 'pm-empty', 'No resources associated. A project can be conversation only.'));
         for (const resource of project.resources) resources.append(resourceRow(project, resource, life));
@@ -553,5 +562,5 @@ export function initProjectsManager({ mount, state, onOpen, onCreate, onChanged,
     window.addEventListener('ouro:page-shown', exposure);
     window.addEventListener('ouro:dashboard-subtab-shown', exposure);
     exposure();
-    return { root, select: selectProject, refresh: () => loadCatalog(), destroy() { dead = true; live = false; stopContributions(); activeActionsHost = activeActionsProject = null; ++catalogRequest; catalogController?.abort(); for (const controller of contentControllers) controller.abort(); contentEditors.clear(); parentController.abort(); parentEditors.clear(); locationEditors.clear(); for (const model of modelEditors.values()) model.destroy(); modelEditors.clear(); stopDetailReads(); reader.destroy(); cleanRich(detail); window.removeEventListener('ouro:page-shown', exposure); window.removeEventListener('ouro:dashboard-subtab-shown', exposure); root.remove(); } };
+    return { root, select: selectProject, refresh: () => loadCatalog(), destroy() { dead = true; live = false; stopContributions(); activeActionsHost = activeActionsProject = null; ++catalogRequest; catalogController?.abort(); for (const controller of contentControllers) controller.abort(); contentEditors.clear(); conversationEditors.clear(); parentController.abort(); parentEditors.clear(); locationEditors.clear(); for (const model of modelEditors.values()) model.destroy(); modelEditors.clear(); stopDetailReads(); reader.destroy(); cleanRich(detail); window.removeEventListener('ouro:page-shown', exposure); window.removeEventListener('ouro:dashboard-subtab-shown', exposure); root.remove(); } };
 }

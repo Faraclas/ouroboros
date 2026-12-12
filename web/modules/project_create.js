@@ -29,6 +29,11 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                         <span>Name</span>
                         <input class="files-modal-input ui-control" data-np-name name="project-name" type="text" placeholder="My project" maxlength="${maxNameLength}">
                     </label>
+                    <label class="new-project-field ui-field">
+                        <span>Discord thread name (optional)</span>
+                        <input class="ui-control" data-np-conversation type="text" placeholder="Defaults to the project name" maxlength="100">
+                        <span class="ui-field-help">No Discord thread is created until it is needed.</span>
+                    </label>
                     <fieldset class="new-project-sources">
                         <legend>Working folder</legend>
                         <label><input type="radio" name="np-source" value="fileless" checked> None — chat/research project (no folder)</label>
@@ -166,6 +171,8 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
             if (!name) { setError('Give the project a name.'); return; }
             const payload = { name };
+            const conversation = q('[data-np-conversation]').value;
+            if (conversation) payload.external_conversation_name = conversation;
             if (source === 'genesis') payload.with_workspace = true;
             if (source === 'attach') {
                 if (!selectedDir) { setError('Pick a folder to attach (Select this folder).'); return; }

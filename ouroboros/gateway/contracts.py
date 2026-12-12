@@ -589,6 +589,7 @@ class ProjectCreateRequest(TypedDict, total=False):
     git_url: str
     with_workspace: bool
     parent_id: str  # optional logical parent; empty means root
+    external_conversation_name: str  # optional local label; defaults to room name
 
 
 class ProjectDeleteResponse(TypedDict):

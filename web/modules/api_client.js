@@ -576,13 +576,13 @@ export const apiClient = {
             ...(parent_id === undefined ? {} : { parent_id }),
         })}`, { cache: 'no-store' }),
     /** @returns {Promise<import('./api_types.js').ProjectDetailResponse>} */
-    projectDetail: (projectId) => fetchJson(`/api/projects/${encodeURIComponent(projectId)}/detail`, { cache: 'no-store' }),
+    projectDetail: (projectId, options = {}) => fetchJson(`/api/projects/${encodeURIComponent(projectId)}/detail`, { cache: 'no-store', ...options }),
     projectReopen: (projectId) => jsonPost(`/api/projects/${encodeURIComponent(projectId)}/reopen`, {}),
     projectResourceAdd: (projectId, payload) => jsonPost(`/api/projects/${encodeURIComponent(projectId)}/resources`, payload),
     projectResourceDetach: (projectId, resourceId) =>
         jsonPost(`/api/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(resourceId)}/detach`, {}),
-    projectUpdate: (projectId, update) => jsonPost(`/api/projects/${encodeURIComponent(projectId)}/update`,
-        typeof update === 'string' ? { name: update } : update),
+    projectUpdate: (projectId, update, options = {}) => jsonPost(`/api/projects/${encodeURIComponent(projectId)}/update`,
+        typeof update === 'string' ? { name: update } : update, options),
     projectLocationUpdate: (projectId, workingDir, expectedLocation, signal) => fetchJson(`/api/projects/${encodeURIComponent(projectId)}/update`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({ working_dir: workingDir, expected_location: expectedLocation }),

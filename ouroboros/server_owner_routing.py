@@ -17,6 +17,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from ouroboros.server_process import log
+from ouroboros.project_admission import expected_project_matches
 from ouroboros.task_results import new_task_id
 from ouroboros.server_routing_context import (
     RootSnapshot,
@@ -221,6 +222,11 @@ def _route_project_chat_to_running_task(
             # Attachment staging stays outside Q on both carriers.
             _queue_lock.acquire()
             queue_lock_held = True
+            # The receiving task's checked identity, not today's reopened room.
+            basis = (task_obj or candidate).get('_project_admission') or {}
+            if not expected_project_matches(basis.get('project'), task_metadata):
+                _drop_staged_inputs()
+                return ""
             from ouroboros.server_restart import agent_restart_defers_room_input
 
             if direct_lock_held:
@@ -528,7 +534,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         if reserved_project.get("lifecycle") == "active"
         else ""
     )
-    if reserved_project and not project_id:
+    if (reserved_project and not project_id) or not expected_project_matches(reserved_project, task_metadata):
         _record_routing_receipt(
             bridge,
             ctx,

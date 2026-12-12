@@ -137,7 +137,10 @@ def test_pin_contract_is_optional_partial_and_mirrored_in_jsdoc(pin_client):
         assert entry["properties"]["pinned"] == {"type": "boolean"} and "pinned" not in entry.get("required", [])
     assert len(answered) == 1
     update = schemas["ProjectUpdateRequest"]
-    assert set(update["properties"]) == {"name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location"}
+    assert set(update["properties"]) == {
+        "name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
+        "external_conversation_name", "expected_conversation_name",
+    }
     assert update["properties"]["name"] == {"type": "string"}
     assert update["properties"]["pinned"] == {"type": "boolean"}
     assert update["properties"]["working_dir"] == {"type": "string"}
@@ -171,6 +174,10 @@ def test_pin_contract_is_optional_partial_and_mirrored_in_jsdoc(pin_client):
         ("string=", "name"), ("boolean=", "pinned"), ("string=", "description"),
         ("string=", "notes"), ("ProjectContent=", "expected_content"), ("string=", "parent_id"),
         ("string=", "working_dir"), ("ProjectLocation=", "expected_location"),
+        ("string=", "external_conversation_name"), ("string=", "expected_conversation_name"),
     }
-    assert set(typing.get_type_hints(ProjectUpdateRequest)) == {"name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location"}
+    assert set(typing.get_type_hints(ProjectUpdateRequest)) == {
+        "name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
+        "external_conversation_name", "expected_conversation_name",
+    }
     assert not ProjectUpdateRequest.__required_keys__
