@@ -13,7 +13,8 @@ export function createPaneWorkspace({ panel, body, ws, active, focus, retire, re
     const tabs = document.createElement('div');
     tabs.className = 'viper-pane-tabs'; tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', 'Open rooms');
     const notice = document.createElement('span'); notice.className = 'viper-pane-announcement'; notice.setAttribute('aria-live', 'polite');
-    workspace.prepend(tabs); workspace.append(notice);
+    const dropIndicator = document.createElement('div'); dropIndicator.className = 'viper-pane-drop-indicator'; dropIndicator.hidden = true;
+    workspace.prepend(tabs); workspace.append(notice); body.append(dropIndicator);
     const mainTab = makeTab('Main Chat', content.id, null); tabs.append(mainTab);
     const weight = id => weights.get(id) || 1;
     const room = id => id === null ? content : hosts.get(id)?.el;
@@ -69,6 +70,7 @@ export function createPaneWorkspace({ panel, body, ws, active, focus, retire, re
         workspace.classList.toggle('viper-collaboration', collaboration);
         workspace.classList.toggle('viper-compact', narrow);
         workspace.classList.toggle('viper-main-view', collaboration && narrow && !active());
+        workspace.classList.toggle('viper-pane-reorderable', collaboration && !narrow && pair.length > 1);
         panel.classList.toggle('viper-paired', collaboration);
         document.body.classList.toggle('viper-workspace-open', collaboration);
         tabs.hidden = !narrow;
@@ -149,6 +151,99 @@ export function createPaneWorkspace({ panel, body, ws, active, focus, retire, re
         const mount = document.createElement('div'); mount.className = 'project-panel-body'; el.append(mount); body.append(el);
         el.id = `viper-pane-${id}`; const tab = makeTab(project.name || id, el.id, id); tabs.append(tab);
         const header = createRoomHeader({ bar: el.querySelector('.project-panel-bar'), ws, refreshState, openDashboardTab });
+        const bar = el.querySelector('.project-panel-bar');
+        let reorder = null;
+        const clearReorder = () => {
+            if (!reorder) return;
+            if (reorder.active) {
+                el.classList.remove('viper-pane-dragging');
+                workspace.classList.remove('viper-pane-reordering');
+                dropIndicator.hidden = true;
+            }
+            window.removeEventListener('pointermove', onReorderMove);
+            window.removeEventListener('pointerup', onReorderEnd);
+            window.removeEventListener('pointercancel', onReorderEnd);
+            window.removeEventListener('blur', clearReorder);
+            window.removeEventListener('keydown', onReorderKey);
+            bar.removeEventListener('lostpointercapture', onReorderEnd);
+            reorder = null;
+        };
+        const onReorderKey = event => {
+            if (event.key === 'Escape' && reorder) { event.preventDefault(); clearReorder(); }
+        };
+        const targetSlotForX = clientX => {
+            let slot = pair.length;
+            for (let i = 0; i < pair.length; i += 1) {
+                const rect = room(pair[i])?.getBoundingClientRect();
+                if (rect && clientX < rect.left + rect.width / 2) { slot = i; break; }
+            }
+            return slot;
+        };
+        const updateDropIndicator = slot => {
+            const dragIndex = pair.indexOf(id);
+            if (slot === dragIndex || slot === dragIndex + 1) { dropIndicator.hidden = true; return; }
+            const bodyRect = body.getBoundingClientRect();
+            const refRect = room(pair[slot < pair.length ? slot : pair.length - 1])?.getBoundingClientRect();
+            if (!refRect) { dropIndicator.hidden = true; return; }
+            const x = slot < pair.length ? (slot === 0 ? refRect.left : refRect.left - 4) : refRect.right - 2;
+            dropIndicator.style.setProperty('--drop-x', `${Math.round(x)}px`);
+            dropIndicator.style.setProperty('--drop-y', `${Math.round(bodyRect.top)}px`);
+            dropIndicator.style.setProperty('--drop-h', `${Math.round(bodyRect.height)}px`);
+            dropIndicator.hidden = false;
+        };
+        const movePane = targetIndex => {
+            const from = pair.indexOf(id);
+            const clamped = Math.max(0, Math.min(pair.length - 1, targetIndex));
+            if (from < 0 || clamped === from) return false;
+            const next = pair.filter(pid => pid !== id);
+            next.splice(clamped, 0, id);
+            pair = next;
+            releaseDividers();
+            sync();
+            fmtInto(notice, 'Moved {name} to position {n} of {total}.', { name: host.title.textContent, n: clamped + 1, total: pair.length });
+            return true;
+        };
+        const onReorderMove = e => {
+            if (!reorder || e.pointerId !== reorder.pointerId) return;
+            if (!reorder.active) {
+                if (Math.abs(e.clientX - reorder.startX) < 6) return;
+                reorder.active = true;
+                el.classList.add('viper-pane-dragging');
+                workspace.classList.add('viper-pane-reordering');
+                try { bar.setPointerCapture(e.pointerId); } catch {}
+            }
+            e.preventDefault();
+            reorder.slot = targetSlotForX(e.clientX);
+            updateDropIndicator(reorder.slot);
+        };
+        const onReorderEnd = e => {
+            if (!reorder || (e.pointerId !== undefined && e.pointerId !== reorder.pointerId)) return;
+            const { active: wasActive, slot } = reorder;
+            const from = pair.indexOf(id);
+            clearReorder();
+            if (wasActive && e.type === 'pointerup' && from >= 0) movePane(slot > from ? slot - 1 : slot);
+        };
+        bar.addEventListener('pointerdown', e => {
+            if (!collaboration || narrow || pair.length < 2) return;
+            if (e.button !== 0 || e.isPrimary === false) return;
+            if (e.target.closest('button, a, input, select, textarea, [role="button"], [contenteditable]')) return;
+            clearReorder();
+            reorder = { pointerId: e.pointerId, startX: e.clientX, active: false, slot: pair.indexOf(id) };
+            window.addEventListener('pointermove', onReorderMove);
+            window.addEventListener('pointerup', onReorderEnd);
+            window.addEventListener('pointercancel', onReorderEnd);
+            window.addEventListener('blur', clearReorder);
+            window.addEventListener('keydown', onReorderKey);
+            bar.addEventListener('lostpointercapture', onReorderEnd);
+        });
+        el.addEventListener('keydown', e => {
+            if (!collaboration || narrow || pair.length < 2 || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            const from = pair.indexOf(id);
+            if (from < 0) return;
+            e.preventDefault();
+            movePane(from + (e.key === 'ArrowLeft' ? -1 : 1));
+        });
         const activate = () => { if (pair.includes(id) && active() !== id) focus(id); };
         el.addEventListener('focusin', activate); el.addEventListener('pointerdown', activate);
         el.querySelector('[data-pane-close]').addEventListener('click', () => closeOne(id));
@@ -197,10 +292,11 @@ export function createPaneWorkspace({ panel, body, ws, active, focus, retire, re
             sync();
         },
         remove(id) { const host = hosts.get(id); if (!host) return; if (lastFocused === id) lastFocused = null; host.header?.destroy(); host.el.remove(); host.tab.remove(); hosts.delete(id); },
-        clear() { pair = []; collaboration = false; lastFocused = null; weights.clear(); releaseDividers(); sync(); },
+        clear() { pair = []; collaboration = false; lastFocused = null; weights.clear(); dropIndicator.hidden = true; workspace.classList.remove('viper-pane-reordering'); releaseDividers(); sync(); },
         destroy() {
             window.removeEventListener('ouro:language-changed', sync);
-            observer.disconnect(); content.removeEventListener('focusin', focusMain); content.removeEventListener('pointerdown', focusMain);
+            observer.disconnect();
+            dropIndicator.remove(); content.removeEventListener('focusin', focusMain); content.removeEventListener('pointerdown', focusMain);
             for (const id of [...hosts.keys()]) this.remove(id);
             tabs.remove(); for (const el of dividers.values()) el.remove(); notice.remove();
         },
