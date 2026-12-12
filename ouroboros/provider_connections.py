@@ -143,11 +143,15 @@ def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tu
 
 
 def connection_display(kind: str, name: str, rows: Iterable[Mapping[str, Any]]) -> str:
-    """The picker label of a connection: ``OpenRouter``, ``OpenRouter · Claude credits``."""
+    """The picker label of a connection: its custom label when set, else ``OpenRouter`` / ``OpenRouter · byok``."""
     spec = PROVIDER_KINDS[kind]
+    row = find_row(rows, kind, name or BUILTIN_CONNECTION) or {}
+    label = _text(row.get("label"))
+    if label:
+        return label
     if not name:
         return spec.label
-    return f"{spec.label} · {_text((find_row(rows, kind, name) or {}).get('label')) or name}"
+    return f"{spec.label} · {name}"
 
 
 def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any]) -> list[dict]:
@@ -167,7 +171,7 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any]) -
         configured = _has_credential(route, read, rows)
         in_document = (find_row(saved_rows, route.kind, name) is not None if name
                        else _has_credential(route, saved_read, saved_rows))
-        label = _text(row.get("label")) if name else ""
+        label = _text(row.get("label"))
         out.append({
             "kind": route.kind, "name": name, "label": label, "builtin": not name, "enabled": _enabled(row),
             "configured": configured,
@@ -256,11 +260,11 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
         if not isinstance(row.get("enabled", True), bool):
             return [], f"{where}: enabled must be true or false."
         fields = {field for field, _flat, _secret in spec.fields}
-        allowed = {"kind", "name", "enabled"} if name == BUILTIN_CONNECTION else (
+        allowed = set(_ROW_META) if name == BUILTIN_CONNECTION else (
             set(_ROW_META) | fields | ({"provider_routing"} if kind == "openrouter" else set()))
         unknown = sorted(set(row) - allowed)
         if unknown:
-            return [], (f"{where}: the built-in {spec.label} connection's row carries only kind, name and enabled; "
+            return [], (f"{where}: the built-in {spec.label} connection's row carries only kind, name, label and enabled; "
                         f"its credential stays in its own setting (got {', '.join(unknown)})."
                         if name == BUILTIN_CONNECTION else f"{where}: unknown field(s) {', '.join(unknown)}.")
         for field in fields | {"label"}:

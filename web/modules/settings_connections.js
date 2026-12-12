@@ -204,7 +204,14 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
     function collectRows() {
         const rows = [];
         for (const kind of kinds) {
-            if (builtinOff.has(kind)) rows.push({ kind, name: 'default', enabled: false });
+            const builtinRow = rowsHost(kind)?.querySelector('[data-connection-row][data-builtin="1"]');
+            const builtinLabel = builtinRow?.querySelector('[data-connection-label]')?.value.trim() || '';
+            if (builtinOff.has(kind) || builtinLabel) {
+                const entry = { kind, name: 'default' };
+                if (builtinOff.has(kind)) entry.enabled = false;
+                if (builtinLabel) entry.label = builtinLabel;
+                rows.push(entry);
+            }
             for (const [row, name] of names(kind)) rows.push(rowValue(row, name));
         }
         return [...rows, ...foreign];
@@ -225,10 +232,10 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         status.dataset.tone = facts.tone;
         const meta = row.querySelector('[data-connection-meta]');
         Object.assign(meta, { textContent: facts.meta, hidden: !facts.meta });
-        if (!builtin) {
-            const label = row.querySelector('[data-connection-label]')?.value.trim();
-            row.querySelector('[data-connection-title]').textContent = label || (draft ? `New ${card.title} key` : row.dataset.name);
-        }
+        const label = row.querySelector('[data-connection-label]')?.value.trim();
+        row.querySelector('[data-connection-title]').textContent = builtin
+            ? (label || 'Default')
+            : (label || (draft ? `New ${card.title} key` : row.dataset.name));
         const toggle = row.querySelector('[data-connection-toggle]');
         Object.assign(toggle, { textContent: enabled ? 'Disable' : 'Enable', hidden: draft,
             title: enabled ? 'Keep the key; nothing is sent through it until you enable it again'
@@ -266,6 +273,9 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         for (const card of PROVIDER_CARDS) {
             const host = rowsHost(card.kind);
             if (!host) continue;
+            const builtinLabel = host.querySelector('[data-connection-row][data-builtin="1"] [data-connection-label]');
+            const defRow = rows.find((row) => row.kind === card.kind && row.name === 'default');
+            if (builtinLabel) builtinLabel.value = String(defRow?.label || '');
             addedRows(card.kind).forEach((row) => { resetSecretReveals(row); row.remove(); });
             const added = rows.filter((row) => row.kind === card.kind && row.name !== 'default');
             host.insertAdjacentHTML('beforeend', added.map((row) => {

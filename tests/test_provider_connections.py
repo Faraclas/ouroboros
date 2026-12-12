@@ -177,15 +177,20 @@ def test_credential_plan_carries_the_rows_only_for_a_named_route():
 
 def test_meta_lists_every_connection_as_the_picker_shows_it(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    settings = _settings(ROWS + [{"kind": "deepseek", "name": "default", "enabled": False}])
+    settings = _settings(ROWS + [
+        {"kind": "deepseek", "name": "default", "enabled": False},
+        {"kind": "openai-compatible", "name": "default", "label": "github-copilot"},
+    ])
     document = {key: value for key, value in settings.items() if key != "OPENROUTER_API_KEY"}
     meta = {row["id"]: row for row in connections_meta(settings, document)}
     assert list(meta)[:3] == ["openrouter", "openrouter@byok", "openai"]
     assert meta["openrouter"] == {"kind": "openrouter", "name": "", "label": "", "builtin": True, "enabled": True,
                                   "configured": True, "source": "environment", "id": "openrouter",
                                   "display": "OpenRouter"}
-    assert meta["openrouter@byok"]["display"] == "OpenRouter · Claude credits"
+    assert meta["openrouter@byok"]["display"] == "Claude credits"
     assert meta["openrouter@byok"]["source"] == "settings" and meta["openrouter@byok"]["builtin"] is False
+    assert meta["openai-compatible"]["display"] == "github-copilot"
+    assert meta["openai-compatible"]["label"] == "github-copilot" and meta["openai-compatible"]["builtin"] is True
     assert meta["deepseek"]["enabled"] is False and meta["deepseek"]["configured"] is True
     assert meta["gigachat@corp"]["display"] == "GigaChat · corp"
     assert meta["openai-compatible@ollama"]["configured"] is True
@@ -221,7 +226,7 @@ def test_references_name_rows_whose_connection_cannot_serve():
     ([{"kind": "bedrock", "name": "x"}], "unknown kind"),
     ([{"kind": "openrouter", "name": "Bad Name"}], "name must be"),
     ([ROWS[0], dict(ROWS[0])], "defined twice"),
-    ([{"kind": "openrouter", "name": "default", "enabled": False, "api_key": "k"}], "carries only kind, name and enabled"),
+    ([{"kind": "openrouter", "name": "default", "enabled": False, "api_key": "k"}], "carries only kind, name, label and enabled"),
     ([{"kind": "openrouter", "name": "byok", "apikey": "k"}], "unknown field"),
     ([{"kind": "openai", "name": "work", "provider_routing": "repro"}], "unknown field"),
     ([{"kind": "minimax", "name": "m", "region": "mars"}], "region must be global_en or cn_zh"),
@@ -236,6 +241,7 @@ def test_save_validation_refuses_a_malformed_row(raw, fragment):
 
 def test_save_validation_accepts_valid_rows():
     raw = ROWS + [{"kind": "openrouter", "name": "default", "enabled": False},
+                  {"kind": "openai-compatible", "name": "default", "label": "github-copilot"},
                   {"kind": "openrouter", "name": "json", "provider_routing": '{"only": ["anthropic"]}', "api_key": "k"}]
     rows, error = normalize_connections(raw)
     assert error == "" and rows == raw

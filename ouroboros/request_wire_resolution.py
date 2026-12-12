@@ -170,7 +170,7 @@ def resolve_wire_actions(
             remaining.remove(chosen)
     non_effort = [
         record for record in valid_records
-        if record.action.get("kind") == "drop_field"
+        if record.action.get("kind") in {"drop_field", "rename_field"}
     ]
     non_effort.sort(key=lambda item: (
         wire_action_identity(item.action), _record_sort_key(item)

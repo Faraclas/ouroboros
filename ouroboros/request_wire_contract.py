@@ -76,6 +76,10 @@ _REGISTERED_DIALECT_TRANSITIONS = frozenset({
     ("tool", "function", "openai_chat_custom"),
     ("tool", "openai_chat_custom", "function"),
 })
+_REGISTERED_FIELD_RENAMES = frozenset({
+    ("max_tokens", "max_completion_tokens"),
+    ("max_completion_tokens", "max_tokens"),
+})
 
 WIRE_REASON_CODES = frozenset({
     "requested_wire_form",
@@ -621,6 +625,19 @@ def validate_wire_action(action: Any) -> Dict[str, Any]:
             "to": target,
             "reason_code": reason_code,
         }
+    if kind == "rename_field":
+        if set(action) - {"kind", "from", "to", "reason_code"}:
+            return {}
+        source = str(action.get("from") or "").strip()
+        target = str(action.get("to") or "").strip()
+        if (source, target) not in _REGISTERED_FIELD_RENAMES:
+            return {}
+        return {
+            "kind": kind,
+            "from": source,
+            "to": target,
+            "reason_code": reason_code,
+        }
     if kind != "set_value" or str(action.get("field") or "") != "effort":
         return {}
     if set(action) - {"kind", "field", "mode", "from", "to", "reason_code"}:
@@ -659,6 +676,8 @@ def validate_wire_action_for_profile(
     kind = normalized["kind"]
     if kind == "replace_dialect":
         return normalized if normalized["from"] == profile.tool_dialect else {}
+    if kind == "rename_field":
+        return normalized
     if kind == "set_value":
         return normalized if profile.reasoning_carrier else {}
     fields = set(normalized["fields"])
@@ -828,6 +847,8 @@ def wire_action_identity(action: Mapping[str, Any]) -> str:
         return f"set:{action.get('field')}:{action.get('from')}"
     if action.get("kind") == "drop_field":
         return "drop:" + ",".join(action.get("fields") or [])
+    if action.get("kind") == "rename_field":
+        return f"rename:{action.get('from')}:{action.get('to')}"
     return f"dialect:{action.get('axis')}:{action.get('from')}"
 
 

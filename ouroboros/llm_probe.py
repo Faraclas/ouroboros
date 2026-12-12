@@ -316,7 +316,32 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
-        response = accounted_one_shot(target, candidate, dispatch, source="provider_test")
+        try:
+            response = accounted_one_shot(target, candidate, dispatch, source="provider_test")
+        except Exception as exc:
+            status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+            low = str(exc).lower()
+            retried = False
+            if (
+                provider in {
+                    "openrouter", "openai", "openai-compatible", "minimax", "cloudru",
+                    "deepseek", "zai",
+                }
+                and status in {400, 422}
+                and any(marker in low for marker in ("unsupported", "not supported"))
+            ):
+                for src, dst in (
+                    ("max_tokens", "max_completion_tokens"),
+                    ("max_completion_tokens", "max_tokens"),
+                ):
+                    if src in candidate and dst not in candidate and src in low and dst in low:
+                        swapped = dict(candidate)
+                        swapped[dst] = swapped.pop(src)
+                        response = accounted_one_shot(target, swapped, dispatch, source="provider_test")
+                        retried = True
+                        break
+            if not retried:
+                raise
         if not _valid_completion_envelope(response, provider):
             raise ProbeEnvelopeError("provider returned no completion envelope")
         return {

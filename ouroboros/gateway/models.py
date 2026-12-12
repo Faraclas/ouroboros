@@ -284,11 +284,14 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool):
 
 def _labelled_loader(loader, kind: str, name: str, display: str):
     """Items of a named connection carry its route spelling and label, so the same model
-    on two keys stays two entries; built-in items keep their values."""
+    on two keys stays two entries; built-in items keep their values unless given a custom label."""
     async def load(client):
         items = await loader(client)
         if not name:
-            return items
+            if not display or display == PROVIDER_KINDS[kind].label:
+                return items
+            return [{**item, "provider_label": display, "source": display,
+                     "label": f"{display} · {item['name']}"} for item in items]
         source = connection_id(kind, name)
         return [{**item, "provider_id": source, "provider": source, "provider_label": display, "source": display,
                  "value": f"{source}::{item['id']}", "label": f"{display} · {item['name']}"} for item in items]

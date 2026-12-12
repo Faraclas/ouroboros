@@ -67,7 +67,7 @@ def test_get_masks_row_secrets_and_describes_every_connection(settings_client):
     meta = {row["id"]: row for row in body["_meta"]["connections"]}
     assert meta["openrouter@byok"] == {
         "kind": "openrouter", "name": "byok", "label": "Claude credits", "builtin": False, "enabled": True,
-        "configured": True, "source": "settings", "id": "openrouter@byok", "display": "OpenRouter · Claude credits"}
+        "configured": True, "source": "settings", "id": "openrouter@byok", "display": "Claude credits"}
     assert meta["openrouter"]["display"] == "OpenRouter" and meta["openrouter"]["source"] == "settings"
     assert [row["id"] for row in body["_meta"]["connections"]][:2] == ["openrouter", "openrouter@byok"]
 
@@ -89,7 +89,7 @@ def test_a_malformed_row_is_refused_before_anything_is_saved(settings_client):
     assert saved == {} and on_disk[CONNECTIONS_KEY] == [BYOK]
     response = client.post("/api/settings", json={CONNECTIONS_KEY: [
         {"kind": "openrouter", "name": "default", "enabled": False, "api_key": "k"}]})
-    assert response.status_code == 400 and "carries only kind, name and enabled" in response.json()["error"]
+    assert response.status_code == 400 and "carries only kind, name, label and enabled" in response.json()["error"]
 
 
 def test_the_save_names_rows_left_pointing_at_a_removed_connection(settings_client):
@@ -132,8 +132,8 @@ def test_the_catalog_lists_the_same_model_once_per_connection(monkeypatch):
                           "openai-compatible@vllm::llama-4"}
     named = items["openrouter@byok::anthropic/claude-opus-5.5"]
     assert {key: named[key] for key in ("provider", "provider_label", "provider_id", "label")} == {
-        "provider": "openrouter@byok", "provider_label": "OpenRouter · Claude credits",
-        "provider_id": "openrouter@byok", "label": "OpenRouter · Claude credits · Claude Opus 5.5"}
+        "provider": "openrouter@byok", "provider_label": "Claude credits",
+        "provider_id": "openrouter@byok", "label": "Claude credits · Claude Opus 5.5"}
     assert items["anthropic/claude-opus-5.5"]["provider"] == "Anthropic"  # built-in items are unchanged
     assert sorted(seen) == sorted([("openrouter", "builtin-key"), ("openrouter", BYOK["api_key"]),
                                    ("openai-compatible", "", "https://vllm.example/v1")])  # its own /models

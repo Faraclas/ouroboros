@@ -21,7 +21,7 @@ export function adoptConnectionLabels(connections) {
     if (!Array.isArray(connections)) return;
     labels.clear();
     for (const entry of connections) {
-        if (entry?.id && entry.name) labels.set(String(entry.id), String(entry.label || entry.name));
+        if (entry?.id && (entry.name || entry.label)) labels.set(String(entry.id), String(entry.label || entry.name));
     }
 }
 

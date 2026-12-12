@@ -350,6 +350,11 @@ def _first_durable_action(
             for field in action.get("fields") or ()
         ):
             continue
+        if action.get("kind") == "rename_field" and (
+            str(action.get("from") or "") not in payload
+            or str(action.get("to") or "") in payload
+        ):
+            continue
         if (
             action.get("kind") == "replace_dialect"
             and action.get("from") != infer_tool_dialect(payload)
@@ -957,6 +962,20 @@ def _classify_action(
         return None
     if effort_implicated and current_effort in error_tokens:
         return None
+    if not value_implicated:
+        for src, dst in (
+            ("max_tokens", "max_completion_tokens"),
+            ("max_completion_tokens", "max_tokens"),
+        ):
+            if src in payload and dst not in payload:
+                implicated = evidence.param == src if evidence.param else src in error_tokens
+                if implicated and dst in error_tokens:
+                    return PendingWireAction(profile, {
+                        "kind": "rename_field",
+                        "from": src,
+                        "to": dst,
+                        "reason_code": "provider_unsupported_field",
+                    })
     named = []
     compact = low.replace(".", "_")
     for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD):
@@ -1182,6 +1201,17 @@ def plan_nonlearning_optional_retry(
         return None
     if _value_rejection(evidence):
         return None
+    error_tokens = _error_tokens(low)
+    for src, dst in (
+        ("max_tokens", "max_completion_tokens"),
+        ("max_completion_tokens", "max_tokens"),
+    ):
+        if src in payload and dst not in payload:
+            implicated = evidence.param == src if evidence.param else src in error_tokens
+            if implicated and dst in error_tokens:
+                repaired = copy.deepcopy(dict(payload))
+                repaired[dst] = repaired.pop(src)
+                return repaired
     if _parameter_filter_refusal(evidence):
         filtered = _parameter_filter_drop(payload, evidence)
         if filtered is None:

@@ -182,8 +182,9 @@ export function connectionRowHtml(card, row = {}) {
     const keyName = builtin ? '' : String(row.label || row.name || '');
     const values = row.values || {};
     const text = (value) => (value === undefined || value === null ? '' : String(value));
+    const labelField = `<div class="form-field ui-field"><label for="${stem}-label">Name</label><input id="${stem}-label" class="ui-control" type="text" data-connection-label value="${escapeHtml(text(row.label))}" placeholder="${builtin ? 'Default' : 'e.g. Claude credits'}" aria-label="${escapeHtml(`${card.title}${builtin ? ' default' : ''} key name`)}" autocomplete="off" spellcheck="false"></div>`;
     const fields = [
-        builtin ? '' : `<div class="form-field ui-field"><label for="${stem}-label">Name</label><input id="${stem}-label" class="ui-control" type="text" data-connection-label value="${escapeHtml(text(row.label))}" placeholder="e.g. Claude credits" aria-label="${escapeHtml(`${card.title} key name`)}" autocomplete="off" spellcheck="false"></div>`,
+        labelField,
         ...card.fields.map((field) => connectionFieldHtml(card, field, { stem, value: text(values[field.rowField]), builtin, keyName })),
     ].join('');
     const identity = builtin ? ' data-builtin="1"'
@@ -191,7 +192,7 @@ export function connectionRowHtml(card, row = {}) {
     return `
         <div class="harness-account-row connection-row" data-connection-row data-kind="${card.kind}"${identity} data-enabled="${row.enabled === false ? '0' : '1'}">
             <div class="harness-account-main">
-                <strong data-connection-title${builtin ? '' : ' data-i18n-skip'}>${builtin ? 'Default' : escapeHtml(keyName || `New ${card.title} key`)}</strong>
+                <strong data-connection-title data-i18n-skip>${builtin ? escapeHtml(text(row.label) || 'Default') : escapeHtml(keyName || `New ${card.title} key`)}</strong>
                 <span class="ui-status" data-tone="neutral" data-connection-status hidden></span>
             </div>
             <div class="harness-account-meta muted" data-connection-meta hidden></div>

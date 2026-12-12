@@ -507,6 +507,14 @@ def _apply_action_step(
         for field_name in action.get("fields") or []:
             _drop_path(physical, str(field_name))
         return physical, None
+    if kind == "rename_field":
+        src = str(action.get("from") or "")
+        dst = str(action.get("to") or "")
+        if not src or not dst or src not in pre_payload or dst in pre_payload:
+            raise ValueError("rename action is not applicable to its physical step")
+        physical = copy.deepcopy(dict(pre_payload))
+        physical[dst] = physical.pop(src)
+        return physical, None
     if kind == "set_value":
         current = payload_effort(pre_payload)
         if not current:
