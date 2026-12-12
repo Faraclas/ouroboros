@@ -494,11 +494,13 @@ def _admit_chat_task(
         if pid:
             try:
                 from ouroboros.projects_registry import bind_task_to_project
-                from ouroboros.project_admission import project_admission_view
+                from ouroboros.project_admission import expected_project_matches, project_admission_view
 
                 # Direct turns never pass queue preparation. Freeze their actual
                 # identity here; restart must not reconstruct it from today's room.
                 basis = project_admission_view(_pool().DRIVE_ROOT, pid, frozen=True)
+                if not expected_project_matches(basis['project'], task_metadata):
+                    raise ValueError("The external conversation's Project incarnation changed.")
                 if basis["project"]["chat_id"] != chat_id:
                     raise ValueError("The direct turn's chat does not match its Project.")
 

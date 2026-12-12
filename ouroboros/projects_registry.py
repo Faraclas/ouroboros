@@ -992,6 +992,7 @@ def create_project(
     origin: str = "owner",
     admission_basis: Optional[dict] = None,
     parent_id: str = "",
+    external_conversation_name: str | None = None,
 ) -> Dict[str, Any]:
     """Register an active room with deterministic chat id and an optional folder.
     The unpersisted ``created`` flag distinguishes this registration from replay."""
@@ -1014,13 +1015,17 @@ def create_project(
                         f"{existing.get('lifecycle')} project"
                     )
                 return {**existing, "created": False}
-        from ouroboros.project_management import validate_project_parent
+        from ouroboros.project_management import conversation_name, validate_conversation_name, validate_project_parent
 
         parent_id = validate_project_parent(data["projects"], pid, parent_id)
+        name = _validated_name(name, pid)
+        label = (conversation_name({"id": pid, "name": name}) if external_conversation_name is None
+                 else validate_conversation_name(external_conversation_name))
         entry = {
             "id": pid,
+            "external_conversation_name": label,
             "parent_id": parent_id,
-            "name": _validated_name(name, pid),
+            "name": name,
             "chat_id": project_chat_id(pid),
             "working_dir": str(working_dir or "").strip(),
             "cognition": cognition,

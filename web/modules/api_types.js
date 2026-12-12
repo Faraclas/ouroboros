@@ -744,6 +744,7 @@
  * @property {string=} git_url
  * @property {boolean=} with_workspace
  * @property {string=} parent_id  // logical only; empty means root
+ * @property {string=} external_conversation_name
  */
 
 /**
@@ -752,6 +753,7 @@
  * Detail/content-save/reopen/resource HTTP rows default absent authored content to empty;
  * catalog omits notes, sidebar/list omit both. Neither field is agent-memory context.
  * @typedef {Object} ProjectEntry
+ * @property {string=} external_conversation_name
  * @property {string} id
  * @property {string=} parent_id  // logical only; legacy absence means root
  * @property {ProjectAncestor[]=} parent_path  // management rows; root to immediate parent

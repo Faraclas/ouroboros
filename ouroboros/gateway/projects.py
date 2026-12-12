@@ -428,6 +428,9 @@ async def api_projects_create(request: Request) -> JSONResponse:
                  "schema_errors": schema_errors[:8]},
                 status_code=400,
             )
+        if "external_conversation_name" in body:
+            from ouroboros.project_management import validate_conversation_name
+            validate_conversation_name(body["external_conversation_name"])
         name = str(body.get("name") or "").strip()
         if len(name) > PROJECT_NAME_MAX:
             return JSONResponse(
@@ -529,6 +532,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             working_dir=working_dir,
             origin="owner_ui",
             parent_id=body.get("parent_id", ""),
+            external_conversation_name=body.get("external_conversation_name"),
         )
         if git_url and working_dir:
             from ouroboros.project_footprint import record_clone_creation
@@ -596,6 +600,18 @@ async def api_project_update(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         drive_root = request_drive_root(request)
+        if {"external_conversation_name", "expected_conversation_name"} & body.keys():
+            from ouroboros.project_management import ProjectManagementError, update_conversation_name
+            from ouroboros.gateway._helpers import run_sync_to_completion
+            if set(body) != {"external_conversation_name", "expected_conversation_name"}:
+                return JSONResponse({"error": "Save conversation name separately with its expected saved value"}, status_code=400)
+            try:
+                entry = await run_sync_to_completion(update_conversation_name, drive_root, project_id,
+                    name=body["external_conversation_name"], expected=body["expected_conversation_name"])
+            except ProjectManagementError as exc:
+                return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=exc.status_code)
+            _broadcast_projects_changed(entry["id"], entry["chat_id"])
+            return JSONResponse({"project": entry})
         if "parent_id" in body:
             from ouroboros import project_management as management
             from ouroboros.gateway._helpers import run_sync_to_completion

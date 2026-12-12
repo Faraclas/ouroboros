@@ -270,6 +270,19 @@ def project_admission_view(drive_root: Any, project_id: str, *,
     return {**project_admission_basis(project_id, project, frozen=frozen), "registry_present": present}
 
 
+def project_incarnation(project: dict) -> str:
+    """Connector identity for the same legacy/modern row used by admission."""
+    return project.get("routing_incarnation") or "legacy:" + (project.get("created_at") or "")
+
+
+def expected_project_matches(project: Optional[dict], metadata: Any) -> bool:
+    expected = (metadata or {}).get("_expected_project")
+    return expected is None or bool(
+        project and project["lifecycle"] == "active" and project["id"] == expected["id"]
+        and project_incarnation(project) == expected["incarnation"]
+    )
+
+
 def _folder_owners(rows: Any, canonical: str) -> list:
     """Ordered claims of the active rooms whose folder resolves to ``canonical`` now.
 

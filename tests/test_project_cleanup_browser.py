@@ -33,10 +33,13 @@ def cleanup_server(tmp_path, monkeypatch):
     boot = '''<script type="module">
 import {initProjectsManager} from '/static/modules/projects_manager.js';
 import {initDashboard} from '/static/modules/dashboard.js';
+import {openNewProjectDialog} from '/static/modules/project_create.js';
+import {apiClient} from '/static/modules/api_client.js';
 const state={activePage:'dashboard',dashboardActiveSubtab:'projects'};
 const dashboard=initDashboard({state}); dashboard.page.classList.add('active');
 window.storageOpened=0;
-window.manager=initProjectsManager({mount:document.getElementById('dashboard-panel-projects'),state,onStorage:()=>{window.storageOpened+=1;}});
+window.manager=initProjectsManager({mount:document.getElementById('dashboard-panel-projects'),state,onStorage:()=>{window.storageOpened+=1;},
+    onCreate:()=>openNewProjectDialog({apiClient,onCreated:()=>void window.manager.refresh()})});
 </script>'''
     html = (repo / 'web/index.html').read_text().replace('<script type="module" src="/static/app.js"></script>', boot)
     async def index(request): return HTMLResponse(html)
@@ -54,6 +57,60 @@ window.manager=initProjectsManager({mount:document.getElementById('dashboard-pan
         deadline = time.monotonic() + 5
         while transitions._PROJECT_DELETE_WORKERS and time.monotonic() < deadline: time.sleep(.01)
         assert not transitions._PROJECT_DELETE_WORKERS
+
+
+@pytest.mark.parametrize('theme,width', [('dark', 1360), ('light', 390)])
+def test_thread_name_create_and_real_conflict(cleanup_server, theme, width, tmp_path):
+    if os.environ.get('OUROBOROS_RUN_UI_SMOKE') != '1': pytest.skip('UI smoke opt-in')
+    import httpx
+    from playwright.sync_api import sync_playwright
+    url, data, _ = cleanup_server
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.environ.get('OUROBOROS_UI_BROWSER_EXECUTABLE') or None, args=['--no-sandbox'])
+        context = browser.new_context(viewport={'width': width, 'height': 1000})
+        context.add_init_script(f"localStorage.setItem('ouroboros.theme','{theme}')")
+        def guard(route):
+            address, method = route.request.url, route.request.method
+            same_site = address.startswith(url + '/')
+            path = address[len(url):].split('?', 1)[0] if same_site else ''
+            safe_read = method == 'GET' and (path in ('/', '/api/projects') or path.startswith(('/static/', '/api/projects/')))
+            named_write = method == 'POST' and path in ('/api/projects', '/api/projects/thread-fixture/update')
+            if same_site and (safe_read or named_write): route.continue_()
+            else: route.fulfill(status=200, json={})
+
+        context.route('**/*', guard); context.route_web_socket('**/*', lambda ws: None)
+        page = context.new_page(); errors = []; page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(url); page.get_by_role('button', name='New project', exact=True).click()
+        page.locator('[data-np-name]').fill('Thread Fixture')
+        page.locator('[data-np-conversation]').fill('Thread at creation')
+        with page.expect_response(lambda response: response.url == url + '/api/projects' and response.request.method == 'POST') as creation:
+            page.locator('[data-np-create]').click()
+        assert creation.value.ok and creation.value.json()['project']['id'] == 'thread-fixture'
+        page.locator('[data-pm-row="thread-fixture"]').click()
+        section = page.locator('section').filter(has=page.get_by_role('heading', name='Discord thread name', exact=True)).filter(has=page.locator('[data-pm-conversation]')).last
+        field = section.locator('[data-pm-conversation]'); assert field.input_value() == 'Thread at creation'
+        field.fill('My local draft')
+        with httpx.Client(trust_env=False) as client:
+            winner = client.post(url + '/api/projects/thread-fixture/update', json={
+                'external_conversation_name': 'Saved elsewhere', 'expected_conversation_name': 'Thread at creation'})
+            assert winner.status_code == 200
+        save = section.get_by_role('button', name='Save thread name', exact=True)
+        with page.expect_response(lambda response: response.url.endswith('/thread-fixture/update')) as rejected:
+            save.click()
+        assert rejected.value.status == 409
+        section.get_by_text('Your draft is kept.', exact=False).wait_for()
+        assert field.input_value() == 'My local draft' and save.is_disabled()
+        section.get_by_role('button', name='Check saved name', exact=True).click()
+        section.get_by_text('Saved name: Saved elsewhere.', exact=False).wait_for()
+        assert field.input_value() == 'My local draft'
+        save.click(); section.get_by_text('Thread name saved.', exact=True).wait_for()
+        result = r.get_project(data, 'thread-fixture')
+        assert result['external_conversation_name'] == 'My local draft' and result['name'] == 'Thread Fixture'
+        section.scroll_into_view_if_needed()
+        out = pathlib.Path(os.environ.get('CLEANUP_SCREENSHOTS', str(tmp_path))); out.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(out / f'thread-name-{theme}-{width}.png'))
+        assert page.locator('[data-pm-detail]').evaluate('(n)=>n.scrollWidth<=n.clientWidth+1') and not errors
+        context.close(); browser.close()
 
 
 @pytest.mark.parametrize('theme,width', [('dark', 1360), ('light', 390)])

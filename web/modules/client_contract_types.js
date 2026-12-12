@@ -758,6 +758,8 @@
  * Location-only working_dir edits clear the default when empty, never resources.
  * @property {string=} working_dir
  * @property {ProjectLocation=} expected_location
+ * @property {string=} external_conversation_name
+ * @property {string=} expected_conversation_name
  */
 
 /**

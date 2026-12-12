@@ -569,6 +569,7 @@ class ProjectEntry(TypedDict, total=False):
     description: str
     notes: str
     chat_id: int
+    external_conversation_name: str
     parent_id: str  # logical only; legacy absence and empty both mean root
     parent_path: List[ProjectAncestor]  # management rows, root to immediate parent
     parent_path_complete: bool  # false on missing/cyclic historical edges; never healed
@@ -787,6 +788,8 @@ class ProjectUpdateRequest(TypedDict, total=False):
     expected_content: ProjectContent
     working_dir: str  # location-only edit; empty clears the default, not resources
     expected_location: ProjectLocation
+    external_conversation_name: str
+    expected_conversation_name: str
 
 
 class ProjectUpdateResponse(TypedDict):

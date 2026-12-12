@@ -479,7 +479,7 @@ async def _api_allocate_internal(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "chat_id": chat_id})
 
 
-async def _api_chat_inject(request: Request) -> JSONResponse:
+async def _api_chat_inject(request: Request, *, admitted_payload: dict | None = None) -> JSONResponse:
     """Inject one owner-channel message; correlate it when the caller names it.
 
     ``client_message_id`` is the inbound message identity (#667): the host keeps
@@ -496,7 +496,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     try:
-        payload = await request.json()
+        payload = admitted_payload if admitted_payload is not None else await request.json()
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
         is_panic = panic_text.strip().lower().startswith("/panic")
         from ouroboros.panic_source import source_evidence
@@ -573,6 +573,8 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 facts = dispatch_facts(inbound, ctx.data_dir)
                 rejoined = facts is None or facts["state"] != "pending"
         metadata: dict[str, Any] = {}
+        if admitted_payload is not None:
+            metadata['_expected_project'] = admitted_payload['expected_project']
         inline, image_mime = "", ""
         if not rejoined:
             try:
@@ -584,7 +586,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
             # Vision gets only bytes proven to be an image, under the type they prove; any
             # other inline bytes travel as the ordinary staged file stored above.
             inline = str(payload.get("image_base64") or "") if image_mime else ""
-            metadata = {**({"chat_attachment_uploads": uploads} if uploads else {}),
+            metadata = {**metadata, **({"chat_attachment_uploads": uploads} if uploads else {}),
                         **({"chat_attachments": refs} if refs else {})}
         if payload.get("reply_to"):  # no reference adds nothing to a plain inject's kwargs
             metadata["reply_to"] = payload["reply_to"]
@@ -1301,6 +1303,7 @@ def create_host_service_app(
 ) -> Starlette:
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
+    from ouroboros.gateway.host_project_chat import project_lookup, project_input
 
     app = Starlette(
         routes=[
@@ -1308,6 +1311,8 @@ def create_host_service_app(
             Route("/tools/schemas", _api_tool_schemas, methods=["GET"]),
             Route("/chat/allocate-internal", _api_allocate_internal, methods=["POST"]),
             Route("/chat/inject", _api_chat_inject, methods=["POST"]),
+            Route("/chat/projects/{project_id}", project_lookup, methods=["GET"]),
+            Route("/chat/project", project_input, methods=["POST"]),
             Route("/chat/operations/{operation_ref:path}", _api_chat_operation, methods=["GET"]),
             Route("/chat/cancel", _api_chat_cancel, methods=["POST"]),
             Route("/chat/decision", _api_chat_decision, methods=["POST"]),
