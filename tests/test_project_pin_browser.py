@@ -213,8 +213,8 @@ def assert_flat_and_unlabelled(page):
 def test_menu_pin_reorders_keyed_rows_without_opening_or_reading_across_reload_and_windows(pins_ui, tmp_path):
     ui, page = pins_ui, pins_ui["page"]
     evidence = producer_evidence_dir(tmp_path, "project-pin", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
-    # No pins: the ordinary list, no boundary; ⋯ offers Pin before Rename and Delete.
-    assert order(page) == ["newer", "older"]
+    # No pins: alphabetical list, no boundary; ⋯ offers Pin before Rename and Delete.
+    assert order(page) == ["older", "newer"]
     assert page.locator('#nav-projects-list [data-pinned], #nav-projects-list [data-after-pins]').count() == 0
     page.evaluate("window.savedKebab = document.querySelector('[data-nav-project-id=older] .nav-project-kebab')")
     row(page, "older").locator('.nav-project-kebab').focus()
@@ -257,7 +257,7 @@ def test_menu_pin_reorders_keyed_rows_without_opening_or_reading_across_reload_a
     expect()(row(second, "older")).not_to_have_attribute("data-pinned", "")
     refresh(page)
     expect()(row(page, "older")).not_to_have_attribute("data-pinned", "")
-    assert order(page) == ["newer", "older"]
+    assert order(page) == ["older", "newer"]
     assert page.locator('#nav-projects-list [data-after-pins]').count() == 0
     assert row(page, "older").locator('.nav-project-row').get_attribute("title") == LONG
     # Rename remains a partial update and does not pin the room again.
@@ -407,9 +407,9 @@ def test_pins_keep_unread_live_rows_menu_anchor_other_windows_and_deleting(pins_
     expect()(menu(page).locator('[data-prm="pin"]')).to_have_text("Unpin")
     page.evaluate("window.savedMenuRow = document.querySelector('[data-nav-project-id=older]')")
     original_anchor, original_popup = anchor.bounding_box(), menu(page).bounding_box()
-    ui["client"].post('/api/projects/older/update', json={"name": "Changed elsewhere", "pinned": False})
+    ui["client"].post('/api/projects/older/update', json={"name": "Zebra elsewhere", "pinned": False})
     refresh(page)
-    expect()(row(page, "older").locator('.nav-row-label')).to_have_text("Changed elsewhere")
+    expect()(row(page, "older").locator('.nav-row-label')).to_have_text("Zebra elsewhere")
     assert order(page) == ["newer", "older"]
     assert page.evaluate("savedMenuRow.isConnected && savedMenuRow === document.querySelector('[data-nav-project-id=older]')")
     expect()(menu(page)).to_be_visible()
@@ -436,7 +436,7 @@ def test_pins_keep_unread_live_rows_menu_anchor_other_windows_and_deleting(pins_
     expect()(row(page, "older").locator('.nav-project-deleting-status')).to_have_text("Deleting…")
     assert row(page, "older").locator('.nav-project-kebab').count() == 0
     title = row(page, "older").locator('.nav-project-row').get_attribute("title")
-    assert title.startswith("Changed elsewhere · Pinned — Deleting…"), title
+    assert title.startswith("Zebra elsewhere · Pinned — Deleting…"), title
 
 
 def test_many_pins_order_within_groups_long_names_and_short_windows(pins_ui, tmp_path):
@@ -451,8 +451,8 @@ def test_many_pins_order_within_groups_long_names_and_short_windows(pins_ui, tmp
     ui["control"]["unread"].update({"p1", "p8"})
     refresh(page)
     expect()(row(page, "p7")).to_have_attribute("data-pinned", "")
-    # Pins lead; unread, then recency orders within each group.
-    expected = ["p1", "p7", "p4", "p8", "newer", "p9", "p6", "p5", "p3", "p2", "p0", "older"]
+    # Pins lead; alphabetical order within each group.
+    expected = ["p1", "p4", "p7", "p0", "p2", "p3", "p5", "p6", "p8", "p9", "older", "newer"]
     assert order(page) == expected
     groups = page.evaluate(GROUPS)
     assert [g["id"] for g in groups] == expected
@@ -467,7 +467,7 @@ def test_many_pins_order_within_groups_long_names_and_short_windows(pins_ui, tmp
     page.locator('#nav-projects-toggle').click()
     expect()(page.locator('#nav-projects-count')).to_have_text("4")  # two rooms, two unread messages each
     collapsed = page.evaluate(GROUPS)
-    assert [g["id"] for g in collapsed] == ["p1", "p7", "p4"]
+    assert [g["id"] for g in collapsed] == ["p1", "p4", "p7"]
     assert_one_boundary(collapsed)
     page.locator('#nav-projects-toggle').click()
     # A short window keeps the boundary in the whole column's scroll, rows compacted only under a fine pointer.
@@ -543,7 +543,7 @@ def test_pin_real_server_updates_other_window_and_survives_reload(direct_server_
             first.screenshot(path=str(evidence / f"real-server-{engine}.png"))
             choose(second, "pin-old", "Unpin")
             expect()(row(first, "pin-old")).not_to_have_attribute("data-pinned", "", timeout=30000)
-            assert order(first) == ["pin-new", "pin-old"]
+            assert order(first) == ["pin-old", "pin-new"]
             assert registry.get_project(root, "pin-old")["pinned"] is False
             assert next(p for p in registry.projects_summary(root) if p["id"] == "pin-new")["visible_revision"] == revision
         finally:

@@ -562,7 +562,7 @@ def test_sidebar_activity_rail_geometry(subscription_ui, width, theme, reduced):
         setup_browser.capture(page, f'sidebar-{theme}-{width}-{reduced}-rail-{suffix}')
 
     def same_rail(reference, current, ids=None):
-        # Rows may legitimately re-order (unread rooms sort first); the column may not move.
+        # Keep the rail column aligned across state updates; the column may not move.
         for key in ids or reference:
             if reference[key]['width'] and current[key]['width']:  # both drawn (a mark at rest has no box)
                 assert horizontal(current[key]) == pytest.approx(horizontal(reference[key]), abs=0.01), key

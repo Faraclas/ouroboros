@@ -2767,7 +2767,7 @@ first says the row's state as its mark and words, then offers Pin or Unpin; pinn
 neither opens nor reads it. Pinned Projects lead the one list, and one `--space-2` of air before the next
 shown row is their only boundary: no caption, glyph, tint, rule or column, so
 nothing reads as one more Project; the row's tooltip and accessible name say
-Pinned. Within each group unread leads, then recency; the column's places follow §5.
+Pinned. Within each group projects stay in alphabetical order (unread marks stay in place without reordering; owner 13.12); the column's places follow §5.
 Logical parents organize ordinary rooms, not work dependencies or inherited authority.
 Recent/pinned selections retain their ancestors; expansion and room opening are separate actions.
 After Unpin, a room outside the recent slice disappears unless needed as an ancestor,

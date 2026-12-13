@@ -1020,7 +1020,7 @@ function renderProjectsNav(projects, projectChatIds, activityIndex = projectActi
     // Every active Project is visible, including a newly-created empty room. Unread
     // is a monotonic revision comparison, never a timestamp race.
     const seenRevision = state.projectSeenRevision || {};
-    const recency = (p) => String(p.last_active_at || p.updated_at || p.created_at || '');
+    const labelOf = (p) => String(p.name || p.id || '');
     const isUnread = (p) => Math.max(0, Number(p.visible_revision) || 0)
         > Math.max(0, Number(seenRevision[p.id]) || 0);
     const rows = all
@@ -1031,8 +1031,8 @@ function renderProjectsNav(projects, projectChatIds, activityIndex = projectActi
         }))
         .sort((a, b) => {
             if ((a.pinned === true) !== (b.pinned === true)) return a.pinned === true ? -1 : 1;
-            if (a._unread !== b._unread) return a._unread ? -1 : 1;  // unread to the top
-            return recency(b).localeCompare(recency(a));
+            const byName = labelOf(a).localeCompare(labelOf(b), undefined, { sensitivity: 'base', numeric: true });
+            return byName || String(a.id).localeCompare(String(b.id));
         });
     for (const row of rows) if (row.lifecycle === 'deleting' && panes.keeps(row.id)) panes.closeOne(row.id);
     if (rows.some(p => p._unread)) refreshSharedProjectSeen();
