@@ -641,6 +641,8 @@ class ModelCatalogItem(TypedDict, total=False):
     availability: Any
     problem: Any
     processing: Any
+    modality: str  # "decisions" on a ``decision_models`` row; absent means chat
+    decision_protocol: str  # decisions only: "openai_decisions" | "systemone" (``decision_models``)
 
 
 class ModelCatalogResponse(TypedDict, total=False):
@@ -649,9 +651,12 @@ class ModelCatalogResponse(TypedDict, total=False):
     20-second bound. A provider that failed is an ``errors`` row and the read is still 200: absent
     models are unknown, not proof of none. ``model_sources`` and ``account_catalogs`` are the
     engine's model-source and per-account catalog objects, passed through; ``partial`` marks an
-    incomplete account view."""
+    incomplete account view. ``items`` are chat models; ``decision_models`` are zero-prose
+    Decisions-API models (``llm_decisions.decide``), kept out of chat pickers; one model serving
+    both (Azure ``gpt-6-luna``) appears in each."""
 
     items: Required[List[ModelCatalogItem]]
+    decision_models: List[ModelCatalogItem]
     errors: Required[List[Dict[str, Any]]]  # {provider_id, error, stage?, duration_ms?, source_id?, code?, ...}
     model_sources: Required[List[Dict[str, Any]]]
     account_catalogs: List[Dict[str, Any]]

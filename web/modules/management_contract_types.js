@@ -542,6 +542,8 @@
  * @property {*=} availability
  * @property {*=} problem
  * @property {*=} processing
+ * @property {string=} modality `decisions` on a `decision_models` row; absent means chat
+ * @property {string=} decision_protocol decisions only: `openai_decisions` or `systemone`
  */
 
 /**
@@ -829,8 +831,10 @@
 /**
  * `GET /api/model-catalog`: with `source_id` (and optionally `credential_profile_id`) one agent
  * account's models only; otherwise every configured provider's, a failed one as an `errors` row.
+ * `items` are chat models; `decision_models` are zero-prose Decisions-API models, kept out of chat pickers.
  * @typedef {Object} ModelCatalogResponse
  * @property {ModelCatalogItem[]} items
+ * @property {ModelCatalogItem[]=} decision_models
  * @property {Object[]} errors
  * @property {Object[]} model_sources
  * @property {Object[]=} account_catalogs

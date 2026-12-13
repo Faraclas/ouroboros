@@ -748,7 +748,7 @@ Connected coding subscriptions use Claudexor. Its API v2 objects (`job`, mainten
 
 ## 14. Models, local model and MCP
 
-**The model catalog.** `GET /api/model-catalog` (`ModelCatalogResponse`) lists selectable models: every configured provider's, or with `source_id` one agent account's. `value` is what a model setting stores. A provider that failed is an `errors` row and the read is still 200: missing models are unknown, not proof of none. `model_sources` and `account_catalogs` are the engine's objects, passed through.
+**The model catalog.** `GET /api/model-catalog` (`ModelCatalogResponse`) lists selectable models: every configured provider's, or with `source_id` one agent account's. `items` are chat models and `value` is what a model setting stores; optional `decision_models` are zero-prose Decisions-API models (`modality`, `decision_protocol`), never chat choices, and a model serving both appears in each. A provider that failed is an `errors` row and the read is still 200: missing models are unknown, not proof of none. `model_sources` and `account_catalogs` are the engine's objects, passed through.
 
 **The local model:**
 - `POST /api/local-model/start` (`LocalModelStartRequest`) answers `{status: "starting"}` after the model is downloaded; the request stays open meanwhile. It is not idempotent. Then poll `GET /api/local-model/status` until `status` is `ready` or `error` (`offline`, `downloading` and `loading` come before).

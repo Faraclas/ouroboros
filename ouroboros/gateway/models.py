@@ -12,13 +12,16 @@ import asyncio
 import logging
 import time
 from typing import Awaitable, Callable
-from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
+from ouroboros.decision_models import (
+    AZURE_DEPLOYMENTS_API_VERSION, azure_foundry_origin as _azure_foundry_origin,
+    foundry_decision_protocol, listed_decision_protocol,
+)
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception
 from ouroboros.observability import redact_projection
@@ -119,21 +122,9 @@ async def _fetch_openrouter_model_catalog(
     return models
 
 
-_AZURE_FOUNDRY_HOST_SUFFIXES = (".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")
-_AZURE_DEPLOYMENTS_API_VERSION = "2023-03-15-preview"
-
-
-def _azure_foundry_origin(base_url: str, *, expected_suffix: str) -> str:
-    parts = urlsplit(str(base_url or "").strip())
-    host = (parts.hostname or "").lower()
-    path = parts.path.rstrip("/").lower()
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
-        return ""
-    if not any(host.endswith(suffix) for suffix in _AZURE_FOUNDRY_HOST_SUFFIXES):
-        return ""
-    if expected_suffix and not path.endswith(expected_suffix):
-        return ""
-    return f"{parts.scheme}://{parts.netloc}"
+def _decision_entry(entry: dict[str, str], protocol: str) -> dict[str, str]:
+    """A Decisions-modality model: listed apart from chat pickers (``decision_models``)."""
+    return {**entry, "modality": "decisions", "decision_protocol": protocol}
 
 
 def _is_anthropic_foundry_deployment(item: dict) -> bool:
@@ -148,7 +139,7 @@ async def _fetch_azure_foundry_deployments(
 ) -> list[dict] | None:
     headers = {"api-key": api_key} if str(api_key or "").strip() else None
     response = await client.get(
-        f"{origin}/openai/deployments?api-version={_AZURE_DEPLOYMENTS_API_VERSION}",
+        f"{origin}/openai/deployments?api-version={AZURE_DEPLOYMENTS_API_VERSION}",
         headers=headers,
     )
     if getattr(response, "status_code", 200) == 404:
@@ -204,6 +195,10 @@ async def _fetch_openai_compatible_model_catalog(
                     continue
                 dep_id = str(item.get("id") or "").strip()
                 base_model = str(item.get("model") or dep_id).strip()
+                entry = _build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id)
+                protocol = foundry_decision_protocol(base_model)
+                if protocol:
+                    models.append(_decision_entry(entry, protocol))
                 meta = meta_by_id.get(base_model) or meta_by_id.get(dep_id) or {}
                 caps = meta.get("capabilities")
                 if isinstance(caps, dict):
@@ -213,7 +208,7 @@ async def _fetch_openai_compatible_model_catalog(
                     continue
                 if meta:
                     matched_rows.append({**meta, "id": dep_id})
-                models.append(_build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id))
+                models.append(entry)
             if record_image_input and matched_rows:
                 from ouroboros.vision_routing import record_catalog_image_input
 
@@ -227,10 +222,7 @@ async def _fetch_openai_compatible_model_catalog(
     base_headers = copilot_compatible_headers(api_root, api_key)
     headers = ({**base_headers, "Authorization": f"Bearer {api_key}"} if str(api_key or "").strip()
                else (base_headers or None))
-    response = await client.get(
-        f"{api_root}/models",
-        headers=headers,
-    )
+    response = await client.get(f"{api_root}/models", headers=headers)
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
@@ -247,21 +239,21 @@ async def _fetch_openai_compatible_model_catalog(
         model_id = str(item.get("id", "") or "").strip()
         if not model_id:
             continue
+        entry = _build_model_catalog_entry(provider_id, provider_label, model_id,
+                                           str(item.get("name", "") or "").strip() or model_id)
+        caps = item.get("capabilities")
         if is_copilot:
-            caps = item.get("capabilities")
+            protocol = listed_decision_protocol(item)
+            if protocol:  # a row may serve both wires: its chat side still faces the chat predicate
+                models.append(_decision_entry(entry, protocol))
             if isinstance(caps, dict) and str(caps.get("type") or "").strip().lower() == "embeddings":
                 continue
             endpoints = item.get("supported_endpoints")
             if isinstance(endpoints, list) and endpoints and not ({"/chat/completions", "/responses"} & set(endpoints)):
                 continue
-        models.append(
-            _build_model_catalog_entry(
-                provider_id,
-                provider_label,
-                model_id,
-                str(item.get("name", "") or "").strip() or model_id,
-            )
-        )
+        elif isinstance(caps, dict) and caps.get("chat_completion") is False:  # e.g. Azure base rows on fallback
+            continue
+        models.append(entry)
     return models
 
 
@@ -608,6 +600,8 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
                 for provider_id, loader in specs
             ])
 
+    decision_models: list[dict] = []
+    seen_decisions: set[str] = set()
     for provider_id, provider_items, error, stage, duration_ms in results:
         if error:
             errors.append({
@@ -619,15 +613,19 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
             continue
         for item in provider_items:
             value = str(item.get("value", "") or "")
-            if not value or value in seen_values:
+            decisions = item.get("modality") == "decisions"
+            seen = seen_decisions if decisions else seen_values
+            if not value or value in seen:
                 continue
-            seen_values.add(value)
-            items.append(item)
+            seen.add(value)
+            (decision_models if decisions else items).append(item)
 
-    items.sort(key=lambda item: (item.get("provider", "").lower(), item.get("name", "").lower()))
+    for listed in (items, decision_models):
+        listed.sort(key=lambda item: (item.get("provider", "").lower(), item.get("name", "").lower()))
     return JSONResponse({
         **subscription,
         "items": items,
+        "decision_models": decision_models,
         "errors": errors,
     })
 
@@ -726,7 +724,8 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             models = await _fetch_openai_compatible_model_catalog(
                 client, "openai-compatible", "OpenAI-compatible", api_key, base_url
             )
-        model_ids = [parse_model_route(m["value"]).model for m in models if m.get("value")]
+        model_ids = [parse_model_route(m["value"]).model for m in models
+                     if m.get("value") and m.get("modality") != "decisions"]
         return JSONResponse({"models": model_ids})
     except httpx.HTTPStatusError as e:
         return JSONResponse({"error": f"HTTP {e.response.status_code}"}, status_code=502)
@@ -820,7 +819,8 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
                 if kind == "anthropic" and getattr(exc.response, "status_code", None) == 404:
                     return f"{source_id}::{parse_model_route(str(DIRECT_PROVIDER_DEFAULTS['anthropic']['main'])).model.strip()}"
                 raise
-        chat_items = [item for item in items if not _is_likely_non_chat_probe_model(str(item.get("id") or ""))]
+        chat_items = [item for item in items if item.get("modality") != "decisions"
+                      and not _is_likely_non_chat_probe_model(str(item.get("id") or ""))]
         if chat_items:
             return str(chat_items[0].get("value") or "").strip()
         return _CATALOG_AUTH_ONLY if _catalog_read_verifies_auth(source_id, settings) else _CATALOG_NO_CHAT_MODEL

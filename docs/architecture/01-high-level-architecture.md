@@ -203,6 +203,7 @@ ouroboros/ — agent core and shared runtime (§6)
   reasoning_artifacts.py — sealed-vs-portable reasoning-artifact classification, fail-closed; `SIGNED_PORTABLE` is a decaying external fact, extended only by a fresh cross-provider replay probe (inventory: docs/DEVELOPMENT.md)
   llm_observability.py — public call projections and private full SDK responses before normalization (§6)
   llm_probe.py — oversized-context probe and Provider Test transport; no retry, fallback or learning
+  llm_decisions.py, decision_models.py — `decide()`: one accounted, non-raising Decisions-API call (choice/predicate/score, no prose) over the OpenAI Decisions and Microsoft System-One wires; the protocol comes from provider metadata, never the route name
   merge_receipts.py — task-owned PR merge intent, GitHub readback, durable receipt (§6)
   upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
   mcp_client.py — identity, token masking, `mcp_<server>__<tool>` names, launch admission, credential origin guard (§6 MCP)

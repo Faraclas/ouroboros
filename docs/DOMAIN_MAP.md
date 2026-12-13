@@ -9,7 +9,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | domain | name | modules | proposed |
 |---|---|---:|---:|
 | D01 | Agent core & main loop | 56 | 0 |
-| D02 | LLM client, routing & providers | 50 | 0 |
+| D02 | LLM client, routing & providers | 52 | 0 |
 | D03 | Context assembly, fit & compaction | 28 | 0 |
 | D04 | Tool execution: registry, access & typed results | 25 | 0 |
 | D05 | Tool surfaces: files, code, shell, media, external | 47 | 0 |
@@ -28,7 +28,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | D18 | Launcher, packaging, platform & shared substrate | 37 | 0 |
 | D19 | Frozen contracts (ABI) | 12 | 0 |
 | D20 | Presence | 20 | 0 |
-| **total** | | **960** | **0** |
+| **total** | | **962** | **0** |
 
 ## Dependency direction matrix (strict, pinned)
 
@@ -268,6 +268,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/copilot_responses.py`
 - `ouroboros/copilot_responses_stream.py`
 - `ouroboros/credential_refusal.py`
+- `ouroboros/decision_models.py`
 - `ouroboros/fallback_cooldown.py`
 - `ouroboros/gateways/image_api.py`
 - `ouroboros/image_preparation.py`
@@ -276,6 +277,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/llm_attempt.py`
 - `ouroboros/llm_capability_policy.py`
 - `ouroboros/llm_claudexor.py`
+- `ouroboros/llm_decisions.py`
 - `ouroboros/llm_fallback.py`
 - `ouroboros/llm_gigachat.py`
 - `ouroboros/llm_local.py`

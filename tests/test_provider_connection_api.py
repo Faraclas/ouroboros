@@ -348,10 +348,15 @@ def test_azure_foundry_deployment_discovery_splits_by_protocol_and_filters_non_c
     openai_items = asyncio.run(specs["openai-compatible@azure-openai"](_Client()))
     anthropic_items = asyncio.run(specs["anthropic@azure-anthropic"](_Client()))
 
-    assert [item["value"] for item in openai_items] == [
+    assert [item["value"] for item in openai_items if item.get("modality") != "decisions"] == [
         "openai-compatible@azure-openai::gpt-6.2-sol",
         "openai-compatible@azure-openai::gpt-6.2-astra-2",
         "openai-compatible@azure-openai::gpt-6-luna",
+    ]
+    # Decisions-API deployments stay discoverable with their modality and wire protocol.
+    assert [(item["value"], item["decision_protocol"]) for item in openai_items if item.get("modality") == "decisions"] == [
+        ("openai-compatible@azure-openai::gpt-6-luna", "openai_decisions"),
+        ("openai-compatible@azure-openai::decision-1-1", "systemone"),
     ]
     assert [item["value"] for item in anthropic_items] == [
         "anthropic@azure-anthropic::claude-opus-5-5",
@@ -405,7 +410,8 @@ def test_azure_foundry_discovery_fallback_and_auth_errors():
             seen_404.append(url)
             if "/openai/deployments" in url:
                 return _Resp(404, {})
-            return _Resp(200, {"data": [{"id": "fallback-model"}]})
+            return _Resp(200, {"data": [{"id": "fallback-model"}, {"id": "Microsoft-Decision-1.1",
+                                                                  "capabilities": {"chat_completion": False}}]})
 
     fallback_items = asyncio.run(models_api._fetch_openai_compatible_model_catalog(
         _FallbackClient(), "openai-compatible", "OpenAI Compatible", "k", "https://my.openai.azure.com/openai/v1",

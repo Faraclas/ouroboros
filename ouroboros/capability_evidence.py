@@ -1237,6 +1237,10 @@ def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, driv
             basis = "raw"
         if real <= 0 or estimate <= 0:
             return
+        # A Decisions body (llm_decisions.decide, source "decide") is no chat prompt, so it
+        # teaches no chat density; its reservation and settled usage stay in the ledger.
+        if getattr(request, "source", "") == "decide":
+            return
         from ouroboros.provider_models import normalize_model_identity
 
         physical = request.physical_context

@@ -127,7 +127,7 @@ Files routes: `gateway/files.py::file_browser_routes()` (envelopes/parity: §11)
 | POST | `/api/desktop/autostart` | host-OS state, `owner_audit`, no settings mirror |
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
-| GET | `/api/model-catalog` | |
+| GET | `/api/model-catalog` | chat `items`; Decisions-API models apart in `decision_models` |
 | POST | `/api/openai-compatible/models` | |
 | POST | `/api/providers/test` | |
 | POST | `/api/tasks` | |
