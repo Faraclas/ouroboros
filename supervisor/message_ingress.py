@@ -374,14 +374,22 @@ def accepted_chat_message(drive_root, chat_id: int, client_message_id: str) -> O
     return None if found is None else dict(found.row)
 
 
-def rejoin_or_refuse(row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None) -> None:
+def rejoin_or_refuse(row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None,
+                     transport: Optional[dict] = None) -> None:
     """A redelivered frame may rejoin the accepted row only as the same message of the same source
-    (text, ordered attachment content and the Reply it points at)."""
+    (text, ordered attachment content, the Reply it points at, and project destination/incarnation)."""
     if row.get("source") != source:
         raise ValueError("client_message_id is already bound to another source")
     if (not same_message(row, logged, refs)
             or (row.get("reply_to") or {}).get("address", "") != (reply or {}).get("address", "")):
         raise ValueError("client_message_id was already used for a different message")
+    prior_t = row.get("transport") if isinstance(row.get("transport"), dict) else {}
+    next_t = transport if isinstance(transport, dict) else {}
+    if prior_t.get("project_incarnation") or next_t.get("project_incarnation"):
+        keys = ("skill", "provider", "account_id", "parent_id", "conversation_id",
+                "project_id", "project_incarnation")
+        if any(prior_t.get(key) != next_t.get(key) for key in keys):
+            raise ValueError("client_message_id was already used for a different project destination or incarnation")
 
 
 def hand_over(root: Path, chat_id: int, message_id: str, name: Optional[str]) -> bool:
@@ -444,7 +452,7 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
             hand_over(root, chat_id, message_id, name)
         else:
             # The row an earlier delivery landed (or the race lost by a hair): rejoin it, or take its owed dispatch.
-            rejoin_or_refuse(row, source, logged, refs, reply)
+            rejoin_or_refuse(row, source, logged, refs, reply, message.get("transport"))
             saved_answer = late_answer_ref(row.get("late_answer"))
             if saved_answer:
                 message["task_metadata"] = {**(message.get("task_metadata") or {}), "late_answer": saved_answer}

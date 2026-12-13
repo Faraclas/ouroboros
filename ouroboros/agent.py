@@ -1074,6 +1074,11 @@ class OuroborosAgent:
                 if isinstance(task.get("metadata"), dict)
                 else {}
             )
+            self._current_project_admission = (
+                dict(task["_project_admission"])
+                if isinstance(task.get("_project_admission"), dict)
+                else None
+            )
             self._accepting_owner_messages = inline_execution(task)
 
     def _release_turn(self) -> None:
@@ -1083,6 +1088,7 @@ class OuroborosAgent:
             self._busy = False
             self._current_task_id = None
             self._current_task_metadata = {}
+            self._current_project_admission = None
             self._current_task_text = ""
         while not self._incoming_messages.empty():
             try:
