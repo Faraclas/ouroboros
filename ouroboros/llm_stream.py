@@ -521,7 +521,9 @@ class AnthropicAccumulator(_Accumulator):
             block = self.blocks[index]
             if kind == "content_block_stop":
                 self.open_blocks.remove(index)
-                if index in self.inputs:
+                # A zero-argument call streams only empty fragments: its input stays what
+                # content_block_start carried ({}), and the terminal verdict judges that.
+                if self.inputs.get(index):
                     try:
                         block["input"] = json.loads(self.inputs[index])
                     except ValueError:

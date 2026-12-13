@@ -754,11 +754,13 @@ def test_default_timeout_and_no_proxy_phases(isolated, monkeypatch, asynchronous
     assert seen[-1]["timeout"].as_dict() == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
-def native_events():
+def native_events(*, tool_fragments=('{"q":', '"yes"}'), only_tool=False):
     blocks = [{"type": "thinking", "thinking": "reasoning", "signature": "private-signature"},
               {"type": "redacted_thinking", "data": "private-redacted"},
               {"type": "text", "text": "read this", "citations": [{"type": "char_location", "cited_text": "source"}]},
-              {"type": "tool_use", "id": "native-tool", "name": "lookup", "input": {"q": "yes"}}]
+              {"type": "tool_use", "id": "native-tool", "name": "lookup",
+               "input": json.loads("".join(tool_fragments) or "{}")}]
+    blocks = blocks[-1:] if only_tool else blocks
     body = {"id": "msg-test", "type": "message", "role": "assistant", "model": "vendor/test-stream", "content": [],
             "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 1, "cache_read_input_tokens": 10}}
     events = [("message_start", {"type": "message_start", "message": body})]
@@ -771,7 +773,7 @@ def native_events():
                       {"type": "signature_delta", "signature": "private-"}, {"type": "signature_delta", "signature": "signature"}]
         elif block["type"] == "tool_use":
             start["input"] = {}
-            deltas = [{"type": "input_json_delta", "partial_json": '{"q":'}, {"type": "input_json_delta", "partial_json": '"yes"}'}]
+            deltas = [{"type": "input_json_delta", "partial_json": fragment} for fragment in tool_fragments]
         elif block["type"] == "text":
             start.update(text="", citations=[])
             deltas = [{"type": "text_delta", "text": "read "}, {"type": "text_delta", "text": "this"},
@@ -847,6 +849,66 @@ def test_native_unusable_body_after_message_stop_is_rejected_and_settled(isolate
     assert rows(isolated)[-1]["state"] == "settled"
     verdict = classify_llm_exception(caught.value)
     assert (verdict.kind, verdict.retry_same_request) == ("provider_error", False)
+
+
+@pytest.mark.parametrize("only_tool", [True, False])
+@pytest.mark.parametrize("fragments", [("",), ("", ""), ()])
+def test_native_zero_argument_tool_use_keeps_the_block_start_input(isolated, monkeypatch, only_tool, fragments):
+    """A zero-argument call streams ``content_block_start`` with ``"input": {}`` and then only empty
+    ``input_json_delta`` fragments (recorded from claude-fable-5-2 on Azure Foundry, alone and after
+    thinking/text blocks). Nothing was sent to parse, so the input stays the start's object: the
+    reply is the one the non-stream path builds from the same body, with no anomaly noted."""
+    import requests
+    events, expected = native_events(tool_fragments=fragments, only_tool=only_tool)
+    assert expected["content"][-1]["input"] == {}
+    monkeypatch.setattr(requests, "post", lambda *a, **k: WireResponse(sse(*events, done=False)))
+    client = LLMClient()
+    msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", stream=True)
+    json_msg, json_usage = client._normalize_anthropic_response(expected, target("anthropic"),
+                                                             prompt_cache_ttl=usage.get("prompt_cache_ttl"))
+    receipt = usage.pop("stream_receipt")
+    usage.pop("request_wire", None)
+    assert msg == json_msg and usage == json_usage
+    assert msg["tool_calls"][0]["function"] == {"name": "lookup", "arguments": "{}"}
+    assert receipt["anomalies"]["count"] == 0 and rows(isolated)[-1]["state"] == "settled"
+
+
+_NO_INPUT = object()
+
+
+@pytest.mark.parametrize("start_input,fragments", [
+    ({}, ("{broken",)),        # text arrived and is not JSON
+    ({}, ("", "{broken")),
+    ({}, (" ",)),              # whitespace is text, not an absent input
+    ({}, ("[]",)),             # JSON, but not an object
+    (_NO_INPUT, ("",)),        # nothing to keep: the start carried no input
+    (_NO_INPUT, ()),
+    ("", ("",)),               # the start's input is not an object
+])
+def test_native_tool_input_that_is_not_an_object_is_still_rejected(isolated, monkeypatch, start_input, fragments):
+    """Keeping the start's input for an empty fragment stream forgives nothing else: malformed or
+    non-object input text, and a block whose start carried no object input, are still rejected once."""
+    import requests
+    events, _expected = native_events(tool_fragments=("",))
+    wire = []
+    for kind, body in events:
+        if kind == "content_block_delta" and body["delta"]["type"] == "input_json_delta":
+            continue
+        wire.append((kind, body))
+        if kind == "content_block_start" and body["content_block"]["type"] == "tool_use":
+            if start_input is _NO_INPUT:
+                del body["content_block"]["input"]
+            else:
+                body["content_block"]["input"] = start_input
+            wire.extend(("content_block_delta", {"type": "content_block_delta", "index": body["index"],
+                                                 "delta": {"type": "input_json_delta", "partial_json": fragment}})
+                        for fragment in fragments)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: WireResponse(sse(*wire, done=False)))
+    with pytest.raises(RejectedProviderStream) as caught:
+        LLMClient()._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", stream=True)
+    assert "tool block lacks id, name or an object input" in str(caught.value)
+    assert rows(isolated)[-1]["state"] == "settled"
+    assert classify_llm_exception(caught.value).kind == "provider_error"
 
 
 def test_native_rejection_without_message_delta_keeps_money_unknown(isolated, monkeypatch):

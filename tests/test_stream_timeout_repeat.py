@@ -236,6 +236,8 @@ def test_roles_ids_usage_keepalives_and_empty_starts_are_not_model_output(wire_e
 @pytest.mark.parametrize("events_,expected", [
     ([{"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}], False),
     ([{"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}}}], False),
+    ([{"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}}},
+      {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}}], False),
     ([{"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
       {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}], True),
     ([{"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}}},
