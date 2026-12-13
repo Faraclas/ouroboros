@@ -269,3 +269,249 @@ def test_discover_provider_test_model_skips_non_chat_models(monkeypatch):
 
     monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", fake_compatible)
     assert models_api._discover_provider_test_model("openai-compatible@azure-oaic", settings) == "openai-compatible@azure-oaic::gpt-5.2"
+
+
+def test_azure_foundry_deployment_discovery_splits_by_protocol_and_filters_non_chat(monkeypatch):
+    deployments_payload = {
+        "data": [
+            {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "status": "succeeded"},
+            {"id": "gpt-6.2-astra-2", "model": "gpt-6.2-astra", "status": "succeeded"},
+            {"id": "gpt-6-luna", "model": "gpt-6-luna", "status": "succeeded"},
+            {"id": "decision-1-1", "model": "Microsoft-Decision-1.1", "status": "succeeded"},
+            {"id": "claude-opus-5-5", "model": "claude-opus-5-5", "status": "succeeded"},
+            {"id": "claude-haiku-5-5", "model": "claude-haiku-5-5", "status": "succeeded"},
+            {"id": "pending-deploy", "model": "gpt-6.2-sol", "status": "running"},
+        ]
+    }
+    models_payload = {
+        "data": [
+            {"id": "gpt-6.2-sol", "capabilities": {"chat_completion": True}},
+            {"id": "gpt-6.2-astra", "capabilities": {"chat_completion": True}},
+            {"id": "gpt-6-luna", "capabilities": {"chat_completion": True}},
+            {"id": "Microsoft-Decision-1.1", "capabilities": {"chat_completion": False}},
+            {"id": "unprovisioned-base-model", "capabilities": {"chat_completion": True}},
+            {"id": "claude-opus-5-5", "capabilities": {"chat_completion": True}},
+        ]
+    }
+    recorded_image_calls = []
+
+    def fake_record_image(provider, base_url, rows, *, source, api_key=""):
+        recorded_image_calls.append((provider, base_url, [r["id"] for r in rows], source))
+
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input", fake_record_image)
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+
+                req = httpx.Request("GET", "https://example.test")
+                raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=req, response=self)
+
+        def json(self):
+            return self._payload
+
+    seen = []
+
+    class _Client:
+        async def get(self, url, headers=None):
+            seen.append((url, headers))
+            if "/openai/deployments" in url:
+                return _Resp(200, deployments_payload)
+            if "/openai/v1/models" in url:
+                return _Resp(200, models_payload)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    settings = {
+        CONNECTIONS_KEY: [
+            {
+                "kind": "openai-compatible",
+                "name": "azure-openai",
+                "label": "azure-openai",
+                "base_url": "https://elias-foundry.openai.azure.com/openai/v1",
+                "api_key": "az-openai-key",
+            },
+            {
+                "kind": "anthropic",
+                "name": "azure-anthropic",
+                "label": "azure-anthropic",
+                "base_url": "https://elias-foundry.services.ai.azure.com/anthropic/v1",
+                "api_key": "az-anthropic-key",
+            },
+        ]
+    }
+    specs = dict(models_api._provider_specs(settings, record_image_input=True))
+    openai_items = asyncio.run(specs["openai-compatible@azure-openai"](_Client()))
+    anthropic_items = asyncio.run(specs["anthropic@azure-anthropic"](_Client()))
+
+    assert [item["value"] for item in openai_items] == [
+        "openai-compatible@azure-openai::gpt-6.2-sol",
+        "openai-compatible@azure-openai::gpt-6.2-astra-2",
+        "openai-compatible@azure-openai::gpt-6-luna",
+    ]
+    assert [item["value"] for item in anthropic_items] == [
+        "anthropic@azure-anthropic::claude-opus-5-5",
+        "anthropic@azure-anthropic::claude-haiku-5-5",
+    ]
+    assert ("https://elias-foundry.openai.azure.com/openai/deployments?api-version=2023-03-15-preview",
+            {"api-key": "az-openai-key"}) in seen
+    assert ("https://elias-foundry.services.ai.azure.com/openai/deployments?api-version=2023-03-15-preview",
+            {"api-key": "az-anthropic-key"}) in seen
+    assert recorded_image_calls == [
+        ("openai-compatible", "https://elias-foundry.openai.azure.com/openai/v1",
+         ["gpt-6.2-sol", "gpt-6.2-astra-2", "gpt-6-luna"], "the OpenAI Compatible /models catalog"),
+    ]
+
+
+def test_azure_foundry_discovery_fallback_and_auth_errors():
+    import httpx
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                req = httpx.Request("GET", "https://example.test")
+                raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=req, response=self)
+
+        def json(self):
+            return self._payload
+
+    # Missing /openai/v1 path does not falsely use /openai/deployments.
+    seen_missing_suffix = []
+
+    class _MissingSuffixClient:
+        async def get(self, url, headers=None):
+            seen_missing_suffix.append(url)
+            return _Resp(404, {})
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(models_api._fetch_openai_compatible_model_catalog(
+            _MissingSuffixClient(), "openai-compatible", "OpenAI Compatible", "k", "https://my.openai.azure.com/",
+        ))
+    assert seen_missing_suffix == ["https://my.openai.azure.com/models"]
+
+    # 404 on /openai/deployments falls back to /openai/v1/models; 401 raises immediately.
+    seen_404 = []
+
+    class _FallbackClient:
+        async def get(self, url, headers=None):
+            seen_404.append(url)
+            if "/openai/deployments" in url:
+                return _Resp(404, {})
+            return _Resp(200, {"data": [{"id": "fallback-model"}]})
+
+    fallback_items = asyncio.run(models_api._fetch_openai_compatible_model_catalog(
+        _FallbackClient(), "openai-compatible", "OpenAI Compatible", "k", "https://my.openai.azure.com/openai/v1",
+    ))
+    assert [i["id"] for i in fallback_items] == ["fallback-model"]
+    assert seen_404 == [
+        "https://my.openai.azure.com/openai/deployments?api-version=2023-03-15-preview",
+        "https://my.openai.azure.com/openai/v1/models",
+    ]
+
+    class _AuthFailClient:
+        async def get(self, url, headers=None):
+            return _Resp(401, {})
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        asyncio.run(models_api._fetch_anthropic_model_catalog(
+            _AuthFailClient(), "bad-key", base_url="https://my.services.ai.azure.com/anthropic/v1",
+        ))
+    assert exc_info.value.response.status_code == 401
+
+
+def test_provider_test_custom_endpoint_uses_live_catalog_and_allows_auth_only(monkeypatch):
+    import httpx
+
+    probes = []
+
+    def fake_probe(self, model, *, settings, timeout=20.0):
+        probes.append(model)
+        return {"ok": True, "status_code": 200, "exception_type": ""}
+
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness", fake_probe)
+
+    # 1. Custom Anthropic endpoint without an assigned role discovers from its catalog instead of claude-sonnet-4-6.
+    settings_anthropic = {
+        CONNECTIONS_KEY: [{
+            "kind": "anthropic",
+            "name": "azure-anthropic",
+            "base_url": "https://elias-foundry.services.ai.azure.com/anthropic/v1",
+            "api_key": "az-key",
+        }],
+    }
+
+    async def fake_anthropic_catalog(_client, _api_key, **_kwargs):
+        return [models_api._build_model_catalog_entry("anthropic", "Anthropic", "claude-haiku-5-5", "claude-haiku-5-5")]
+
+    monkeypatch.setattr(models_api, "_fetch_anthropic_model_catalog", fake_anthropic_catalog)
+    monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(settings_anthropic))
+    assert _provider_test({"provider_id": "anthropic", "connection": "azure-anthropic"}) == (200, {"ok": True})
+    assert probes == ["anthropic@azure-anthropic::claude-haiku-5-5"]
+
+    # 2. Custom OpenAI-compatible endpoint with 200 OK catalog and 0 chat models passes auth-only without probing.
+    probes.clear()
+    settings_empty = {
+        CONNECTIONS_KEY: [{
+            "kind": "openai-compatible",
+            "name": "azure-openai",
+            "base_url": "https://elias-foundry.openai.azure.com/openai/v1",
+            "api_key": "az-key",
+        }],
+    }
+
+    async def fake_empty_catalog(_client, _pid, _label, _key, _url, **_kwargs):
+        return []
+
+    monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", fake_empty_catalog)
+    monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(settings_empty))
+    assert _provider_test({"provider_id": "openai-compatible", "connection": "azure-openai"}) == (200, {"ok": True})
+    assert probes == []
+
+    # 3. 401 on catalog discovery surfaces as Invalid key.
+    async def fake_401_catalog(_client, _pid, _label, _key, _url, **_kwargs):
+        req = httpx.Request("GET", "https://elias-foundry.openai.azure.com/openai/deployments")
+        resp = httpx.Response(401, request=req)
+        raise httpx.HTTPStatusError("Unauthorized", request=req, response=resp)
+
+    monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", fake_401_catalog)
+    assert _provider_test({"provider_id": "openai-compatible", "connection": "azure-openai"}) == (
+        200, {"ok": False, "error": "Invalid key"},
+    )
+
+    # 4. Generic non-Azure OpenAI-compatible with api_key and empty catalog does not falsely certify the key.
+    settings_generic = {
+        CONNECTIONS_KEY: [{
+            "kind": "openai-compatible",
+            "name": "generic-proxy",
+            "base_url": "https://proxy.example/v1",
+            "api_key": "wrong-key",
+        }],
+    }
+    monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", fake_empty_catalog)
+    monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(settings_generic))
+    assert _provider_test({"provider_id": "openai-compatible", "connection": "generic-proxy"}) == (
+        200, {"ok": False, "error": "Model unavailable"},
+    )
+
+    # 5. Custom Anthropic proxy returning 404 on /models falls back to probing the maintained default Claude model.
+    probes.clear()
+
+    async def fake_anthropic_404(_client, _api_key, **_kwargs):
+        req = httpx.Request("GET", "https://proxy.example/anthropic/v1/models")
+        resp = httpx.Response(404, request=req)
+        raise httpx.HTTPStatusError("Not Found", request=req, response=resp)
+
+    monkeypatch.setattr(models_api, "_fetch_anthropic_model_catalog", fake_anthropic_404)
+    monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(settings_anthropic))
+    assert _provider_test({"provider_id": "anthropic", "connection": "azure-anthropic"}) == (200, {"ok": True})
+    expected_default = models_api.parse_model_route(str(models_api.DIRECT_PROVIDER_DEFAULTS["anthropic"]["main"])).model.strip()
+    assert probes == [f"anthropic@azure-anthropic::{expected_default}"]
+

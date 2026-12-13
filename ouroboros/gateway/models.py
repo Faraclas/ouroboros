@@ -12,6 +12,7 @@ import asyncio
 import logging
 import time
 from typing import Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import Request
@@ -118,6 +119,66 @@ async def _fetch_openrouter_model_catalog(
     return models
 
 
+_AZURE_FOUNDRY_HOST_SUFFIXES = (".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")
+_AZURE_DEPLOYMENTS_API_VERSION = "2023-03-15-preview"
+
+
+def _azure_foundry_origin(base_url: str, *, expected_suffix: str) -> str:
+    parts = urlsplit(str(base_url or "").strip())
+    host = (parts.hostname or "").lower()
+    path = parts.path.rstrip("/").lower()
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        return ""
+    if not any(host.endswith(suffix) for suffix in _AZURE_FOUNDRY_HOST_SUFFIXES):
+        return ""
+    if expected_suffix and not path.endswith(expected_suffix):
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _is_anthropic_foundry_deployment(item: dict) -> bool:
+    model_name = str(item.get("model") or item.get("id") or "").strip().lower()
+    return model_name.startswith("claude") or "anthropic" in model_name
+
+
+async def _fetch_azure_foundry_deployments(
+    client: httpx.AsyncClient,
+    origin: str,
+    api_key: str,
+) -> list[dict] | None:
+    headers = {"api-key": api_key} if str(api_key or "").strip() else None
+    response = await client.get(
+        f"{origin}/openai/deployments?api-version={_AZURE_DEPLOYMENTS_API_VERSION}",
+        headers=headers,
+    )
+    if getattr(response, "status_code", 200) == 404:
+        return None
+    response.raise_for_status()
+    raw = (response.json() or {}).get("data", []) or []
+    return [
+        item for item in raw
+        if isinstance(item, dict)
+        and str(item.get("id") or "").strip()
+        and str(item.get("status") or "succeeded").strip().lower() == "succeeded"
+    ]
+
+
+async def _fetch_azure_foundry_model_meta(
+    client: httpx.AsyncClient,
+    origin: str,
+    api_key: str,
+) -> dict[str, dict]:
+    headers = {"api-key": api_key} if str(api_key or "").strip() else None
+    try:
+        response = await client.get(f"{origin}/openai/v1/models", headers=headers)
+        if getattr(response, "status_code", 200) != 200:
+            return {}
+        raw = (response.json() or {}).get("data", []) or []
+        return {str(item.get("id") or "").strip(): item for item in raw if isinstance(item, dict) and item.get("id")}
+    except Exception:
+        return {}
+
+
 async def _fetch_openai_compatible_model_catalog(
     client: httpx.AsyncClient,
     provider_id: str,
@@ -130,6 +191,37 @@ async def _fetch_openai_compatible_model_catalog(
     api_root = str(base_url or "").rstrip("/")
     if not api_root:
         return []
+
+    origin = _azure_foundry_origin(api_root, expected_suffix="/openai/v1") if provider_id == "openai-compatible" else ""
+    if origin:
+        deployments = await _fetch_azure_foundry_deployments(client, origin, api_key)
+        if deployments is not None:
+            meta_by_id = await _fetch_azure_foundry_model_meta(client, origin, api_key)
+            models: list[dict[str, str]] = []
+            matched_rows: list[dict] = []
+            for item in deployments:
+                if _is_anthropic_foundry_deployment(item):
+                    continue
+                dep_id = str(item.get("id") or "").strip()
+                base_model = str(item.get("model") or dep_id).strip()
+                meta = meta_by_id.get(base_model) or meta_by_id.get(dep_id) or {}
+                caps = meta.get("capabilities")
+                if isinstance(caps, dict):
+                    if caps.get("chat_completion") is False or caps.get("embeddings") is True:
+                        continue
+                elif _is_likely_non_chat_probe_model(base_model) or "decision" in base_model.lower():
+                    continue
+                if meta:
+                    matched_rows.append({**meta, "id": dep_id})
+                models.append(_build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id))
+            if record_image_input and matched_rows:
+                from ouroboros.vision_routing import record_catalog_image_input
+
+                await asyncio.to_thread(
+                    record_catalog_image_input, provider_id, api_root, matched_rows,
+                    source=f"the {provider_label} /models catalog", api_key=api_key,
+                )
+            return models
 
     from ouroboros.net_transport import copilot_compatible_headers
     base_headers = copilot_compatible_headers(api_root, api_key)
@@ -149,7 +241,7 @@ async def _fetch_openai_compatible_model_catalog(
         await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, raw_models,
                                 source=f"the {provider_label} /models catalog", api_key=api_key if headers else "")
 
-    models: list[dict[str, str]] = []
+    models = []
     is_copilot = "githubcopilot.com" in api_root.lower()
     for item in raw_models:
         model_id = str(item.get("id", "") or "").strip()
@@ -181,6 +273,17 @@ async def _fetch_anthropic_model_catalog(
     record_image_input: bool = False,
 ) -> list[dict[str, str]]:
     api_root = resolve_anthropic_base_url(base_url)
+    origin = _azure_foundry_origin(api_root, expected_suffix="/anthropic/v1")
+    if origin:
+        deployments = await _fetch_azure_foundry_deployments(client, origin, api_key)
+        if deployments is not None:
+            models = [
+                _build_model_catalog_entry("anthropic", "Anthropic", str(item["id"]).strip(), str(item["id"]).strip())
+                for item in deployments
+                if _is_anthropic_foundry_deployment(item)
+            ]
+            return models
+
     response = await client.get(
         f"{api_root}/models",
         headers={
@@ -637,18 +740,34 @@ _PROVIDER_TEST_KNOWN_IDS: frozenset[str] = frozenset({
 })
 
 
+def _uses_custom_catalog_endpoint(provider_id: str, settings: dict, connection: str = "") -> bool:
+    if provider_id == "openai-compatible":
+        return True
+    if provider_id != "anthropic":
+        return False
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+
+    try:
+        target = resolve_target(f"{connection_id(provider_id, connection)}::catalog", settings)
+    except ConnectionUnavailable:
+        return False
+    return str(target.get("base_url") or "").rstrip("/") != ANTHROPIC_BASE_URL
+
+
 def _provider_test_model(provider_id: str, settings: dict, connection: str = "") -> str:
     """One deterministic runtime/default model of the kind, without catalog I/O, spelled
     on the connection under test (``connection`` '' = the built-in one). A route on that
-    connection wins; a fixed provider serves the same ids on every key, while another
-    compatible connection is another server with its own models (catalog discovery)."""
+    connection wins; a fixed provider serves the same ids on every key, while a custom
+    endpoint (compatible or custom-base Anthropic) discovers models from its own catalog."""
     routes = [route for key in ACTIVE_MODEL_SETTING_KEYS
               for route in map(parse_model_route, str(settings.get(key, "") or "").split(","))
               if route.kind == provider_id and route.valid and route.model.strip()]
     own = [route for route in routes if route.connection == connection]
-    shared = [] if provider_id == "openai-compatible" else routes
+    custom_endpoint = _uses_custom_catalog_endpoint(provider_id, settings, connection)
+    shared = [] if custom_endpoint else routes
     native = next((route.model.strip() for route in own or shared), "")
-    if not native:
+    if not native and not custom_endpoint:
         default = (OPENROUTER_DEFAULTS if provider_id == "openrouter" else DIRECT_PROVIDER_DEFAULTS.get(provider_id) or {})
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
     if not native or (provider_id == "openrouter" and not connection):
@@ -656,16 +775,7 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     return f"{connection_id(provider_id, connection)}::{native}"
 
 
-_NON_CHAT_PROBE_TOKENS = (
-    "dall-e",
-    "gpt-image",
-    "tts",
-    "whisper",
-    "embedding",
-    "rerank",
-    "moderation",
-    "sora",
-)
+_NON_CHAT_PROBE_TOKENS = ("dall-e", "gpt-image", "tts", "whisper", "embedding", "rerank", "moderation", "sora")
 
 
 def _is_likely_non_chat_probe_model(model_id: str) -> bool:
@@ -673,9 +783,30 @@ def _is_likely_non_chat_probe_model(model_id: str) -> bool:
     return any(token in lowered for token in _NON_CHAT_PROBE_TOKENS)
 
 
+_CATALOG_AUTH_ONLY = "\x00catalog_auth_only"
+_CATALOG_NO_CHAT_MODEL = "\x00catalog_no_chat_model"
+
+
+def _catalog_read_verifies_auth(source_id: str, settings: dict) -> bool:
+    route = parse_model_route(f"{source_id}::")
+    if route.kind == "anthropic":
+        return True
+    if route.kind != "openai-compatible":
+        return False
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    try:
+        target = resolve_target(f"{source_id}::catalog", settings)
+    except ConnectionUnavailable:
+        return False
+    return bool(_azure_foundry_origin(str(target.get("base_url") or ""), expected_suffix="/openai/v1")
+                or not str(target.get("api_key") or "").strip())
+
+
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
-    """Catalog discovery for the sole kind without a maintained default (a compatible connection)."""
-    if parse_model_route(f"{source_id}::").kind != "openai-compatible":
+    """Catalog discovery for custom endpoints; falls back on 404 for custom Anthropic proxies."""
+    kind = parse_model_route(f"{source_id}::").kind
+    if kind not in {"openai-compatible", "anthropic"}:
         return ""
 
     async def load_first() -> str:
@@ -683,14 +814,16 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
         if loader is None:
             return ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC), **verify_kwargs()) as client:
-            items = await loader(client)
-        if not items:
-            return ""
-        chosen = next(
-            (item for item in items if not _is_likely_non_chat_probe_model(str(item.get("id") or ""))),
-            items[0],
-        )
-        return str(chosen.get("value") or "").strip()
+            try:
+                items = await loader(client)
+            except httpx.HTTPStatusError as exc:
+                if kind == "anthropic" and getattr(exc.response, "status_code", None) == 404:
+                    return f"{source_id}::{parse_model_route(str(DIRECT_PROVIDER_DEFAULTS['anthropic']['main'])).model.strip()}"
+                raise
+        chat_items = [item for item in items if not _is_likely_non_chat_probe_model(str(item.get("id") or ""))]
+        if chat_items:
+            return str(chat_items[0].get("value") or "").strip()
+        return _CATALOG_AUTH_ONLY if _catalog_read_verifies_auth(source_id, settings) else _CATALOG_NO_CHAT_MODEL
 
     return asyncio.run(load_first())
 
@@ -720,19 +853,18 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
         model = _provider_test_model(provider_id, settings, connection)
         if not model:
             model = _discover_provider_test_model(connection_id(provider_id, connection), settings)
-        if not model:
-            result = {
-                "ok": False,
-                "error": "Provider is not configured",
-                "status_code": None,
-                "exception_type": "ProviderNotConfigured",
-            }
+        if model == _CATALOG_AUTH_ONLY:
+            model, result = "", {"ok": True, "status_code": 200, "exception_type": ""}
+        elif model == _CATALOG_NO_CHAT_MODEL:
+            model, result = "", {"ok": False, "error": "Model unavailable", "status_code": 404, "exception_type": "ModelUnavailable"}
+        elif not model:
+            result = {"ok": False, "error": "Provider is not configured", "status_code": None, "exception_type": "ProviderNotConfigured"}
         else:
             result = LLMClient().probe_provider_readiness(model, settings=settings)
     except Exception as exc:
         result = controlled_probe_error(exc)
     duration_ms = int((time.perf_counter() - started) * 1000)
-    _provider_test_log(provider_id, model, result, duration_ms)
+    _provider_test_log(provider_id, model or ("(catalog-auth)" if result.get("ok") else ""), result, duration_ms)
     public = {"ok": bool(result.get("ok"))}
     if not public["ok"]:
         public["error"] = str(result.get("error") or "Model request failed")
