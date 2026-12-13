@@ -31,7 +31,7 @@ A client and the core must share one browser origin, served from the root path. 
 | `/` and `/static` | the interface | the main page and its assets |
 
 The contract publishes these as `core_paths` and `interface_paths`. A reverse proxy that puts a separately hosted interface in front of a core sends the core prefixes to the core and everything else to the interface host. It must:
-- pass WebSocket upgrades on `/ws`;
+- pass WebSocket upgrades on `/ws` and `/api/extensions/{skill}/ws/*` with the browser's `Host` header preserved unchanged (`validate_ws_origin` rejects `Origin != Host` hostname or effective port, or `Origin: null`, with close `1008` / HTTP `403` before `accept()`; non-browser clients omitting `Origin` remain allowed, and Ouroboros intentionally keeps no extra-origin allowlist);
 - keep request bodies and server-sent event streams unbuffered;
 - never answer a core path with the interface's index page.
 
@@ -98,9 +98,11 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 
 ## 3. Authentication
 
-**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests and cores without a password are not gated. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
+**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests (including `ssh -L` forwards targeting the core's own loopback) and cores without a password are not gated; under container port-forwarding (e.g. rootless Podman `pasta` or Docker bridge), forwarded traffic often arrives over the container's virtual tap/bridge IP rather than `127.0.0.1` and is seen as non-loopback and gated when a password is set. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
 - **Same-machine proxy:** it must send `X-Forwarded-For`. Otherwise every remote visitor looks like loopback and passes without a password. Have the proxy overwrite the header with the real peer address, rather than trusting a visitor's claim to be loopback.
 - **Proxy on another machine:** it must be named in `FORWARDED_ALLOW_IPS` for TLS to be recognised.
+
+**Transport encryption.** The core serves plain HTTP and WebSocket with no built-in TLS. Never send `OUROBOROS_NETWORK_PASSWORD`, `X-Ouroboros-Password`, `Authorization` (`Bearer`/`Basic`) or session cookies over an unencrypted LAN or internet hop; use a TLS reverse proxy, an SSH tunnel (`ssh -L`) or an encrypted VPN (such as Tailscale).
 
 **Proving identity.** Use one of:
 - the session cookie set by `/auth/login`;
@@ -117,13 +119,13 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 
 **A custom login page** submits JSON to the same `POST /auth/login`, displays its 401 error in its own UI and navigates using the successful response's sanitized `next`. No HTML placeholders or private bootstrap are required. HTML form POST keeps the builtin behavior: a wrong password returns the builtin form with 401, a correct one redirects with 303. Use JSON to retain custom error presentation. `GET /auth/login?builtin=1` always opens the builtin form while the gate is active.
 
-**The session.** It is an HttpOnly, SameSite=Lax cookie named `ouroboros_auth`. It is `Secure` when the core sees TLS. It lasts 30 days, and a core that loses its key file signs everyone out.
+**The session.** It is an HttpOnly, SameSite=Lax cookie named `ouroboros_auth`. It is `Secure` only when the core sees TLS (`https`/`wss`, including via `X-Forwarded-Proto` from a proxy in `FORWARDED_ALLOW_IPS`; plain HTTP over a LAN or direct VPN leaves `Secure` unset). It lasts 30 days, and a core that loses its key file signs everyone out.
 
 **When a session expires:**
 - **Requests:** they start answering 401. Run the same login steps.
 - **Failed changes:** never resend a change that failed before or during sign-in. Read the current state again and let the person decide.
 
-**The WebSocket.** An unauthenticated `/ws` is refused before the connection is accepted (HTTP 403 during the handshake). Browsers report it as close code 1006, never a custom code. Recognise sign-in problems through an HTTP probe, not through WebSocket close codes.
+**The WebSocket.** Both an unauthenticated `/ws` or `/api/extensions/{skill}/ws/*` upgrade under `NetworkAuthGate` and a cross-origin handshake (`Origin != Host` or `Origin: null`) are refused before accept (`HTTP 403` on the wire during the handshake; ASGI closes before accept with `4401` and `1008` respectively). Browsers report rejected handshakes as close code `1006`, never a custom code. Recognise sign-in problems through an HTTP probe, not through WebSocket close codes. (The separate internal Host Service `/events` socket authenticates by skill token before accept.)
 
 **Signing out.** `GET` or `POST /auth/logout` revokes that authentication context's widget file leases, deletes the cookie and answers `303` to `next`. This adds no global session-revocation store. Login/logout answer 404 when the gate is inactive; those names never serve selected files. Other `/auth/` paths serve the optional public bundle even without the gate: missing files answer 404, unsupported methods 405. With no bundle those paths answer 404.
 

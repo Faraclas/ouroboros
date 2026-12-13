@@ -146,8 +146,14 @@ and data stay; packages that lived only in the old venv do not.
 **Exposure.** Both images bind `0.0.0.0` and set no `OUROBOROS_NETWORK_PASSWORD`:
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
-`127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own.
+`127.0.0.1` (`-p 127.0.0.1:8765:8765`); set the password before publishing
+further, or keep the port unpublished. Packaging adds no stronger boundary of
+its own. Under rootless Podman (`pasta`) or Docker port forwarding, keep the
+in-container bind at `0.0.0.0`: host loopback traffic often enters the container
+over its virtual tap/bridge address rather than `127.0.0.1`, so binding
+`OUROBOROS_SERVER_HOST=127.0.0.1` inside the container drops forwarded host
+connections, and setting `OUROBOROS_NETWORK_PASSWORD` will gate that forwarded
+traffic because the container sees a non-loopback peer IP.
 
 **Managed body.** `docker build --target managed --build-context
 ouroboros-seed=<dir> .` takes a released seed, the `repo.bundle` and
@@ -250,10 +256,28 @@ An interface hosted elsewhere must share one browser origin with the core:
 cross-origin access and mounting under a sub-path are not supported. A reverse
 proxy sends the core's prefixes (`core_paths` in `GET /api/contract`: `/api`,
 `/auth`, `/onboarding`, `/ws`) to the core and everything else to the interface
-host, passes WebSocket upgrades, keeps request bodies and event streams
-unbuffered and never answers a core path with the interface's page. Client rules
-are in [`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md); a verified Caddy setup with
-its coverage limits is in [`examples/separate_ui/`](examples/separate_ui/).
+host, passes WebSocket upgrades, preserves the browser's `Host` header
+unchanged (for example `proxy_set_header Host $host;` in nginx; Caddy
+preserves `Host` by default), keeps request bodies and event streams unbuffered
+and never answers a core path with the interface's page. Client, WebSocket
+`Origin == Host`, and password-gate rules live in
+[`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md); a verified Caddy setup with its
+coverage limits is in [`examples/separate_ui/`](examples/separate_ui/).
+
+Operator recipes for remote access (`OUROBOROS_NETWORK_PASSWORD` — see
+[`CLIENT_CONTRACT.md` §3](CLIENT_CONTRACT.md#3-authentication) for the
+plain-HTTP/WS and `Secure` cookie rules):
+
+- **SSH local port-forwarding (`ssh -L`):** targeting the core's own loopback
+  (`ssh -L 8765:127.0.0.1:8765 <host>`) encrypts the hop and reaches the core
+  from loopback (`Origin == Host` matches and the password gate is bypassed).
+  Forwarding via a jump host to a non-loopback address leaves the final hop
+  unencrypted and gated.
+- **Encrypted VPN (e.g. Tailscale):** direct access over the VPN interface
+  encrypts the hop and arrives from a non-loopback VPN address; if you front it
+  with a TLS reverse proxy, preserve `Host` and send `X-Forwarded-For` plus
+  `X-Forwarded-Proto: https` (listing off-box proxies in
+  `FORWARDED_ALLOW_IPS`).
 
 The password gate asks only non-loopback clients, and behind a proxy the client
 is what the proxy says. uvicorn takes `X-Forwarded-For` and `X-Forwarded-Proto`
@@ -269,10 +293,12 @@ the last `X-Forwarded-For` entry that is not such a proxy:
   the core treats the proxy itself as the client and does not see TLS, so the
   session cookie is not marked `Secure`.
 - Widget file-lease controls (`/api/widgets/asset-leases`) accept the page by
-  the browser's `Sec-Fetch-Site: same-origin`, so the proxy may rewrite `Host`
-  or terminate TLS. A browser that sends no Fetch Metadata is accepted only when
-  its `Origin` equals the scheme and host the core sees: pass `Host` through,
-  plus `X-Forwarded-Proto` from a proxy in `FORWARDED_ALLOW_IPS`.
+  the browser's `Sec-Fetch-Site: same-origin` (so that endpoint alone does not
+  require `Host` passthrough when Fetch Metadata is present; WebSocket
+  upgrades still require `Host` unchanged). A browser that sends no Fetch
+  Metadata is accepted only when its `Origin` equals the scheme and host the
+  core sees: pass `Host` through, plus `X-Forwarded-Proto` from a proxy in
+  `FORWARDED_ALLOW_IPS`.
 - Visitors who are not loopback need `OUROBOROS_FILE_BROWSER_DEFAULT` for Files;
   without it the path-addressed `/api/files/*` operations refuse them.
 
