@@ -545,11 +545,13 @@ async def _api_chat_inject(request: Request, *, admitted_payload: dict | None = 
         correlated = {"operation_ref": operation_ref(chat_id, client_message_id)} if client_message_id else {}
         rejoined = False
         if client_message_id:
-            rows = await asyncio.to_thread(_chat_rows, ctx, chat_id)
-            inbound = _inbound_row(rows, client_message_id)
+            from supervisor.message_ingress import accepted_chat_message, rejoin_or_refuse
+
+            try:
+                inbound = await run_sync_to_completion(accepted_chat_message, ctx.data_dir, chat_id, client_message_id)
+            except ValueError as exc:
+                return _json_error(str(exc), 409)
             if inbound is not None:
-                if str(inbound.get("source") or "") != f"skill:{skill_name}":
-                    return _json_error("client_message_id is already bound to another source", 409)
                 try:  # the same message means the same words AND the same ordered attachment content
                     incoming, inline_image = await run_sync_to_completion(_inject_identity, ctx, skill_name, payload)
                 except ValueError as exc:
@@ -557,9 +559,16 @@ async def _api_chat_inject(request: Request, *, admitted_payload: dict | None = 
                 # Reuse the accepted byte-proven kinds; same_message still checks every incoming digest/name.
                 logged = text.strip() or image_caption.strip() or chat_uploads.attachment_placeholder(
                     inline_image, {"chat_attachments": inbound.get("attachments"), "chat_attachment_uploads": incoming})
-                if (not chat_uploads.same_message(inbound, logged, incoming)
-                        or (inbound.get("reply_to") or {}).get("address", "") != payload.get("reply_to", "")):
-                    return _json_error("client_message_id was already used for a different message", 409)
+                reply_addr = payload.get("reply_to", "")
+                try:
+                    rejoin_or_refuse(
+                        inbound, f"skill:{skill_name}", logged, incoming,
+                        {"address": reply_addr} if reply_addr else None,
+                        payload.get("transport") if isinstance(payload.get("transport"), dict) else None,
+                    )
+                except ValueError as exc:
+                    return _json_error(str(exc), 409)
+                rows = await asyncio.to_thread(_chat_rows, ctx, chat_id)
                 state = _operation_state(ctx, rows, inbound)
                 if state["status"] in SETTLED_STATUSES:
                     return JSONResponse({
@@ -978,16 +987,6 @@ def _chat_rows(ctx: HostServiceContext, chat_id: int) -> list:
     return [row.row for row in reversed(found)]
 
 
-def _inbound_row(rows: list, client_message_id: str) -> Optional[Dict[str, Any]]:
-    return next(
-        (
-            row for row in rows
-            if str(row.get("direction") or "") == "in"
-            and str(row.get("client_message_id") or "") == client_message_id
-        ),
-        None,
-    )
-
 
 def _operation_state(ctx: HostServiceContext, rows: list, inbound: Dict[str, Any]) -> Dict[str, Any]:
     """Join the existing records into one typed view of an accepted message.
@@ -1099,10 +1098,12 @@ def _owned_operation_state(
     ctx: HostServiceContext, skill_name: str, chat_id: int, client_message_id: str,
 ) -> Optional[Dict[str, Any]]:
     """The operation view, or None unless THIS skill injected the message."""
-    rows = _chat_rows(ctx, chat_id)
-    inbound = _inbound_row(rows, client_message_id)
+    from supervisor.message_ingress import accepted_chat_message
+
+    inbound = accepted_chat_message(ctx.data_dir, chat_id, client_message_id)
     if inbound is None or str(inbound.get("source") or "") != f"skill:{skill_name}":
         return None
+    rows = _chat_rows(ctx, chat_id)
     return _operation_state(ctx, rows, inbound)
 
 

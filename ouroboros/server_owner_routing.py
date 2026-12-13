@@ -183,6 +183,10 @@ def _route_project_chat_to_running_task(
                 direct_lock.release()
                 direct_lock_held = False
                 return ""
+            if not task_obj:
+                admission = getattr(direct_agent, "_current_project_admission", None)
+                if isinstance(admission, dict):
+                    task_obj = {**candidate, "_project_admission": admission}
         task_drive = pathlib.Path(ctx.DRIVE_ROOT) if direct_lock_held else _task_drive_for_task(task_obj, tid)
         msg_id = f"{client_message_id}:{tid}" if client_message_id else None
         staged_manifest: list = []

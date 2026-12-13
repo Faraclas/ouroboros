@@ -19,6 +19,10 @@ class ProjectChatUnavailable(RuntimeError):
     """The host could not establish a routing or output fact; this is not denial."""
 
 
+class ProjectPermissionError(ValueError):
+    """Parent Place or owner-confirmation check failed."""
+
+
 def _parent_place(root, *, skill, provider, account_id, parent_id):
     from ouroboros.places import resolve_place
 
@@ -47,9 +51,14 @@ def admit_project_input(root, skill, body):
     from ouroboros.places import is_owner_account
     expected = {'project_id', 'incarnation', 'provider', 'account_id', 'parent_id',
                 'conversation_id', 'actor', 'source_event_id', 'text'}
-    if not isinstance(body, dict) or set(body) != expected:
+    allowed = expected | {'attachments'}
+    if not isinstance(body, dict) or not expected.issubset(body) or (set(body) - allowed):
         raise ValueError('Expected project, incarnation and exact provider event facts')
-    if any(not isinstance(body[key], str) or not body[key] for key in expected - {'actor'}):
+    has_attachments = isinstance(body.get('attachments'), list) and len(body['attachments']) > 0
+    if 'attachments' in body and not isinstance(body['attachments'], list):
+        raise ValueError('attachments must be a list')
+    required_nonempty = expected - {'actor', 'text'} if has_attachments else expected - {'actor'}
+    if not isinstance(body['text'], str) or any(not isinstance(body[key], str) or not body[key] for key in required_nonempty):
         raise ValueError('Provider event fields must be nonempty strings')
     actor = body['actor']
     if (not isinstance(actor, dict) or actor.get('authenticated') is not True
@@ -58,7 +67,7 @@ def admit_project_input(root, skill, body):
     place = _parent_place(root, skill=skill, provider=body['provider'],
         account_id=body['account_id'], parent_id=body['parent_id'])
     if place is None or place.state != 'active' or not is_owner_account(place, actor['id'], body['account_id']):
-        raise ValueError('Parent Place must be Active and this actor owner-confirmed')
+        raise ProjectPermissionError('Parent Place must be Active and this actor owner-confirmed')
     project = project_view(root, body['project_id'])
     if project['lifecycle'] != 'active' or project['routing_incarnation'] != body['incarnation']:
         raise ValueError('Project is closed or its incarnation changed')
@@ -69,7 +78,8 @@ def admit_project_input(root, skill, body):
         client_message_id=f"{body['provider']}:{body['account_id']}:{body['source_event_id']}",
         transport={'skill': skill, 'provider': body['provider'], 'account_id': body['account_id'],
                    'conversation_id': body['conversation_id'], 'parent_id': body['parent_id'],
-                   'project_id': project['id'], 'project_incarnation': project['routing_incarnation']})
+                   'project_id': project['id'], 'project_incarnation': project['routing_incarnation']},
+        **({'attachments': body['attachments']} if has_attachments else {}))
 
 
 def project_output(root, project_id, query, *, skill):
@@ -108,6 +118,7 @@ def project_output(root, project_id, query, *, skill):
         origin = origins[address]
         transport = origin.get('transport') or {}
         if (origin.get('direction') == 'in' and origin.get('chat_id') == project['chat_id']
+                and origin.get('source') == f'skill:{skill}'
                 and transport.get('skill') == skill and transport.get('project_id') == project_id
                 and all(transport.get(key) == query.get(key) for key in ('provider', 'account_id', 'parent_id', 'conversation_id'))
                 and transport.get('project_incarnation') == query.get('incarnation')):
@@ -121,13 +132,16 @@ async def project_lookup(request):
     try:
         skill, token = await host._authenticated(ctx, request.headers.get('x-skill-token', ''), 'inject_chat')
         await host._bounded_host_read(ctx, lambda: ctx.require_permission(skill, token, 'presence'))
+        project_id = request.path_params['project_id']
+        if not ctx.rate_limiter.allow(f'{skill}:project_lookup:{project_id}'):
+            return JSONResponse({'ok': False, 'error': 'rate limit exceeded'}, status_code=429)
         if request.query_params.get('output') == '1':
             def read_output():
                 query = request.query_params
                 place = _parent_place(ctx.data_dir, skill=skill, provider=query.get('provider', ''),
                     account_id=query.get('account_id', ''), parent_id=query.get('parent_id', ''))
                 if place is None or place.state != 'active':
-                    raise ValueError('Parent Place must be Active for output reading')
+                    raise ProjectPermissionError('Parent Place must be Active for output reading')
                 return project_output(ctx.data_dir, request.path_params['project_id'], query, skill=skill)
             body = await host._bounded_host_read(ctx, read_output)
             return JSONResponse(body)
@@ -135,8 +149,10 @@ async def project_lookup(request):
         return JSONResponse({'project': body})
     except (ProjectChatUnavailable, StoreError) as error:
         return JSONResponse({'ok': False, 'error': str(error)}, status_code=503)
-    except (ValueError, host.HostServiceAuthError) as error:
+    except (ProjectPermissionError, host.HostServiceAuthError) as error:
         return JSONResponse({'ok': False, 'error': str(error)}, status_code=403)
+    except ValueError as error:
+        return JSONResponse({'ok': False, 'error': str(error)}, status_code=400)
 
 
 async def project_input(request):
@@ -149,6 +165,8 @@ async def project_input(request):
         payload = await host._bounded_host_read(ctx, lambda: admit_project_input(ctx.data_dir, skill, raw))
     except (ProjectChatUnavailable, StoreError) as error:
         return JSONResponse({'ok': False, 'error': str(error)}, status_code=503)
-    except (ValueError, host.HostServiceAuthError) as error:
+    except (ProjectPermissionError, host.HostServiceAuthError) as error:
         return JSONResponse({'ok': False, 'error': str(error)}, status_code=403)
+    except ValueError as error:
+        return JSONResponse({'ok': False, 'error': str(error)}, status_code=400)
     return await host._api_chat_inject(request, admitted_payload=payload)

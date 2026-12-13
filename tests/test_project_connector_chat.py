@@ -203,6 +203,18 @@ def test_output_uses_real_reply_producer_not_mutable_chat_binding(scenario, monk
     query['incarnation'] = project['routing_incarnation']
     page = project_output(root, 'alpha', query, skill='bridge')
     assert [row['text'] for row in page['outputs']] == ['answer original Discord turn']
+    # A matching transport.skill with a different host-authenticated source must be excluded.
+    _seed_token(root, skill='other-skill', token='other-token', permissions=['inject_chat'], manifest_permissions=['inject_chat'])
+    with TestClient(create_host_service_app(root, bridge_getter=lambda: FakeBridge())) as client:
+        inj = client.post('/chat/inject', headers={'x-skill-token': 'other-token'}, json={
+            'chat_id': project['chat_id'], 'text': 'forged', 'client_message_id': 'forged-1', 'transport': address,
+        })
+        assert inj.status_code == 202, inj.text
+    forged_rows = dialogue_store.probe_rows(root, 'chat', [('chat_id', project['chat_id'])], limit=10)
+    forged_in = next(e.row for e in forged_rows if e.row.get('client_message_id') == 'forged-1')
+    message_bus.send_with_budget(project['chat_id'], 'forged reply', task_id='turn-b',
+        progress_meta={'origin_message_ref': {'chat_id': project['chat_id'], 'client_message_id': 'forged-1', 'ts': forged_in['ts'], 'text_sha256': hashlib.sha256(forged_in['text'].encode()).hexdigest()}, '_is_direct_chat': True}, require_write=True)
+    assert [row['text'] for row in project_output(root, 'alpha', query, skill='bridge')['outputs']] == ['answer original Discord turn']
     assert project_output(root, 'alpha', query | {'conversation_id':'999'}, skill='bridge')['outputs'] == []
     assert project_output(root, 'alpha', query | {'incarnation':'old'}, skill='bridge')['outputs'] == []
     assert project_output(root, 'alpha', query, skill='other-skill')['outputs'] == []
@@ -255,3 +267,68 @@ def test_incarnation_marker_survives_host_ingress_and_refuses_reopen(scenario, m
                         lambda _bridge, _host, **entry: receipts.append(entry))
     server_owner_routing._route_owner_message(bridge, host, bridge.messages[0])
     assert [entry['status'] for entry in receipts] == ['project_unavailable']
+
+
+def test_direct_turn_steering_with_expected_project(scenario, monkeypatch):
+    import threading
+    from ouroboros import server_owner_routing
+    from ouroboros.agent import OuroborosAgent
+    from supervisor import workers
+    from tests.test_project_routing_v664 import _ctx
+
+    root, project, _, _ = scenario
+    basis = registry.project_admission_view(root, 'alpha', frozen=True)
+    agent = OuroborosAgent.__new__(OuroborosAgent)
+    agent._owner_message_admission_lock = threading.Lock()
+    agent._incoming_messages = __import__('queue').Queue()
+    agent._bind_turn({
+        'id': 'direct-1', 'chat_id': project['chat_id'], 'type': 'task',
+        'text': 'first', '_is_direct_chat': True, '_project_admission': basis,
+    })
+    monkeypatch.setattr(workers, 'get_direct_chat_agent', lambda tid: agent if tid == 'direct-1' else None)
+    monkeypatch.setattr(server_owner_routing, 'addressable_roots', lambda _ctx: type('Snap', (), {
+        'rows': lambda self, cid: [{'task_id': 'direct-1', 'direct_chat': True, 'room_reader': True, 'chat_id': project['chat_id']}]
+        if cid == project['chat_id'] else []
+    })())
+    delivered = []
+    monkeypatch.setattr('ouroboros.owner_mailbox.write_owner_message',
+                        lambda _drive, msg, tid, **_kw: delivered.append((tid, msg)) or True)
+    monkeypatch.setattr(server_owner_routing, '_record_routing_receipt', lambda *a, **kw: None)
+    host = _ctx(root)
+    res = server_owner_routing._route_project_chat_to_running_task(
+        host, project['chat_id'], 'second message',
+        task_metadata={'_expected_project': {'id': 'alpha', 'incarnation': project['routing_incarnation']}},
+    )
+    assert res == 'direct-1' and delivered == [('direct-1', 'second message')]
+    mismatch = server_owner_routing._route_project_chat_to_running_task(
+        host, project['chat_id'], 'stale message',
+        task_metadata={'_expected_project': {'id': 'alpha', 'incarnation': 'old-incarnation'}},
+    )
+    assert mismatch == ''
+    agent._release_turn()
+    assert agent._current_project_admission is None
+
+
+def test_attachments_and_reopen_retry_fence(scenario):
+    root, project, _, body = scenario
+    _seed_token(root, skill='bridge', token='test-token', permissions=['inject_chat', 'presence'],
+                manifest_permissions=['inject_chat', 'presence'])
+    bridge = FakeBridge()
+    app = create_host_service_app(root, bridge_getter=lambda: bridge)
+    state_dir = app.state.host_service_context.skills_state_dir / 'bridge'
+    state_dir.mkdir(parents=True, exist_ok=True)
+    img = state_dir / 'shot.png'
+    img.write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde')
+    headers = {'x-skill-token': 'test-token'}
+    with TestClient(app) as client:
+        att_body = body | {'source_event_id': 'att-1', 'text': '', 'attachments': [{'path': str(img), 'name': 'shot.png'}]}
+        resp = client.post('/chat/project', headers=headers, json=att_body)
+        assert resp.status_code == 202, resp.text
+        assert len(bridge.messages[-1]['task_metadata']['chat_attachments']) == 1
+        from ouroboros.project_management import reopen_project
+        registry.begin_project_deletion(root, 'alpha')
+        registry.complete_project_deletion(root, 'alpha')
+        reopened = reopen_project(root, 'alpha')
+        conflict = client.post('/chat/project', headers=headers, json=att_body | {'incarnation': reopened['routing_incarnation']})
+        assert conflict.status_code == 409
+
