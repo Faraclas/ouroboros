@@ -303,6 +303,7 @@ Tests: `test_image_capability_contract.py` (unknown images), `test_model_name_in
 |---|---|---|---|
 | `copilot_responses.py` | SYSTEM bare explicit boundary, no duration | Nov6 task2525aa8a Sol/high16 HTTP calls; SDK3.42 permits3 boundaries | Rejection can cost one marker-free retry per call; no retention/speed guarantee |
 | `copilot_responses.py` | Distinct `max` for gpt-6.1-sol | `api.business.githubcopilot.com/models`, 2026-11-04 task69a7ca11 (catalog, not applied effort) | May surface rejection or use existing value repair |
+| `copilot_responses.py` | Azure `/openai/v1` GPT-5.3+/6 → `/responses` (provider default `store`) | 2026-12-13 probes (`gpt-6.2-{astra-2,astra,sol}`, `gpt-6-luna`) | 404/405/501 falls back to Chat; custom names learn |
 | `copilot_native_custody.py` | Business Sol/high opaque/phase replay | Nov4 task2df086c5 three-send HTTP fixture; Microsoft `responsesApi.ts@3712bd7d` | False trust400s; excess stripping loses continuity |
 | `llm_openai_compatible.py::_project_copilot_system_strings` | Business Chat SYSTEM string; block markers omitted | Nov8 a368 list61/UNAVAILABLE vs a58 Opus7803/Sonnet7796/exact recall; locked Microsoft prompt-tsx9b5a | Re-probe before widening: cache positions vs instruction access; billing/incidence unknown |
 | `llm_openai_compatible.py::_copilot_block_choice` | Copilot business HTTPS Chat uses unindexed content blocks | HTTP probe 2026-11-03; sources/digests in `test_copilot_choice_blocks.py`. Re-probe before widening | Changed dialect: ambiguity rejects without resend; other hosts keep standard choices |
@@ -334,26 +335,19 @@ through Main's transports; PR jobs stay secretless, malformed arguments and inva
 schemas stay red, and no prose parser, provider hop or unbounded retry is added to make
 the contract green (ARCHITECTURE §8 "CI topology").
 
-Adding or changing a provider updates one coherent route contract: credential and
-readiness detection with exact model-id migration; Main/Light/Fallback and
-factory review-pool defaults that never overwrite explicit owner choices; canonical
-tool/reasoning/image/cache intent at `llm.py`, with wire projection and exact-route
-recovery in the small transport leaves; nullable pricing and truthful capability
-omissions; review and scope routing with sourced context-window evidence for send
-sizing; direct-provider and single-provider regression tests; and the route's real
-streamed wire recorded (redacted) into `tests/fixtures/llm_wire/` and replayed, because
-a handmade fixture proves no dialect.
+Provider changes update one route contract: credentials/readiness + exact id migration;
+Main/Light/Fallback/review-pool defaults that never overwrite owner choices; canonical
+intent at `llm.py` with wire projection/recovery in transport leaves; nullable pricing/capability
+omissions; review/scope routing + sourced window evidence; single-provider regression tests;
+and redacted streamed wire fixtures in `tests/fixtures/llm_wire/`.
 
-Local-only installs keep their local route; an unauthored slot is proposed blank,
-explicit owner values stay. Scope runs in every context-size mode; window
-evidence governs send sizing, not review authority. Reading coverage is diagnostic
-under BIBLE P3: missing observations do not discard a received verdict or remove a
-responding reviewer from quorum. Current model ids and defaults belong in code and
-config, not here: a new active consumer reads
-`provider_models.ACTIVE_MODEL_SETTING_KEYS`; `LEGACY_MODEL_SETTING_KEYS` is migration
-only, and `OUROBOROS_MODEL_HEAVY` with its paired `USE_LOCAL_HEAVY` only seeds a
-configured API actor while the canonical list is absent, never an active slot,
-readiness signal, test probe or fallback.
+Local-only installs keep their local route; unauthored slots propose blank, explicit
+owner values stay. Scope runs in every context mode; window evidence sizes sends, not
+review authority. Coverage is diagnostic (BIBLE P3), never discarding verdicts/quorum.
+Current model ids and defaults belong in code and config, not here: active consumers read
+`provider_models.ACTIVE_MODEL_SETTING_KEYS`; `LEGACY_MODEL_SETTING_KEYS` is migration-only,
+and `OUROBOROS_MODEL_HEAVY`/`USE_LOCAL_HEAVY` only seed an absent actor list, never an
+active slot, readiness signal, test probe or fallback.
 
 Provider facts that bind routing: the `-pro` suffix is an OpenRouter routing slug, not
 an OpenAI model id, so a direct OpenAI Chat slot uses the plain Sol id; direct OpenAI

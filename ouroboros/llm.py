@@ -239,7 +239,10 @@ class LLMClient(
                 # system proxy lookup without every caller remembering a flag.
                 no_proxy = no_proxy or in_worker_process()
                 target = {**self._resolve_remote_target(model), "processing_preference": processing_preference}
-                temperature = resolve_temperature(target, temperature, default_temperature)
+                explicit_temp = temperature
+                temperature = resolve_temperature(target, explicit_temp, default_temperature)
+                if explicit_temp is None and default_temperature is not None and temperature is not None:
+                    target["_temperature_from_hint"] = True
                 message, usage = self._chat_remote(
                     target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                     no_proxy=no_proxy,
@@ -320,7 +323,10 @@ class LLMClient(
             result[1]["ledger_attempt_ids"] = list(attempt_ids)
             return result
         target = {**self._resolve_remote_target(model), "processing_preference": processing_preference}
-        temperature = resolve_temperature(target, temperature, default_temperature)
+        explicit_temp = temperature
+        temperature = resolve_temperature(target, explicit_temp, default_temperature)
+        if explicit_temp is None and default_temperature is not None and temperature is not None:
+            target["_temperature_from_hint"] = True
         carried_turn_state = turn_state_for_route(model_turn_state, target.get("provider"))
         if target.get("provider") == "claudexor":
             from ouroboros.llm_claudexor import chat_claudexor_async

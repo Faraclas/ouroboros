@@ -108,6 +108,7 @@ _SECRET_QUERY_NAMES = frozenset({
     "credentials",
 })
 _TOOL_CHOICE_UNSET = object()
+_RESPONSES_ROUTES_CACHE: Dict[str, Tuple[Optional[int], Dict[str, str], frozenset[str]]] = {}
 
 
 def canonical_json(value: Any) -> str:
@@ -994,6 +995,16 @@ def _commit_wire_compatibility_at(
             result[fingerprint] = tuple(
                 _wire_action_dict(record.action) for record in fresh
             )
+        raw_routes = data.get("responses_routes")
+        if isinstance(raw_routes, dict):
+            pruned = {
+                str(k): dict(v) for k, v in raw_routes.items()
+                if isinstance(v, dict) and _age_seconds(v.get("observed_at")) < REQUEST_WIRE_TTL_SEC
+            }
+            if pruned:
+                data["responses_routes"] = pruned
+            else:
+                data.pop("responses_routes", None)
         return data
 
     try:
@@ -1018,3 +1029,122 @@ def _commit_wire_compatibility_at(
 def commit_wire_compatibility(receipt: "WireCompatibilityReceipt") -> WireStoreCommitResult:
     """Commit terminal success evidence to the one canonical host store."""
     return _commit_wire_compatibility_at(canonical_wire_evidence_root(), receipt)
+
+
+def _responses_route_id(endpoint: str, model: str) -> str:
+    return f"{canonical_sha256(endpoint)}:{model}"
+
+
+def _load_responses_routes_cached(drive_root: Any = None) -> Tuple[Dict[str, str], frozenset[str]]:
+    path = _state_path(drive_root if drive_root is not None else canonical_wire_evidence_root())
+    cache_key = str(path)
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        _RESPONSES_ROUTES_CACHE.pop(cache_key, None)
+        return {}, frozenset()
+    cached = _RESPONSES_ROUTES_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1], cached[2]
+    data = read_json_dict(path) or {}
+    raw = data.get("responses_routes") if data.get("schema_version") == REQUEST_WIRE_SCHEMA_VERSION else None
+    entries: Dict[str, str] = {}
+    endpoints: set[str] = set()
+    if isinstance(raw, dict):
+        for rid, row in raw.items():
+            if isinstance(row, dict) and isinstance(row.get("observed_at"), str):
+                entries[str(rid)] = row["observed_at"]
+                ep_sha = row.get("endpoint_sha256")
+                if isinstance(ep_sha, str) and ep_sha:
+                    endpoints.add(ep_sha)
+    ep_frozen = frozenset(endpoints)
+    _RESPONSES_ROUTES_CACHE[cache_key] = (mtime, entries, ep_frozen)
+    return entries, ep_frozen
+
+
+def has_learned_responses_endpoint(endpoint: str, *, drive_root: Any = None) -> bool:
+    """O(1) endpoint-level check before reading/parsing any request body."""
+    if not endpoint or endpoint == "provider-default":
+        return False
+    _entries, endpoints = _load_responses_routes_cached(drive_root)
+    return bool(endpoints and canonical_sha256(endpoint) in endpoints)
+
+
+def read_responses_route(endpoint: str, model: str, *, now: Any = None, drive_root: Any = None) -> bool:
+    """Whether ``(endpoint, model)`` has a fresh learned ``/responses`` route."""
+    if not endpoint or endpoint == "provider-default" or not model:
+        return False
+    entries, _endpoints = _load_responses_routes_cached(drive_root)
+    ts = entries.get(_responses_route_id(endpoint, model))
+    return bool(ts and _age_seconds(ts, now=now) < REQUEST_WIRE_TTL_SEC)
+
+
+def commit_responses_route(endpoint: str, model: str, *, drive_root: Any = None) -> bool:
+    """Persist one learned ``/responses`` route under the single compatibility store owner."""
+    if not endpoint or endpoint == "provider-default" or not model:
+        return False
+    from ouroboros.utils import utc_now_iso
+
+    path = _state_path(drive_root if drive_root is not None else canonical_wire_evidence_root())
+    rid = _responses_route_id(endpoint, model)
+    ep_sha = canonical_sha256(endpoint)
+    observed_at = utc_now_iso()
+
+    def _mutate(current: Dict[str, Any]) -> Dict[str, Any]:
+        if current:
+            if type(current.get("schema_version")) is not int or current["schema_version"] != REQUEST_WIRE_SCHEMA_VERSION:
+                raise ValueError("unsupported request-wire store schema")
+            if not isinstance(current.get("profiles"), dict):
+                raise ValueError("malformed request-wire store profiles")
+            data = dict(current)
+        else:
+            data = {"schema_version": REQUEST_WIRE_SCHEMA_VERSION, "profiles": {}}
+        raw = data.get("responses_routes")
+        routes = {
+            str(k): dict(v) for k, v in (raw.items() if isinstance(raw, dict) else ())
+            if isinstance(v, dict) and _age_seconds(v.get("observed_at")) < REQUEST_WIRE_TTL_SEC
+        }
+        routes[rid] = {"endpoint_sha256": ep_sha, "model": model, "observed_at": observed_at}
+        data["responses_routes"] = routes
+        return data
+
+    try:
+        update_json_locked(path, _mutate, strict_existing_dict=True, reject_existing_empty_dict=True)
+        _RESPONSES_ROUTES_CACHE.pop(str(path), None)
+        return True
+    except Exception:
+        return False
+
+
+def evict_responses_route(endpoint: str, model: str, *, drive_root: Any = None) -> bool:
+    """Remove a stale learned ``/responses`` route after a 404/405/501 refusal."""
+    if not endpoint or endpoint == "provider-default" or not model:
+        return False
+    path = _state_path(drive_root if drive_root is not None else canonical_wire_evidence_root())
+    if not path.exists():
+        return False
+    rid = _responses_route_id(endpoint, model)
+    removed = False
+
+    def _mutate(current: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal removed
+        if not current or type(current.get("schema_version")) is not int or current["schema_version"] != REQUEST_WIRE_SCHEMA_VERSION:
+            return current
+        raw = current.get("responses_routes")
+        if not isinstance(raw, dict) or rid not in raw:
+            return current
+        data = dict(current)
+        routes = {str(k): dict(v) for k, v in raw.items() if str(k) != rid and isinstance(v, dict)}
+        if routes:
+            data["responses_routes"] = routes
+        else:
+            data.pop("responses_routes", None)
+        removed = True
+        return data
+
+    try:
+        update_json_locked(path, _mutate, strict_existing_dict=True, reject_existing_empty_dict=True)
+        _RESPONSES_ROUTES_CACHE.pop(str(path), None)
+        return removed
+    except Exception:
+        return False

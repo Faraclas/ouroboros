@@ -156,9 +156,12 @@ class WireAppliedAction:
                 and normalized.get("reason_code") == "task_local_availability_fallback"
             )
             same_rung_repair = (
-                normalized.get("kind") == "drop_field"
-                and not set(normalized.get("fields") or ()).intersection(
-                    _REASONING_DROP_FIELDS)
+                (
+                    (normalized.get("kind") == "drop_field"
+                     and not set(normalized.get("fields") or ()).intersection(
+                         _REASONING_DROP_FIELDS))
+                    or normalized.get("kind") == "rename_field"
+                )
                 and bool(validate_durable_wire_action_for_profile(self.profile, normalized))
             )
             if not availability_fallback and not same_rung_repair:

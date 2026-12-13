@@ -42,14 +42,14 @@ class _BadRequest(RuntimeError):
 
 
 def _azure_target():
-    target = _target(provider="openai-compatible", model="gpt-6.2-sol")
+    target = _target(provider="openai-compatible", model="o3")
     target["base_url"] = "https://example.openai.azure.com/openai/v1"
     return target
 
 
 def _payload():
     return {
-        "model": "gpt-6.2-sol",
+        "model": "o3",
         "messages": [{"role": "user", "content": "Reply with OK."}],
         "max_tokens": 128,
         "reasoning_effort": "medium",

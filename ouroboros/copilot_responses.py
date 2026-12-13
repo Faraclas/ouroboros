@@ -8,8 +8,11 @@ and HTTP errors retain metadata. Typed rejection may fall back but never retries
 unknown outcomes never authorize another send.
 """
 from __future__ import annotations
+import contextlib
+import contextvars
 import json
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, Iterator, Optional, Tuple
 from ouroboros._usage_response import provider_usage_fields
 from ouroboros.llm_stream import IncompleteProviderStream, RejectedProviderStream, _tool_call_problem
 
@@ -64,6 +67,7 @@ def _copilot_response_usage(body: Any) -> Dict[str, Any]:
 
 
 _COPILOT_RESPONSES_MODEL_PREFIXES = ("gpt-5.3", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6", "mai-code")
+_AZURE_RESPONSES_MODEL_PREFIXES = ("gpt-5.3", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6")
 _COPILOT_EFFORT_MAP = {
     "minimal": "low",
     "low": "low",
@@ -80,7 +84,7 @@ def _copilot_uses_responses_api(model: str) -> bool:
     return m.startswith(_COPILOT_RESPONSES_MODEL_PREFIXES)
 
 
-def _copilot_chat_to_responses_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _copilot_chat_to_responses_payload(payload: Dict[str, Any], *, is_copilot: bool = True) -> Dict[str, Any]:
     import json
 
     model = str(payload.get("model") or "")
@@ -101,7 +105,7 @@ def _copilot_chat_to_responses_payload(payload: Dict[str, Any]) -> Dict[str, Any
             content_val = raw_content
         elif isinstance(raw_content, list):
             has_image = any(isinstance(b, dict) and b.get("type") == "image_url" for b in raw_content)
-            stable_system = role == "system" and any(
+            stable_system = is_copilot and role == "system" and any(
                 isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip()
                 and isinstance(b.get("cache_control"), dict) for b in raw_content)
             if not has_image and not stable_system:
@@ -123,7 +127,7 @@ def _copilot_chat_to_responses_payload(payload: Dict[str, Any]) -> Dict[str, Any
                             # Dated Copilot input_text support; leave implicit lookup on.
                             # Preserve only stable system boundaries, at most three in
                             # implicit mode. TTL/key/tool/rolling semantics are not mapped.
-                            if (role == "system" and btype == "text" and block["text"].strip()
+                            if (is_copilot and role == "system" and btype == "text" and block["text"].strip()
                                     and isinstance(b.get("cache_control"), dict) and cache_boundaries < 3):
                                 block["prompt_cache_breakpoint"] = {"mode": "explicit"}
                                 cache_boundaries += 1
@@ -192,7 +196,8 @@ def _copilot_chat_to_responses_payload(payload: Dict[str, Any]) -> Dict[str, Any
     eff = payload.get("reasoning_effort")
     if not eff and isinstance(payload.get("reasoning"), dict):
         eff = payload["reasoning"].get("effort")
-    mapped_eff = _COPILOT_EFFORT_MAP.get(str(eff or "").strip().lower())
+    norm_eff = str(eff or "").strip().lower()
+    mapped_eff = _COPILOT_EFFORT_MAP.get(norm_eff) if is_copilot else (norm_eff or None)
     if mapped_eff:
         out["reasoning"] = {"effort": mapped_eff}
 
@@ -201,6 +206,8 @@ def _copilot_chat_to_responses_payload(payload: Dict[str, Any]) -> Dict[str, Any
 
     if payload.get("temperature") is not None:
         out["temperature"] = payload["temperature"]
+    if not is_copilot and isinstance(payload.get("prompt_cache_key"), str) and payload["prompt_cache_key"]:
+        out["prompt_cache_key"] = payload["prompt_cache_key"]
 
     rf = payload.get("response_format")
     if isinstance(rf, dict) and rf.get("type"):
@@ -374,15 +381,191 @@ def copilot_endpoint(base_url: Any) -> bool:
         return False
 
 
+_PENDING_RESPONSES_ROUTES: contextvars.ContextVar[frozenset[Tuple[str, str]]] = contextvars.ContextVar(
+    "ouroboros_pending_responses_routes", default=frozenset(),
+)
+_FAILED_RESPONSES_ROUTES: contextvars.ContextVar[frozenset[Tuple[str, str]]] = contextvars.ContextVar(
+    "ouroboros_failed_responses_routes", default=frozenset(),
+)
+_RESPONSES_DIRECTIVE_RE = re.compile(
+    r"(?:(?:/|\b)v1/responses\b|(?<![a-z0-9_])/responses\b|\bresponses\s+api\b|\buse\s+responses\b)",
+    re.IGNORECASE,
+)
+_CHAT_COMPLETIONS_RE = re.compile(
+    r"(?:(?:/|\b)v1/chat/completions\b|(?<![a-z0-9_])/chat/completions\b|\bchat\s+completions\b|\bfunction\s+tools?\b)",
+    re.IGNORECASE,
+)
+_RESPONSES_ACTION_RE = re.compile(
+    r"\b(?:use|only\s+supported\s+(?:in|on|with)|requires?|migrate\s+to|switch\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+@contextlib.contextmanager
+def responses_route_scope() -> Iterator[None]:
+    """Isolate per-call reactive /responses surface retries."""
+    t1 = _PENDING_RESPONSES_ROUTES.set(frozenset())
+    t2 = _FAILED_RESPONSES_ROUTES.set(frozenset())
+    try:
+        yield
+    finally:
+        _PENDING_RESPONSES_ROUTES.reset(t1)
+        _FAILED_RESPONSES_ROUTES.reset(t2)
+
+
+def _endpoint_root(base_url: Any) -> str:
+    from urllib.parse import urlsplit, urlunsplit
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        url = urlsplit(raw)
+        scheme = url.scheme.lower()
+        if scheme not in {"http", "https"} or not url.hostname:
+            return ""
+        host = url.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        port = url.port
+        netloc = f"{host}:{port}" if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)) else host
+        path = (url.path or "").rstrip("/")
+        for suffix in ("/chat/completions", "/responses"):
+            if path.endswith(suffix):
+                path = path[:-len(suffix)]
+                break
+        return urlunsplit((scheme, netloc, path, "", ""))
+    except ValueError:
+        return ""
+
+
+def azure_openai_responses_endpoint(base_url: Any) -> bool:
+    """Azure AI Foundry OpenAI-compatible ``/openai/v1`` endpoint."""
+    from ouroboros.decision_models import azure_foundry_origin
+    root = _endpoint_root(base_url)
+    return bool(root and azure_foundry_origin(root, expected_suffix="/openai/v1"))
+
+
+def _responses_attachable_endpoint(base_url: Any) -> bool:
+    """Eligible OpenAI-compatible HTTP(S) endpoints; excludes direct OpenAI and OpenRouter."""
+    from urllib.parse import urlsplit
+    root = _endpoint_root(base_url)
+    if not root:
+        return False
+    try:
+        host = (urlsplit(root).hostname or "").lower()
+    except ValueError:
+        return False
+    if host in {"api.openai.com", "openrouter.ai"} or host.endswith(".openrouter.ai"):
+        return False
+    return True
+
+
+def _route_key(base_url: Any, model: Any) -> Optional[Tuple[str, str]]:
+    from ouroboros.request_wire_contract import normalize_endpoint
+    ep = normalize_endpoint(_endpoint_root(base_url))
+    m = str(model or "").strip().lower()
+    if not ep or ep == "provider-default" or not m:
+        return None
+    return ep, m
+
+
+def stage_responses_route_retry(base_url: Any, model: Any) -> bool:
+    """Stage one per-call reactive retry on ``/responses`` for an eligible compatible route."""
+    if not _responses_attachable_endpoint(base_url):
+        return False
+    key = _route_key(base_url, model)
+    if key is None or key in _FAILED_RESPONSES_ROUTES.get() or key in _PENDING_RESPONSES_ROUTES.get():
+        return False
+    _PENDING_RESPONSES_ROUTES.set(_PENDING_RESPONSES_ROUTES.get() | {key})
+    return True
+
+
+def clear_pending_responses_route(base_url: Any, model: Any, *, mark_failed: bool = False,
+                                  evict_learned: bool = False) -> None:
+    key = _route_key(base_url, model)
+    if key is None:
+        return
+    _PENDING_RESPONSES_ROUTES.set(_PENDING_RESPONSES_ROUTES.get() - {key})
+    if mark_failed:
+        _FAILED_RESPONSES_ROUTES.set(_FAILED_RESPONSES_ROUTES.get() | {key})
+    if evict_learned:
+        from ouroboros.request_wire_contract import evict_responses_route
+        evict_responses_route(*key)
+
+
+def commit_pending_responses_route(base_url: Any, model: Any, *, drive_root: Any = None) -> bool:
+    """Persist a reactive ``/responses`` route only after a settled normalized success."""
+    key = _route_key(base_url, model)
+    if key is None or key not in _PENDING_RESPONSES_ROUTES.get():
+        return False
+    _PENDING_RESPONSES_ROUTES.set(_PENDING_RESPONSES_ROUTES.get() - {key})
+    from ouroboros.request_wire_contract import commit_responses_route
+    return commit_responses_route(*key, drive_root=drive_root)
+
+
+def responses_route_directive(error: Any) -> bool:
+    """True only on an explicit 400/422 refusal directing a chat request to ``/responses``."""
+    response = getattr(error, "response", None)
+    status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
+    try:
+        status_int = int(status) if status is not None else None
+    except (TypeError, ValueError, OverflowError):
+        status_int = None
+    if status_int not in {400, 422}:
+        return False
+    body = getattr(error, "body", None)
+    node = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else (body if isinstance(body, dict) else {})
+    message = str(node.get("message") or str(error or ""))
+    return bool(
+        _RESPONSES_DIRECTIVE_RE.search(message)
+        and _CHAT_COMPLETIONS_RE.search(message)
+        and _RESPONSES_ACTION_RE.search(message)
+    )
+
+
+def _is_pending_or_learned_responses_route(base_url: Any, model: Any) -> bool:
+    if not _responses_attachable_endpoint(base_url):
+        return False
+    key = _route_key(base_url, model)
+    if key is None or key in _FAILED_RESPONSES_ROUTES.get():
+        return False
+    if key in _PENDING_RESPONSES_ROUTES.get():
+        return True
+    from ouroboros.request_wire_contract import read_responses_route
+    return read_responses_route(*key)
+
+
+def _endpoint_may_use_responses(base_url: Any) -> bool:
+    """Fast endpoint gate before reading/decoding any request body."""
+    if copilot_endpoint(base_url) or azure_openai_responses_endpoint(base_url):
+        return True
+    if not _responses_attachable_endpoint(base_url):
+        return False
+    from ouroboros.request_wire_contract import has_learned_responses_endpoint, normalize_endpoint
+    ep = normalize_endpoint(_endpoint_root(base_url))
+    if not ep or ep == "provider-default":
+        return False
+    if any(item_ep == ep for item_ep, _ in _PENDING_RESPONSES_ROUTES.get()):
+        return True
+    return has_learned_responses_endpoint(ep)
+
+
 def uses_copilot_responses(base_url: Any, model: Any) -> bool:
-    """The existing codec selection, not evidence that an option is supported."""
-    return copilot_endpoint(base_url) and _copilot_uses_responses_api(model)
+    """Whether this OpenAI-compatible route translates Chat payloads onto ``/responses``."""
+    if copilot_endpoint(base_url) and _copilot_uses_responses_api(model):
+        return True
+    key = _route_key(base_url, model)
+    if key is not None and key in _FAILED_RESPONSES_ROUTES.get():
+        return False
+    if azure_openai_responses_endpoint(base_url) and str(model or "").strip().lower().startswith(_AZURE_RESPONSES_MODEL_PREFIXES):
+        return True
+    return _is_pending_or_learned_responses_route(base_url, model)
 
 
 def _prepare_request(request: Any, httpx_mod: Any):
-    if request.method != "POST" or not copilot_endpoint(str(request.url)):
+    if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
         return None
-    if not request.url.path.endswith("/chat/completions"):
+    if not _endpoint_may_use_responses(str(request.url)):
         return None
     try:
         payload = json.loads(request.read())
@@ -390,13 +573,16 @@ def _prepare_request(request: Any, httpx_mod: Any):
         return None
     if not isinstance(payload, dict) or not uses_copilot_responses(str(request.url), payload.get("model")):
         return None
-    body = json.dumps(_copilot_chat_to_responses_payload(payload)).encode("utf-8")
+    body = json.dumps(_copilot_chat_to_responses_payload(
+        payload, is_copilot=copilot_endpoint(str(request.url)),
+    )).encode("utf-8")
     path = request.url.path[:-len("/chat/completions")] + "/responses"
     headers = dict(request.headers)
     headers.update({"content-length": str(len(body)),
                     "accept": "text/event-stream" if payload.get("stream") else "application/json"})
+    ext = {**dict(request.extensions), "ouroboros_responses_codec": True}
     return (httpx_mod.Request("POST", request.url.copy_with(path=path), headers=headers,
-                              content=body, extensions=dict(request.extensions)),
+                              content=body, extensions=ext),
             str(payload.get("model") or ""), bool(payload.get("stream")))
 
 
@@ -437,7 +623,7 @@ def attach_copilot_client(client: Any, *, httpx_mod: Any = None, async_client: b
     requests after auth/earlier hooks; it does not attest TCP delivery or changes
     a later-installed hook might make. Evidence stays separate from SDK inputs.
     """
-    if not copilot_endpoint(getattr(client, "base_url", None)):
+    if not _responses_attachable_endpoint(getattr(client, "base_url", None)):
         return client
     http = client._client
     if getattr(http, "_ouroboros_copilot_codec", False):
@@ -453,7 +639,8 @@ def attach_copilot_client(client: Any, *, httpx_mod: Any = None, async_client: b
     from ouroboros.llm_observability import retain_http_observation
 
     def observe(request):
-        if copilot_endpoint(str(request.url)) and request.url.path.endswith("/responses"):
+        if (request.extensions.get("ouroboros_responses_codec") is True
+                or (copilot_endpoint(str(request.url)) and request.url.path.endswith("/responses"))):
             from ouroboros.llm_observability import note_http_projection
             note_http_projection(request)
             retain_http_observation("request_hook", request)
@@ -461,7 +648,8 @@ def attach_copilot_client(client: Any, *, httpx_mod: Any = None, async_client: b
     send = http.send
     if async_client:
         async def hook(request):
-            if copilot_endpoint(str(request.url)) and request.url.path.endswith("/responses"):
+            if (request.extensions.get("ouroboros_responses_codec") is True
+                    or (copilot_endpoint(str(request.url)) and request.url.path.endswith("/responses"))):
                 from ouroboros.llm_observability import note_http_projection
                 from ouroboros._usage_wait import postresponse_off_loop
                 note_http_projection(request)

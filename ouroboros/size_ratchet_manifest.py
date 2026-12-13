@@ -155,6 +155,7 @@ BAND_PATHS = {
     "ouroboros/process_scope.py": "Owns task and installation membership plus exact-identity recovery; shared identity and signalling stay local while ordinary startup uses only retained identities.",
     "ouroboros/project_dialogue.py": "Shrank INTO the band from 1587 lines: the dead authored_root_summary writer was removed with the old dialogue memory writer; no new content.",
     "ouroboros/projects_registry.py": "Execution admission protocol now has its own shared owner; registry retains persistence, bindings and identity projections.",
+    "ouroboros/request_wire_contract.py": "Single persistence owner of state/request_wire_compatibility.json; keeps learned /responses surface routes beside per-profile wire actions under one lock and TTL rather than splitting a second writer.",
     "ouroboros/request_wire_receipts.py": "Wire candidates and semantic-success receipts share one exact serializer digest owner.",
     "ouroboros/request_wire_recovery.py": "E4 (#447): typed CustomToolProjectionError fallback keeps the wire-recovery ladder alive; includes the one-site-sufficient decision record at both retry catch sites",
     "ouroboros/review.py": "Entered the band from 952 lines: re-anchoring the size ratchet on the official line added the candidate and pairwise base-vs-tip transition validators (validate_size_ratchet_candidate/validate_size_ratchet_transition_against_base) with merge-aware previous-manifest resolution, replacing the retired first-parent history audit (update-flow-redesign sprint, Q7-C/Q18-A/Q19-A owner decisions).",

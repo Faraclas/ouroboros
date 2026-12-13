@@ -41,7 +41,14 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.llm_stream import consume_stream, consume_stream_async
 from ouroboros.llm_observability import http_observation_scope, bind_http_observations, log_observation_gap
 from ouroboros.transport_custody import ProcessingNotStarted, ProviderNotDispatched, is_processing_refusal
-from ouroboros.copilot_responses import copilot_response_failure
+from ouroboros.copilot_responses import (
+    clear_pending_responses_route,
+    copilot_endpoint,
+    copilot_response_failure,
+    responses_route_directive,
+    stage_responses_route_retry,
+    uses_copilot_responses,
+)
 from ouroboros.copilot_native_custody import native_output_scope, bind_native_output, has_native_replay
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
@@ -55,6 +62,8 @@ from ouroboros.request_wire_recovery import (
     note_wire_send_succeeded,
     plan_next_wire_retry,
     request_wire_scoped,
+    restore_wire_call_state,
+    snapshot_wire_call_state,
 )
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture
 
@@ -91,6 +100,79 @@ def _check_received_tier_error(client, response, request, target, candidate, *, 
             raise refusal from error
         if is_processing_refusal(error) and not account_received:
             raise error
+
+
+def _responses_surface_retry_payload(target: Dict[str, Any], candidate: Dict[str, Any],
+                                     failure: Optional[Exception]) -> Optional[Dict[str, Any]]:
+    """Stage one reactive ``/responses`` retry when a compatible ``/chat/completions`` 4xx directs it."""
+    if failure is None or str(target.get("provider") or "") != "openai-compatible":
+        return None
+    base_url, model = target.get("base_url"), target.get("resolved_model")
+    if uses_copilot_responses(base_url, model) or not responses_route_directive(failure):
+        return None
+    if not stage_responses_route_retry(base_url, model):
+        return None
+    retry = copy.deepcopy(dict(candidate))
+    if target.get("_temperature_from_hint"):
+        retry.pop("temperature", None)
+    return retry
+
+
+def _evict_unavailable_responses_route(target: Dict[str, Any], candidate: Dict[str, Any],
+                                       failure: Optional[Exception]) -> Optional[Dict[str, Any]]:
+    """When a proactive or learned non-Copilot ``/responses`` route returns 404/405/501, evict and retry on Chat."""
+    if failure is None or str(target.get("provider") or "") != "openai-compatible":
+        return None
+    base_url, model = target.get("base_url"), target.get("resolved_model")
+    if copilot_endpoint(base_url) or not uses_copilot_responses(base_url, model):
+        return None
+    if not _responses_surface_unavailable(failure):
+        return None
+    clear_pending_responses_route(base_url, model, mark_failed=True, evict_learned=True)
+    from ouroboros.copilot_native_custody import COPILOT_WIRE_KEY
+    retry = copy.deepcopy(dict(candidate))
+    for msg in retry.get("messages") or ():
+        if isinstance(msg, dict):
+            msg.pop(COPILOT_WIRE_KEY, None)
+    return retry
+
+
+def _responses_surface_unavailable(error: Exception) -> bool:
+    status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+    try:
+        return int(status) in {404, 405, 501}
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _plan_recovery_step(
+    owner: Any,
+    target: Dict[str, Any],
+    current_candidate: Dict[str, Any],
+    current_failure: Optional[Exception],
+    current_response: Any,
+    signature_used: bool,
+):
+    """Shared pure recovery step for sync and async ``_recover_existing``."""
+    if current_failure is None:
+        body = _response_body_error(owner, current_response, for_retry=True)
+        retry = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+        return retry, None, signature_used
+    if _is_provider_policy_refusal(current_failure):
+        raise current_failure
+    retry = _responses_surface_retry_payload(target, current_candidate, current_failure)
+    if retry is not None:
+        return retry, (current_candidate, current_failure, snapshot_wire_call_state()), signature_used
+    retry = _evict_unavailable_responses_route(target, current_candidate, current_failure)
+    if retry is not None:
+        return retry, None, signature_used
+    retry = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
+    if retry is None and not signature_used:
+        retry = owner._openrouter_signature_retry_kwargs(target, current_candidate, current_failure)
+        signature_used = retry is not None
+    if retry is None:
+        raise current_failure
+    return retry, None, signature_used
 
 
 class _RecoveryLadderMixin:
@@ -500,36 +582,33 @@ class _RecoveryLadderMixin:
                 current_failure = failure
                 current_response = response
                 signature_used = False
+                pre_responses_state = None
                 for _ in range(8):
-                    if current_failure is None:
-                        body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(
-                            current_candidate, error=body, body_error=True, target=target,
-                        )
-                        if retry_kwargs is None:
-                            return current_response
-                    else:
-                        if _is_provider_policy_refusal(current_failure):
-                            # A typed refusal is permanent by class (D09): no
-                            # rung may re-attempt the refused call.
-                            raise current_failure
-                        retry_kwargs = plan_next_wire_retry(
-                            current_candidate, error=current_failure, target=target,
-                        )
-                        if retry_kwargs is None and not signature_used:
-                            retry_kwargs = self._openrouter_signature_retry_kwargs(
-                                target, current_candidate, current_failure,
-                            )
-                            signature_used = retry_kwargs is not None
-                        if retry_kwargs is None:
-                            raise current_failure
+                    retry_kwargs, armed_rollback, signature_used = _plan_recovery_step(
+                        self, target, current_candidate, current_failure, current_response, signature_used,
+                    )
+                    if retry_kwargs is None:
+                        return current_response
+                    pre_responses_state = armed_rollback
                     current_candidate = retry_kwargs
                     try:
                         current_response = _send(retry_kwargs)
                         current_failure = None
+                        pre_responses_state = None
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:
+                        if pre_responses_state is not None and _responses_surface_unavailable(retry_exc):
+                            clear_pending_responses_route(
+                                target.get("base_url"), target.get("resolved_model"),
+                                mark_failed=True, evict_learned=True,
+                            )
+                            current_candidate, current_failure, wire_snap = pre_responses_state
+                            restore_wire_call_state(wire_snap)
+                            pre_responses_state = None
+                            current_response = None
+                            continue
+                        pre_responses_state = None
                         current_failure = retry_exc
                         current_response = None
                 if current_failure is not None:
@@ -701,36 +780,33 @@ class _RecoveryLadderMixin:
                 current_failure = failure
                 current_response = response
                 signature_used = False
+                pre_responses_state = None
                 for _ in range(8):
-                    if current_failure is None:
-                        body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(
-                            current_candidate, error=body, body_error=True, target=target,
-                        )
-                        if retry_kwargs is None:
-                            return current_response
-                    else:
-                        if _is_provider_policy_refusal(current_failure):
-                            # A typed refusal is permanent by class (D09): no
-                            # rung may re-attempt the refused call.
-                            raise current_failure
-                        retry_kwargs = plan_next_wire_retry(
-                            current_candidate, error=current_failure, target=target,
-                        )
-                        if retry_kwargs is None and not signature_used:
-                            retry_kwargs = self._openrouter_signature_retry_kwargs(
-                                target, current_candidate, current_failure,
-                            )
-                            signature_used = retry_kwargs is not None
-                        if retry_kwargs is None:
-                            raise current_failure
+                    retry_kwargs, armed_rollback, signature_used = _plan_recovery_step(
+                        self, target, current_candidate, current_failure, current_response, signature_used,
+                    )
+                    if retry_kwargs is None:
+                        return current_response
+                    pre_responses_state = armed_rollback
                     current_candidate = retry_kwargs
                     try:
                         current_response = await _send(retry_kwargs)
                         current_failure = None
+                        pre_responses_state = None
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:
+                        if pre_responses_state is not None and _responses_surface_unavailable(retry_exc):
+                            clear_pending_responses_route(
+                                target.get("base_url"), target.get("resolved_model"),
+                                mark_failed=True, evict_learned=True,
+                            )
+                            current_candidate, current_failure, wire_snap = pre_responses_state
+                            restore_wire_call_state(wire_snap)
+                            pre_responses_state = None
+                            current_response = None
+                            continue
+                        pre_responses_state = None
                         current_failure = retry_exc
                         current_response = None
                 if current_failure is not None:

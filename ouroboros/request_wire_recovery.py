@@ -32,6 +32,7 @@ from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 from ouroboros.openai_chat_custom import CustomToolProjectionError
 from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
+    EphemeralWireAdjustment,
     NESTED_REASONING_FIELD,
     OPTIONAL_REQUEST_FIELDS,
     OPTIONAL_SAMPLING_FIELDS,
@@ -84,6 +85,7 @@ _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
                                r"|\b(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
+_PRESCRIBED_NONE_EFFORT = re.compile(r"\bset\s+reasoning_effort\s+to\s+['\"]?none['\"]?")
 _NON_COMPATIBILITY_4XX = frozenset({401, 402, 403, 408, 409, 425, 429})
 _NON_REASONING_OPTIONAL_FIELDS = tuple(
     field for field in OPTIONAL_REQUEST_FIELDS
@@ -118,9 +120,12 @@ _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVa
 @contextlib.contextmanager
 def request_wire_call_scope() -> Iterator[None]:
     """Isolate candidate/disclosure custody for one sync or async LLM call."""
+    from ouroboros.copilot_responses import responses_route_scope
+
     token = _WIRE_CALL_STATE.set(_WireCallState(active=True))
     try:
-        yield
+        with responses_route_scope():
+            yield
     finally:
         _WIRE_CALL_STATE.reset(token)
 
@@ -156,6 +161,16 @@ def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
         )
         if target.get(key) is not None
     }
+
+
+def snapshot_wire_call_state() -> Tuple[Any, ...]:
+    s = _WIRE_CALL_STATE.get()
+    return (s.current, s.physical_payload, s.logical_payload_sha256, s.settled)
+
+def restore_wire_call_state(snapshot: Tuple[Any, ...]) -> None:
+    cur, phys, log_sha, settled = snapshot
+    _WIRE_CALL_STATE.set(replace(_WIRE_CALL_STATE.get(), current=cur, physical_payload=phys,
+                                  logical_payload_sha256=log_sha, settled=settled))
 
 
 def register_wire_candidate(
@@ -228,6 +243,8 @@ def _profile(
 def _candidate_spec_for_action(
     payload: Mapping[str, Any],
     action: Mapping[str, Any],
+    *,
+    force_task_local: bool = False,
 ) -> WireCandidateSpec:
     dialect = infer_tool_dialect(payload)
     effort = payload_effort(payload) or "provider_default"
@@ -241,10 +258,15 @@ def _candidate_spec_for_action(
             "reasoning_effort", "thinking", "output_config", NESTED_REASONING_FIELD,
         }:
             effort = "provider_default"
+    reason_code = str(action.get("reason_code") or "provider_recovery_succeeded")
+    task_local = force_task_local or reason_code == "task_local_availability_fallback"
+    if task_local:
+        reason_code = "task_local_availability_fallback"
     return WireCandidateSpec(
         dialect,
         effort,
-        str(action.get("reason_code") or "provider_recovery_succeeded"),
+        reason_code,
+        task_local=task_local,
     )
 
 
@@ -303,7 +325,8 @@ def _bind_with_applications(
             ladder_ordinal=1,
         ).physical_payload()
         for index, item in enumerate(applications, start=1):
-            spec = _candidate_spec_for_action(current, item.action)
+            has_task_local = any(a.source == "task_local" for a in applications[:index])
+            spec = _candidate_spec_for_action(current, item.action, force_task_local=has_task_local)
             candidate = bind_wire_candidate(
                 target=target,
                 api_surface=api_surface,
@@ -823,6 +846,19 @@ def _value_rejection(evidence: _WireRejection) -> bool:
             or evidence.code in {"invalid_value", "invalid_enum_value", "invalid_option"})
 
 
+def _prescribed_none_effort_action(
+    profile: RequestWireProfile, evidence: _WireRejection, low: str, current_effort: str, aliases: set[str],
+) -> Optional[EphemeralWireAdjustment]:
+    if (profile.reasoning_carrier != "reasoning_effort" or current_effort in {"", "none"}
+            or not _PRESCRIBED_NONE_EFFORT.search(low)
+            or (evidence.param and evidence.param not in {*aliases, "tools", "tool_choice"})):
+        return None
+    return EphemeralWireAdjustment(profile, {
+        "kind": "set_value", "field": "effort", "mode": "exact",
+        "from": current_effort, "to": "none", "reason_code": "task_local_availability_fallback",
+    })
+
+
 def _classify_action(
     registered: _RegisteredCandidate,
     *,
@@ -927,6 +963,9 @@ def _classify_action(
             "to": "low",
             "reason_code": "provider_required_reasoning",
         })
+    prescribed_none = _prescribed_none_effort_action(profile, evidence, low, current_effort, aliases)
+    if prescribed_none is not None:
+        return prescribed_none
     if effort_implicated and (named_effort_value or evidence.allowed):
         from ouroboros.config import effort_one_step_down, effort_rank
         if current_effort in evidence.allowed:
@@ -1088,22 +1127,38 @@ def _plan_retry(evidence: _WireRejection) -> Optional[Dict[str, Any]]:
             for item in existing
         ):
             return None
-        applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
-        applications = (*existing, applied)
+        from ouroboros.openai_chat_dispatch import is_direct_openai_ladder_candidate
+        direct_rung = is_direct_openai_ladder_candidate(registered.candidate)
+        fixed_spec = registered.candidate.candidate_spec if direct_rung else None
+        fixed_ordinal = registered.candidate.ladder_ordinal if direct_rung else None
+        if isinstance(pending, EphemeralWireAdjustment):
+            pre_dialect, post_repairs = [], []
+            for item in existing:
+                if item.action.get("kind") == "set_value" and item.action.get("field") == "effort":
+                    continue
+                if item.source == "durable" and item.action.get("kind") == "replace_dialect":
+                    pre_dialect.append(item)
+                elif item.source == "pending":
+                    try:
+                        post_repairs.append(WireAppliedAction.task_local(EphemeralWireAdjustment(item.profile, item.action)))
+                    except ValueError:
+                        pass
+                else:
+                    post_repairs.append(item)
+            rebuilt = EphemeralWireAdjustment(registered.candidate.source_profile, {
+                "kind": "set_value", "field": "effort", "mode": "exact",
+                "from": registered.candidate.requested_effort, "to": "none", "reason_code": "task_local_availability_fallback"})
+            applications = (*pre_dialect, WireAppliedAction.task_local(rebuilt), *post_repairs)
+            if direct_rung and registered.candidate.accepted_profile.tool_dialect == "function":
+                fixed_spec, fixed_ordinal = WireCandidateSpec("function", "none", "task_local_availability_fallback", task_local=True), 3
+        else:
+            applications = (*existing, WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local))
         if len(applications) > _MAX_COMPOSED_ACTIONS:
             return None
-        from ouroboros.openai_chat_dispatch import is_direct_openai_ladder_candidate
-
-        direct_rung = is_direct_openai_ladder_candidate(registered.candidate)
         candidate = _bind_with_applications(
-            target=registered.target,
-            api_surface=registered.candidate.source_profile.api_surface,
-            source_payload=registered.source_payload,
-            requested_effort=registered.candidate.requested_effort,
-            applications=applications,
-            fixed_spec=(registered.candidate.candidate_spec if direct_rung else None),
-            fixed_ordinal=(registered.candidate.ladder_ordinal if direct_rung else None),
-        )
+            target=registered.target, api_surface=registered.candidate.source_profile.api_surface,
+            source_payload=registered.source_payload, requested_effort=registered.candidate.requested_effort,
+            applications=applications, fixed_spec=fixed_spec, fixed_ordinal=fixed_ordinal)
         register_wire_candidate(
             candidate,
             source_payload=registered.source_payload,
@@ -1379,8 +1434,11 @@ def finalize_wire_response(
         _WIRE_CALL_STATE.set(replace(state, settled=None))
         return
     if translated:
-        # Responses acceptance cannot teach an unprojected Chat compatibility
-        # profile. The exact SDK candidate remains a truthful input receipt.
+        has_output = bool(str(normalized_response.get("content") or "").strip()) or bool(normalized_response.get("tool_calls"))
+        if (getattr(capture, "state", None) == "settled" and "observed_http" in disclosure
+                and "provider_error" not in normalized_usage and has_output):
+            from ouroboros.copilot_responses import commit_pending_responses_route
+            commit_pending_responses_route(registered.target.get("base_url"), registered.target.get("resolved_model"))
         return
     try:
         observation = observe_wire_semantics(
