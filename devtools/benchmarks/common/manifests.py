@@ -92,6 +92,9 @@ MODEL_SLOT_KEYS = (
     "OUROBOROS_EFFORT_REVIEW",
     "OUROBOROS_EFFORT_SCOPE_REVIEW",
     "OUROBOROS_EFFORT_DEEP_SELF_REVIEW",
+    # The shadow Safety pre-screen's decision route: known, never an active benchmark slot, so a
+    # run neither pins a chat model into it nor inherits ambient shadow calls.
+    "OUROBOROS_MODEL_FAST_DECISION",
     *ACTIVE_MODEL_SLOT_KEYS[1:],
 )
 
