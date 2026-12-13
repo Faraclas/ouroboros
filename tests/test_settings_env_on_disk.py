@@ -114,6 +114,7 @@ def test_a_stored_value_wins_over_the_environment_for_an_ordinary_key(
     ("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "off"),
     ("OUROBOROS_SAFETY_OWNER_RULES", "a subprocess cannot author owner rules"),
     ("OUROBOROS_MODEL_SAFETY", "forwarded/checker"),
+    ("OUROBOROS_MODEL_FAST_DECISION", "forwarded/decider"),
     # Consent: an absent key means the first window close still asks the owner.
     ("OUROBOROS_DESKTOP_KEEP_RUNNING", "true"),
 ])
@@ -226,7 +227,7 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
     assert cfg._DISK_AUTHORED_SETTINGS == (
         "OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_SAFETY_MODE",
         "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
-        "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
+        "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_FAST_DECISION", "OUROBOROS_DESKTOP_KEEP_RUNNING")
     assert cfg.ENDPOINT_AUTHORED_SETTINGS == frozenset(
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID"})

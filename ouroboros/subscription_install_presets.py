@@ -748,7 +748,8 @@ def compile_model_settings(model_catalog: Sequence[Mapping[str, Any]],
         current = str(settings.get(key) or "")
         if current and current != str(SETTINGS_DEFAULTS.get(key) or ""):
             continue
-        proposed[key] = {"fallback": "", "vision": vision, "safety": ""}.get(role, str(default["value"]))
+        proposed[key] = {"fallback": "", "vision": vision, "safety": "",
+                         "fast_decision": ""}.get(role, str(default["value"]))
     return proposed
 
 

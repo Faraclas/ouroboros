@@ -74,15 +74,16 @@ One row per key (`settings_defaults.py`). Env-only rows have no settings.json ca
 | OUROBOROS_UPDATE_CHANNEL | `stable` | Update feed stable/qa/development (§8) |
 | OUROBOROS_MANAGED_UPDATE_FETCH_TIMEOUT_SEC | 300 | Managed-update fetch ceiling |
 | OUROBOROS_RESCUE_GIT_TIMEOUT_SEC | 300 | Per-process ceiling on rescue Git commands |
-| OUROBOROS_TRUST_NONLOCAL_BIND_WITHOUT_PASSWORD | unset | Env-only: `1` permits saving a non-loopback bind without a password |
+| OUROBOROS_TRUST_NONLOCAL_BIND_WITHOUT_PASSWORD | unset | Env-only: `1` permits saving a non-loopback bind with no password |
 | OUROBOROS_MODEL | google/gemini-3.8-flash | Main model |
-| OUROBOROS_MODEL_HEAVY | "" | Outside `ACTIVE_MODEL_SETTING_KEYS`: read for migration, never routed |
+| OUROBOROS_MODEL_HEAVY | "" | Outside `ACTIVE_MODEL_SETTING_KEYS`: migration input, never routed |
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
-| OUROBOROS_MODEL_SAFETY | (empty) | Safety Supervisor; empty uses Light, then Main. Outside Cyber Pro only owner writes change the resolved checker (the owner Safety endpoints, the model-wait card); a provider change that re-proposes an unauthored slot saves and is audited |
-| OUROBOROS_MODEL_ACCOUNTS | {} | Role-owned managed-account pins; empty = Auto |
-| OUROBOROS_PROCESSING_PREFERENCE | "" | Global provider-neutral preference standard/fast/economy; empty keeps the adapter default |
-| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role-owned preferences; empty roles inherit the global one |
-| OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role-owned context sizing assertions; zero = Auto; grants no reviewer authority |
+| OUROBOROS_MODEL_SAFETY | (empty) | Safety Supervisor; empty uses Light, then Main. Outside Cyber Pro only owner writes change it; a re-proposed unauthored slot saves, audited |
+| OUROBOROS_MODEL_FAST_DECISION | (empty) | Decisions pre-screen model; empty is Off, no inheritance; owner-only; picker: `decision_models` |
+| OUROBOROS_MODEL_ACCOUNTS | {} | Role-owned managed-account pins; empty is Auto |
+| OUROBOROS_PROCESSING_PREFERENCE | "" | Global standard/fast/economy preference; empty keeps adapter default |
+| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role-owned preferences; empty roles inherit global |
+| OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role-owned context sizes; zero = Auto; grants no reviewer authority |
 | OUROBOROS_MODEL_VISION | "" | Vision model (empty inherits) |
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption-generation ceiling |

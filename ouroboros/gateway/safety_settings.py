@@ -14,6 +14,7 @@ from ouroboros.gateway.owner_settings import (
 # inherited route or the catalog mark without exposing a generic-save bypass.
 SAFETY_MODEL_KEYS = frozenset({
     "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL",
+    "OUROBOROS_MODEL_FAST_DECISION",
     "USE_LOCAL_LIGHT", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
     "OUROBOROS_SUBAGENTS",
@@ -88,7 +89,8 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     settings = dict(settings)
     try:
         for key, value in settings.items():
-            if key in {"OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"} and not isinstance(value, str):
+            if key in {"OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY",
+                       "OUROBOROS_MODEL_FAST_DECISION"} and not isinstance(value, str):
                 raise ValueError(f"{key} must be a model string")
             if key.startswith("USE_LOCAL_") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be a boolean")

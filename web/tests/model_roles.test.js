@@ -160,5 +160,8 @@ test('an empty role names the slot it uses: Main, and the Light model for the Sa
         [{ value: 'inherit', label: 'Uses Light' }]);
     const source = readFileSync(new URL('../modules/model_roles.js', import.meta.url), 'utf8');
     assert.match(source, /`Empty uses the \$\{inheritName\(row\)\} model`/);
-    assert.match(source, /`Uses \$\{inheritName\(row\)\}\.`/);
+    assert.match(source, /`Uses \$\{inheritName\(row\)\}`/);
+    assert.match(source, /\$\{inheritLabel\(row\)\}\./);
+    assert.equal(inheritTargetOf({ slot: 'fast_decision', inherits: 'none' }), 'none', 'Off, never Main');
+    assert.match(source, /isOffWhenEmpty\(row\.slot\) \? 'Off'/);
 });

@@ -31,6 +31,9 @@ MODEL_ROLE_SETTINGS = {
     "deep_review": "OUROBOROS_MODEL_DEEP_SELF_REVIEW",
     "websearch": "OUROBOROS_WEBSEARCH_MODEL",
     "fallback": "OUROBOROS_MODEL_FALLBACKS",
+    # A zero-prose Decisions-API model (``llm_decisions.decide``), never a chat route.
+    # Empty means off: it inherits nothing and no chat turn ever opens on it.
+    "fast_decision": "OUROBOROS_MODEL_FAST_DECISION",
 }
 
 

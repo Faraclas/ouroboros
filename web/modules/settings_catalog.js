@@ -86,6 +86,7 @@ export function mergeModelCatalog(previous = {}, incoming = {}) {
         sources_read_state: Array.isArray(incoming.model_sources) ? read_state : (read_state === 'ok' ? 'not_read' : read_state),
         errors: incoming.errors || (incoming.error ? [{ error: incoming.error }] : []),
         items: merge('items', (item) => JSON.stringify([item.value || item.id, item.credential_profile_id || ''])),
+        decision_models: merge('decision_models', (item) => String(item.value || item.id)),
         model_sources: merge('model_sources', (source) => source.id),
     };
 }

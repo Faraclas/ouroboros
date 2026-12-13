@@ -28,7 +28,7 @@ import { showToast } from './toast.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { apiClient, apiFetch, cleanExtensionRoute, extensionRoutePath } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
-import { createModelRolesEditor } from './model_roles.js';
+import { createModelRolesEditor, FAST_DECISION_SLOT } from './model_roles.js';
 import { PROCESSING_PREFERENCE_KEY } from './route_editor_primitives.js';
 import { collectSafeFieldValues, normalizeTone, renderSafeField, setInlineStatus, revealNewRow } from './ui_helpers.js';
 import { extensionActionStatus } from './extension_status_text.js';
@@ -85,6 +85,11 @@ const NUMBER_FIELDS = [
 
 function setupModelSlots() {
     return Array.isArray(setupContract.modelSlots) ? setupContract.modelSlots : [];
+}
+
+// Settings edits every setup slot plus the Settings-only Fast decision role (onboarding never writes it).
+function settingsModelSlots() {
+    return [...setupModelSlots(), FAST_DECISION_SLOT];
 }
 
 function byId(id) {
@@ -685,7 +690,7 @@ export function initSettings({ state, setBeforePageLeave, ws } = {}) {
         applyInputValue('s-ui-dir', s.OUROBOROS_UI_DIR);
         searchSelectionEdited = false;
         VALUE_FIELDS.forEach(([id, key, fallback]) => { byId(id).value = s[key] || fallback; });
-        modelRoles.load(s, { ...setupContract, modelSlots: setupModelSlots().map((slot) => ({
+        modelRoles.load(s, { ...setupContract, modelSlots: settingsModelSlots().map((slot) => ({
             ...slot, inputId: slot.settingsInputId,
         })) });
         applyCheckboxValue('s-auto-grant-reviewed-skills', s.OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS);
@@ -745,7 +750,7 @@ export function initSettings({ state, setBeforePageLeave, ws } = {}) {
         });
         applyMcpSettings(s);
         // After the flat inputs: the rows read their applied values, and a reload expires every Test verdict.
-        connections.load(s, { modelSlots: setupModelSlots() });
+        connections.load(s, { modelSlots: settingsModelSlots() });
         resetSecretClearFlags(page);
         syncEffortSegments(page);
         syncRuntimeModeBridgeState();

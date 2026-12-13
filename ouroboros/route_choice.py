@@ -44,8 +44,11 @@ from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETT
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence")
+# Roles that never open a chat turn: the fallback chain, and the Decisions-API fast_decision slot.
+_NON_CHAT_SLOT_ROLES = ("main", "fallback", "fast_decision")
 ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision": "Vision",
-               "consciousness": "Consciousness", "deep_review": "Deep self-review", "websearch": "Web search"}
+               "consciousness": "Consciousness", "deep_review": "Deep self-review", "websearch": "Web search",
+               "fast_decision": "Fast decision"}
 
 ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDENTIAL_SETTING_KEYS)  # the kind table's
 ROUTE_SETTING_KEYS: frozenset = frozenset({
@@ -208,7 +211,7 @@ def model_role_slot_override(task_metadata: Mapping) -> Optional[Tuple[str, bool
     metadata = task_metadata if isinstance(task_metadata, Mapping) else {}
     role = str(metadata.get("model_role") or "").strip().lower()
     key = MODEL_ROLE_SETTINGS.get(role)
-    if not key or role in ("main", "fallback"):
+    if not key or role in _NON_CHAT_SLOT_ROLES:
         return None
     model = str(runtime_setting(key, "") or "").strip()
     raw_local = str(runtime_setting(f"USE_LOCAL_{role.upper()}", "") or "").strip().lower()
@@ -277,7 +280,7 @@ def opening_role(ctx: Any) -> str:
     primary = getattr(ctx, "primary_route", None)
     role = str(metadata.get("model_role") or (primary.get("role") if isinstance(primary, dict) else "") or "")
     role = role.strip().lower()
-    return role if role in MODEL_ROLE_SETTINGS and role not in ("main", "fallback") else "main"
+    return role if role in MODEL_ROLE_SETTINGS and role not in _NON_CHAT_SLOT_ROLES else "main"
 
 
 def opening_choice(ctx: Any) -> dict:

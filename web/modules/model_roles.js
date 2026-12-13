@@ -66,9 +66,22 @@ export function modelContextNote(preview) {
 }
 
 // The slot an empty role uses: Main, except the Safety Supervisor, which checks with the Light model (and so
-// with Main when Light is empty too). A contract row may name its own (`inherits`).
+// with Main when Light is empty too). A contract row may name its own (`inherits`); `none` means empty is Off.
 const INHERITS = Object.freeze({ safety: 'light' });
 export const inheritTargetOf = (slot) => String(slot?.inherits || INHERITS[slot?.slot] || 'main');
+const isOffWhenEmpty = (slot) => inheritTargetOf(slot) === 'none';
+const isDecisionSlot = (slot) => slot?.modality === 'decisions';
+
+/**
+ * The Settings-only Fast decision role (`OUROBOROS_MODEL_FAST_DECISION`). It is not a setup-contract row, so
+ * onboarding never writes or clears it. Its picker lists only the catalog's `decision_models`; empty is Off.
+ */
+export const FAST_DECISION_SLOT = Object.freeze({
+    slot: 'fast_decision', stateKey: 'fastDecisionModel', settingKey: 'OUROBOROS_MODEL_FAST_DECISION',
+    inputId: 's-model-fast-decision', settingsInputId: 's-model-fast-decision', settingsToggleId: '',
+    label: 'Fast decision', inherits: 'none', modality: 'decisions',
+    note: 'Answers yes/no and choice questions quickly, with no written reasons. Only decision models are listed. Empty is Off; nothing uses it yet.',
+});
 
 export function modelRolesHost(id) {
     return `<div id="${escapeHtml(id)}" class="model-role-editor"></div>`;
@@ -158,6 +171,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     function inheritedRow(row) {
         let current = row;
         for (let step = 0; step < 4 && current?.source === 'inherit'; step += 1) {
+            if (isOffWhenEmpty(current.slot)) return undefined;
             const target = inheritTargetOf(current.slot);
             current = rows.find((entry) => entry.slot.slot === target && entry !== current)
                 || rows.find((entry) => entry.slot.slot === 'main');
@@ -165,22 +179,37 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         return current;
     }
     const inheritName = (row) => {
+        if (isOffWhenEmpty(row.slot)) return 'Off';
         const target = slots.find((slot) => slot.slot === inheritTargetOf(row.slot));
         return String(target?.label || 'Main').replace(/ Model$/, '');
     };
-    const emptyUsesText = (row) => (inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`);
-    function effectiveSource(row) { return row.source === 'inherit' ? inheritedRow(row)?.source || 'openrouter' : row.source; }
+    const emptyUsesText = (row) => (isOffWhenEmpty(row.slot) ? 'Off — choose a decision model'
+        : inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`);
+    const inheritLabel = (row) => (isOffWhenEmpty(row.slot) ? 'Off' : `Uses ${inheritName(row)}`);
+    function effectiveSource(row) {
+        if (row.source !== 'inherit') return row.source;
+        if (isOffWhenEmpty(row.slot)) return parseModelSource(decisionItems()[0]?.value || '').source || 'openrouter';
+        return inheritedRow(row)?.source || 'openrouter';
+    }
     function responseModel(row) {
         const selected = row.source === 'inherit' ? inheritedRow(row) : row;
         return selected ? composeModelSource(selected.source, selected.model) : '';
     }
     function sourceId(row) { const source = effectiveSource(row); return source.startsWith('subscription:') ? source.slice(13) : ''; }
     function catalogKey(row) { return JSON.stringify([sourceId(row), row.account]); }
+    const decisionItems = () => (Array.isArray(catalog.decision_models) ? catalog.decision_models : []);
     // A saved source whose key is gone stays selectable and labelled; discovery
     // only widens the list, it never rewrites the owner's assignment.
     function sourceGroupsFor(row, facts = {}) {
-        const groups = modelSourceGroups({ sources: catalog.model_sources, providers: apiProviders, connections,
-            providerProfiles, current: row.source, inheritLabel: `Uses ${inheritName(row)}`, ...facts });
+        let groups = modelSourceGroups({ sources: catalog.model_sources, providers: apiProviders, connections,
+            providerProfiles, current: row.source, inheritLabel: inheritLabel(row), ...facts });
+        if (isDecisionSlot(row.slot)) {
+            // Only sources that list a decision model; the saved choice and Off stay identifiable.
+            const serving = new Set(decisionItems().map((item) => sourceChoice(parseModelSource(item.value || item.id).source)));
+            groups = groups.map((group) => ({ ...group, options: group.options.filter((option) => option.value === 'inherit'
+                || option.value === sourceChoice(row.source) || serving.has(option.value)) }))
+                .filter((group) => group.options.length);
+        }
         if (!browseModels) return groups;
         const accounts = accountRows(store.snapshot || {});
         const active = option => option.value.startsWith(API_CHOICE_PREFIX)
@@ -202,6 +231,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             'no key': 'This source has no key in Accounts.' }[unavailableConnectionState(row.source, connections)];
     }
     function itemsFor(row) {
+        if (isDecisionSlot(row.slot)) {
+            // An Off row offers every decision model with its source; a chosen source narrows the list.
+            return row.source === 'inherit' ? decisionItems()
+                : decisionItems().filter((item) => parseModelSource(item.value || item.id).source === row.source);
+        }
         return sourceId(row) ? (catalogs.get(catalogKey(row))?.items || [])
             : catalog.items.filter((item) => parseModelSource(item.value || item.id).source === row.source);
     }
@@ -218,7 +252,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
 
     function detailsHtml(row) {
-        if (!showContext) return '';
+        // Context and response limits describe chat routes; a decision model answers typed questions only.
+        if (!showContext || isDecisionSlot(row.slot)) return '';
         return `<details class="model-role-details"><summary>Context &amp; processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, processingPreference))}</span></summary>
             <label class="ui-field">Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing"`, row.processing_preference)}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
@@ -269,6 +304,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 </div>
                 ${browseModels ? '<p class="ui-field-help">Local uses the built-in local runtime on this machine.</p>' : ''}
                 ${slot.slot === 'fallback' ? '<p class="model-role-copy">Tried in this order when the acting model refuses, cannot be reached or loses its answer. A wait starts only when none of them answers.</p>' : ''}
+                ${isDecisionSlot(slot) ? `<p class="model-role-copy">${escapeHtml(slot.note || '')}</p>` : ''}
                 ${matching.map((row, index) => rowHtml(row, index, matching.length)).join('')}
             </section>`;
         }).join('');
@@ -292,7 +328,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const windowIdentity = JSON.stringify([responseIdentity, row.context]);
             if (row.windowIdentity !== windowIdentity) {
                 row.windowPreview = null;
-                if (showContext) void responseLimit(row, node);
+                if (showContext && !isDecisionSlot(row.slot)) void responseLimit(row, node);
                 row.windowIdentity = windowIdentity;
             }
             if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
@@ -319,12 +355,15 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const accountHtml = selectHtml('', [{ options: pins }], row.account);
             const accountOptions = accountHtml.slice(accountHtml.indexOf('>') + 1, accountHtml.lastIndexOf('</select>'));
             if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
+            // An Off decision row keeps each suggestion's source, so picking one also chooses where it runs.
+            const keepSource = isDecisionSlot(row.slot) && row.source === 'inherit';
             updateModelChooser(node.querySelector('[data-model-role-model]'), catalogModelOptions(itemsFor(row).map((item) => ({
-                ...item, value: parseModelSource(item.value || item.id).model,
+                ...item, value: keepSource ? String(item.value || item.id) : parseModelSource(item.value || item.id).model,
             }))));
-            if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
-            if (showContext) node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, processingPreference);
-            if (showContext) node.querySelector('[data-processing-capability]').textContent = processingCapabilityNote(row.processing_preference || processingPreference, currentItem(row)?.processing,
+            const details = showContext && !isDecisionSlot(row.slot);
+            if (details) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
+            if (details) node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, processingPreference);
+            if (details) node.querySelector('[data-processing-capability]').textContent = processingCapabilityNote(row.processing_preference || processingPreference, currentItem(row)?.processing,
                 catalog.model_sources.find((source) => source.id === sourceId(row))?.processingPreferences);
             const status = node.querySelector('[data-model-role-status]');
             const rowCatalog = catalogs.get(catalogKey(row));
@@ -333,7 +372,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const own = Boolean(sourceId(row) && rowCatalog);
             const note = catalogReadNote(own ? rowCatalog : catalog, { compact: !own });
             status.textContent = row.local ? 'Uses the local runtime.'
-                : keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : `Uses ${inheritName(row)}.`)
+                : keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : `${inheritLabel(row)}.`)
                     : sourceId(row) ? (rowCatalog?.read_state === 'ok' && !rowCatalog.items.length
                         ? 'No models were listed for this source. Your selection is kept.'
                         : 'Uses your subscription. No API key required.') : '');
@@ -472,7 +511,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = effectiveSource(row);
                 if (!row.model && !['main', 'fallback'].includes(row.slot.slot)) row.source = 'inherit';
-                if (row.model.includes('::')) Object.assign(row, parseModelSource(row.model));
+                if (row.model.includes('::')) {
+                    Object.assign(row, parseModelSource(row.model));
+                    // A picked decision model chose its source too; the field then shows the model alone.
+                    if (isDecisionSlot(row.slot)) input.value = row.model;
+                }
                 changed(row.slot.slot); updateCatalogViews();
                 for (const item of rows) void refreshRow(item);
             });

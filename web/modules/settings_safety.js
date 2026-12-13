@@ -180,8 +180,11 @@ export function takeCheckerChanges(body, current = {}, mark = recheckDraft()) {
     if (!keys.length) return null;
     keys.forEach((key) => { delete body[key]; });
     const model = String(settings[SAFETY_MODEL_KEY] ?? '');
+    const fastDecision = String(settings.OUROBOROS_MODEL_FAST_DECISION ?? '');
     const saved = [
         SAFETY_MODEL_KEY in settings ? (model ? `Safety Supervisor model saved as ${modelName(model)}.` : 'Safety Supervisor uses the Light model.') : '',
+        'OUROBOROS_MODEL_FAST_DECISION' in settings
+            ? (fastDecision ? `Fast decision model saved as ${modelName(fastDecision)}.` : 'Fast decision model turned off.') : '',
         markChanged && settings.OUROBOROS_SUBAGENTS ? (mark ? 'Second check saved.' : 'Second check turned off.') : '',
     ];
     return { settings, saved: saved.filter(Boolean).join(' '), allowEmptyReviewPool };

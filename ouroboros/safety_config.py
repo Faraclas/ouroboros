@@ -32,6 +32,11 @@ def _resolved_safety_configuration(values: dict) -> tuple:
     model = model.removesuffix(" (local)")
     options = tuple(model_role_option(key, "safety", settings=values)
                     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY))
+    # The fast-decision pre-screen model is owner-controlled with the checker it would screen for;
+    # it inherits nothing, so it is read as written, with its own role options.
+    fast_decision = (str(values.get("OUROBOROS_MODEL_FAST_DECISION") or "").strip(),
+                     tuple(model_role_option(key, "fast_decision", settings=values)
+                           for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)))
     raw = values.get("OUROBOROS_SUBAGENTS")
     recheck = ()
     if raw:
@@ -44,7 +49,7 @@ def _resolved_safety_configuration(values: dict) -> tuple:
     return (model, local, options, recheck,
             normalize_safety_mode(values["OUROBOROS_SAFETY_MODE"]),
             normalize_safety_mode(values["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]),
-            str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""))
+            str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""), fast_decision)
 
 
 def safety_configuration_requires_owner(previous: dict, settings: dict, *, before: dict | None = None,
