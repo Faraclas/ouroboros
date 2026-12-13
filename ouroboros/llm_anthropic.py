@@ -476,14 +476,16 @@ class _AnthropicLaneMixin:
             "messages": messages, "max_tokens": max_tokens,
         }
         effort = normalize_reasoning_effort(reasoning_effort)
+        thinking_enabled = False
         if effort == "none":
             payload["thinking"] = {"type": "disabled"}
         elif effort:
+            thinking_enabled = True
             payload["thinking"] = {"type": "adaptive"}
             payload["output_config"] = {"effort": "low" if effort == "minimal" else effort}
         if system:
             payload["system"] = system
-        if temperature is not None:
+        if temperature is not None and not (thinking_enabled and target.get("_temperature_from_hint")):
             payload["temperature"] = temperature
         anthropic_tools = self._build_anthropic_tools(tools)
         if anthropic_tools:

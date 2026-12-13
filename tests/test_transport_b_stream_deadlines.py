@@ -1171,6 +1171,7 @@ def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated
         assert release.wait(5)
         yield from original_iter(**kwargs)
     response.iter_content = chunks
+    monkeypatch.setattr("ouroboros.llm.in_worker_process", lambda: False)
     monkeypatch.setattr(requests, "post", lambda *a, **kw: response)
     client = LLMClient()
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("anthropic"))

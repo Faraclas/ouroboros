@@ -79,9 +79,11 @@ def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
 def resolve_temperature(target: Dict[str, Any], explicit: Optional[float], hint: Optional[float]) -> Optional[float]:
     """Resolve a nonbinding hint only after the invocation's effective route.
 
-    Raw operations and translated Copilot Responses defer hints to provider
-    defaults. Explicit values remain caller intent, including zero; this does
-    not assert provider acceptance or alter existing optional-field recovery.
+    Raw operations and translated Responses routes defer hints to provider
+    defaults here (native Anthropic also defers hints in ``llm_anthropic`` when
+    thinking is enabled). Explicit values remain caller intent, including zero;
+    this does not assert provider acceptance or alter existing optional-field
+    recovery.
     """
     from ouroboros.copilot_responses import uses_copilot_responses
 

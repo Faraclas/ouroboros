@@ -212,8 +212,8 @@ class LLMClient(
 
         ``default_temperature`` is a host hint, unlike explicit ``temperature``.
         Resolve it on this invocation's effective route after any model wait:
-        raw operations and translated Copilot Responses defer hints to provider
-        defaults; explicit values win, with existing optional-field recovery.
+        raw, translated Responses, and thinking Anthropic routes defer hints to
+        provider defaults; explicit values win, with optional-field recovery.
 
         ``model_turn_state`` is the caller's optional active-turn transport slot
         (``llm_claudexor.ModelTurnState``); this seam is where a dispatch that

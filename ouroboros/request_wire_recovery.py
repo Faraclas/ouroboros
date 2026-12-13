@@ -86,6 +86,10 @@ _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
                                r"|\b(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
 _PRESCRIBED_NONE_EFFORT = re.compile(r"\bset\s+reasoning_effort\s+to\s+['\"]?none['\"]?")
+_THINKING_TEMPERATURE_REFUSAL = re.compile(
+    r"\btemperature\b[^.\n]{0,80}\b(?:only be set to 1|must be (?:unset|1)|not (?:be )?set|cannot be (?:set|used)|incompatible)\b[^.\n]{0,80}\bthinking\b"
+    r"|\bthinking\b[^.\n]{0,80}\btemperature\b[^.\n]{0,80}\b(?:only be set to 1|must be (?:unset|1)|not (?:be )?set|cannot be (?:set|used)|incompatible)\b"
+)
 _NON_COMPATIBILITY_4XX = frozenset({401, 402, 403, 408, 409, 425, 429})
 _NON_REASONING_OPTIONAL_FIELDS = tuple(
     field for field in OPTIONAL_REQUEST_FIELDS
@@ -240,34 +244,39 @@ def _profile(
     )
 
 
+_EFFORT_DROP_FIELDS = frozenset({"reasoning_effort", "thinking", "output_config", NESTED_REASONING_FIELD})
+_EFFORT_VALUE_PATH = {
+    "reasoning_effort": "reasoning_effort",
+    NESTED_REASONING_FIELD: "extra_body.reasoning.effort",
+    "anthropic.adaptive": "output_config.effort",
+}
+
+
+def _apply_spec_action(dialect: str, effort: str, action: Mapping[str, Any]) -> Tuple[str, str]:
+    kind = action.get("kind")
+    if kind == "replace_dialect":
+        return str(action.get("to") or dialect), effort
+    if kind == "set_value":
+        return dialect, apply_effort_action(effort, action)
+    if kind == "drop_field" and _EFFORT_DROP_FIELDS.intersection(action.get("fields") or ()):
+        return dialect, "provider_default"
+    return dialect, effort
+
+
 def _candidate_spec_for_action(
     payload: Mapping[str, Any],
     action: Mapping[str, Any],
     *,
     force_task_local: bool = False,
 ) -> WireCandidateSpec:
-    dialect = infer_tool_dialect(payload)
-    effort = payload_effort(payload) or "provider_default"
-    if action.get("kind") == "replace_dialect":
-        dialect = str(action.get("to") or dialect)
-    elif action.get("kind") == "set_value":
-        effort = apply_effort_action(effort, action)
-    elif action.get("kind") == "drop_field":
-        fields = set(action.get("fields") or ())
-        if fields & {
-            "reasoning_effort", "thinking", "output_config", NESTED_REASONING_FIELD,
-        }:
-            effort = "provider_default"
+    dialect, effort = _apply_spec_action(
+        infer_tool_dialect(payload), payload_effort(payload) or "provider_default", action,
+    )
     reason_code = str(action.get("reason_code") or "provider_recovery_succeeded")
     task_local = force_task_local or reason_code == "task_local_availability_fallback"
     if task_local:
         reason_code = "task_local_availability_fallback"
-    return WireCandidateSpec(
-        dialect,
-        effort,
-        reason_code,
-        task_local=task_local,
-    )
+    return WireCandidateSpec(dialect, effort, reason_code, task_local=task_local)
 
 
 def _bind_with_applications(
@@ -281,27 +290,10 @@ def _bind_with_applications(
     fixed_ordinal: Optional[int] = None,
 ) -> WireCandidateManifest:
     if fixed_spec is not None:
-        effort = requested_effort
-        dialect = fixed_spec.tool_dialect
+        dialect, effort = fixed_spec.tool_dialect, requested_effort
         for item in applications:
-            action = item.action
-            if action.get("kind") == "set_value":
-                effort = apply_effort_action(effort, action)
-            elif action.get("kind") == "drop_field" and set(
-                action.get("fields") or ()
-            ) & {
-                "reasoning_effort", "thinking", "output_config",
-                NESTED_REASONING_FIELD,
-            }:
-                effort = "provider_default"
-            elif action.get("kind") == "replace_dialect":
-                dialect = str(action.get("to") or dialect)
-        spec = WireCandidateSpec(
-            dialect,
-            effort,
-            fixed_spec.reason_code,
-            fixed_spec.task_local,
-        )
+            dialect, effort = _apply_spec_action(dialect, effort, item.action)
+        spec = WireCandidateSpec(dialect, effort, fixed_spec.reason_code, fixed_spec.task_local)
         return bind_wire_candidate(
             target=target,
             api_surface=api_surface,
@@ -459,12 +451,7 @@ def _records_for_step(
     requested_effort: str,
 ) -> Tuple[Tuple[RequestWireProfile, Mapping[str, Any]], ...]:
     profiles = [_profile(target, payload, api_surface)]
-    carrier = profiles[0].reasoning_carrier
-    value_path = {
-        "reasoning_effort": "reasoning_effort",
-        NESTED_REASONING_FIELD: "extra_body.reasoning.effort",
-        "anthropic.adaptive": "output_config.effort",
-    }.get(carrier, "")
+    value_path = _EFFORT_VALUE_PATH.get(profiles[0].reasoning_carrier, "")
     if value_path:
         profiles.append(_profile(target, payload, api_surface, value_field=value_path))
     selected = []
@@ -896,6 +883,16 @@ def _classify_action(
         })
     thinking_refused = (profile.reasoning_carrier == "reasoning_effort" and not evidence.param
                         and bool(_THINKING_REFUSAL.search(low)))
+    if (profile.reasoning_carrier in _EFFORT_VALUE_PATH
+            and payload_effort(payload) not in {"", "none"}
+            and evidence.param in {"", "temperature"} and _field_is_present(payload, "temperature")
+            and not _value_rejection(evidence) and _THINKING_TEMPERATURE_REFUSAL.search(low)):
+        scoped = (profile if profile.reasoning_carrier == "anthropic.adaptive" else _profile(
+            registered.target, payload, profile.api_surface, value_field=_EFFORT_VALUE_PATH[profile.reasoning_carrier],
+        ))
+        return PendingWireAction(scoped, {
+            "kind": "drop_field", "fields": ["temperature"], "reason_code": "provider_unsupported_field",
+        })
     if not low or not (evidence.value_constraint or thinking_refused or any(marker in low for marker in (
         *_VALUE_REJECTION_MARKERS,
         *_CAPABILITY_REJECTION_MARKERS,
@@ -920,12 +917,8 @@ def _classify_action(
             "reason_code": "provider_unsupported_field",
         })
     error_tokens = _error_tokens(low)
-    value_path = {
-        "reasoning_effort": "reasoning_effort",
-        NESTED_REASONING_FIELD: "extra_body.reasoning.effort",
-        "anthropic.adaptive": "output_config.effort",
-        "anthropic.disabled": "thinking",
-    }.get(profile.reasoning_carrier, "")
+    value_path = _EFFORT_VALUE_PATH.get(profile.reasoning_carrier,
+                                        "thinking" if profile.reasoning_carrier == "anthropic.disabled" else "")
     aliases = {value_path, value_path.removeprefix("extra_body."),
                value_path.removeprefix("extra_body.").split(".")[0]}
     if value_path:
