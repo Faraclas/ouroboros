@@ -17,8 +17,10 @@ install cannot derive stays unknown there, never zero here.
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any, Iterable, Mapping, Optional
 
 from ouroboros.decision_models import (
@@ -28,7 +30,9 @@ from ouroboros.decision_models import (
 
 DEFAULT_DECISION_TIMEOUT_SEC = 30.0
 _PROTOCOL_CACHE_TTL_SEC = 3600.0
-_PROTOCOL_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+# (credential scope, base URL, model) -> (monotonic time, protocol). The scope is a digest of the
+# key sent, never the key itself, so two accounts on one base URL never share metadata.
+_PROTOCOL_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
 _QUESTION_TYPES = ("choice", "predicate", "score")
 _PROBE_REASON_CLASSES = {
     "No credits": "no_credits", "Invalid key": "auth", "Access denied": "access_denied",
@@ -159,7 +163,23 @@ def _systemone_payload(model: str, state: Any, questions: list[_Question], image
 
 
 def _number(value: Any) -> Optional[float]:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A present JSON number as a finite float; absent or non-numeric is None. NaN, infinity or a
+    number too large for a float raise ValueError, so the decode boundary reports malformed_response
+    instead of silently dropping the value."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("number out of float range") from exc
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def _unit(value: Optional[float]) -> bool:
+    """Absent, or a probability-like value in [0, 1] (NaN and infinities fail the comparison)."""
+    return value is None or 0.0 <= value <= 1.0
 
 
 def _openai_answers(body: dict, questions: list[_Question]) -> dict[str, DecisionAnswer]:
@@ -202,6 +222,10 @@ def _answers_question(answer: Optional[DecisionAnswer], q: _Question) -> bool:
     """An answer counts only when it is an explicit refusal or the kind asked with an in-range value."""
     if answer is None:
         return False
+    # A refusal answers nothing, but any number it carries is still range-checked: a caller must
+    # never read an out-of-range confidence from an ok result.
+    if not _unit(answer.confidence) or not all(_unit(p) for p in answer.probabilities.values()):
+        return False
     if answer.refused:
         return True
     if answer.kind != q.kind:
@@ -210,7 +234,7 @@ def _answers_question(answer: Optional[DecisionAnswer], q: _Question) -> bool:
         offered = {label for label, _ in q.options}
         return answer.choice in offered and set(answer.probabilities) <= offered
     if q.kind == "predicate":
-        return answer.probability is not None and 0.0 <= answer.probability <= 1.0
+        return answer.probability is not None and _unit(answer.probability)
     return (answer.score is not None and 0.0 <= answer.score <= len(q.options) - 1
             and set(answer.probabilities) <= {label for label, _ in q.options})
 
@@ -227,13 +251,24 @@ def _primary(answer: DecisionAnswer) -> tuple[str, Optional[float]]:
     return "", answer.confidence
 
 
+def _credential_scope(base: str, key: str) -> str:
+    """Copilot's own catalog scope where it applies, else a digest of (base, key); '' without a key."""
+    from ouroboros.copilot_model_limits import metadata_scope
+
+    if not key:
+        return ""
+    return metadata_scope(base, key) or sha256(
+        json.dumps([base.rstrip("/"), key], ensure_ascii=False).encode()).hexdigest()
+
+
 def _metadata_protocol(target: Mapping[str, Any], timeout: float) -> str:
     """Read the route's own model metadata (non-generating GET); cache a found protocol an hour."""
     import httpx
     from ouroboros.net_transport import verify_kwargs
 
     base, model, key = (str(target.get(name) or "").strip() for name in ("base_url", "resolved_model", "api_key"))
-    cached = _PROTOCOL_CACHE.get((base, model))
+    cache_key = (_credential_scope(base, key), base, model)
+    cached = _PROTOCOL_CACHE.get(cache_key)
     if cached and time.monotonic() - cached[0] < _PROTOCOL_CACHE_TTL_SEC:
         return cached[1]
     origin = azure_foundry_origin(base)
@@ -252,7 +287,7 @@ def _metadata_protocol(target: Mapping[str, Any], timeout: float) -> str:
             protocol = listed_decision_protocol(next(
                 (item for item in response.json().get("data") or [] if item.get("id") == model), {}))
     if protocol:
-        _PROTOCOL_CACHE[(base, model)] = (time.monotonic(), protocol)
+        _PROTOCOL_CACHE[cache_key] = (time.monotonic(), protocol)
     return protocol
 
 

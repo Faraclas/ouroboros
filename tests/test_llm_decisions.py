@@ -204,6 +204,49 @@ def test_score_levels_must_be_the_offered_ones(monkeypatch):
     assert result.ok and result.label == "high" and result.answers["sev"].probabilities == {"low": 0.1, "high": 0.9}
 
 
+_NAN, _INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize("protocol,body,question", [
+    # OpenAI Decisions wire: confidence, predicate probability and per-option probabilities.
+    (OPENAI_DECISIONS, {"answers": [{"type": "choice", "name": "route", "choice": "billing", "confidence": 1.2}]}, 0),
+    (OPENAI_DECISIONS, {"answers": [{"type": "choice", "name": "route", "choice": "billing", "confidence": -0.1}]}, 0),
+    (OPENAI_DECISIONS, {"answers": [{"type": "choice", "name": "route", "choice": "billing", "confidence": _NAN}]}, 0),
+    (OPENAI_DECISIONS, {"answers": [{"type": "choice", "name": "route", "choice": "billing",
+                                     "probabilities": [{"value": "billing", "probability": 1.5}]}]}, 0),
+    (OPENAI_DECISIONS, {"answers": [{"type": "choice", "name": "route", "choice": "billing",
+                                     "probabilities": [{"value": "billing", "probability": _INF}]}]}, 0),
+    (OPENAI_DECISIONS, {"answers": [{"type": "predicate", "name": "prod", "probability": _NAN}]}, 1),
+    (OPENAI_DECISIONS, {"answers": [{"type": "predicate", "name": "prod", "probability": 1.01}]}, 1),
+    (OPENAI_DECISIONS, {"answers": [{"type": "predicate", "name": "prod", "probability": 0.4, "confidence": _INF}]}, 1),
+    (OPENAI_DECISIONS, {"answers": [{"type": "predicate", "name": "prod", "probability": 10 ** 400}]}, 1),
+    (OPENAI_DECISIONS, {"answers": [{"type": "score", "name": "sev", "score": 0.5,
+                                     "probabilities": [{"label": "low", "probability": -0.2},
+                                                       {"label": "high", "probability": 0.9}]}]}, 2),
+    (OPENAI_DECISIONS, {"answers": [{"type": "score", "name": "sev", "score": _NAN}]}, 2),
+    (OPENAI_DECISIONS, {"answers": [{"type": "refusal", "name": "route", "confidence": 1.5}]}, 0),  # refusal too
+    # SystemOne wire: noul, confidence and probabilities maps.
+    (SYSTEMONE, {"answers": {"prod": {"type": "noul", "noul": -_INF}}}, 1),
+    (SYSTEMONE, {"answers": {"prod": {"type": "noul", "noul": 2.0}}}, 1),
+    (SYSTEMONE, {"answers": {"route": {"type": "choice", "choice": "billing", "confidence": 3.0}}}, 0),
+    (SYSTEMONE, {"answers": {"sev": {"type": "score", "score": 1.0, "probabilities": {"0": _NAN, "1": 0.9}}}}, 2),
+    (SYSTEMONE, {"answers": {"sev": {"type": "score", "score": 1.0, "probabilities": {"0": 0.1, "1": 1.9}}}}, 2),
+])
+def test_out_of_range_or_non_finite_numbers_are_malformed(monkeypatch, protocol, body, question):
+    """A Safety pre-screen thresholds these values: nothing outside finite [0, 1] may pass as a decision."""
+    _route(monkeypatch, COPILOT if protocol == OPENAI_DECISIONS else FOUNDRY, body)
+    result = decisions.decide("openai-compatible::x", "s", [QUESTIONS[question]], protocol=protocol)
+    assert (result.ok, result.error_class, result.confidence) == (False, "malformed_response", None)
+
+
+def test_boundary_probabilities_remain_valid(monkeypatch):
+    _route(monkeypatch, COPILOT, {"answers": [{"type": "choice", "name": "route", "choice": "billing", "confidence": 1,
+                                               "probabilities": [{"value": "billing", "probability": 1.0},
+                                                                 {"value": "engineering", "probability": 0}]}]})
+    result = decisions.decide("openai-compatible::x", "s", [QUESTIONS[0]], protocol=OPENAI_DECISIONS)
+    assert result.ok and (result.label, result.confidence) == ("billing", 1.0)
+
+
 def test_redirect_is_refused_not_followed(monkeypatch):
     seen = {}
 
@@ -285,6 +328,34 @@ def test_protocol_comes_from_route_metadata_and_is_cached(monkeypatch):
     _route(monkeypatch, {**COPILOT, "resolved_model": "gpt-6-luna"}, OPENAI_BODY)
     result = decisions.decide("openai-compatible::gpt-6-luna", "s", QUESTIONS)
     assert (result.ok, result.error_class) == (False, "unsupported_model")
+
+
+@pytest.mark.parametrize("target", [COPILOT, FOUNDRY])
+def test_protocol_cache_is_scoped_to_the_credential(monkeypatch, target):
+    """Two accounts on one base URL never share metadata, and the cache never retains a raw key."""
+    decisions._PROTOCOL_CACHE.clear()
+    seen_keys = []
+    model = target["resolved_model"]
+
+    def handler(request):
+        key = request.headers.get("api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
+        seen_keys.append(key)
+        if "/openai/deployments" in request.url.path:
+            name = "Microsoft-Decision-1.1" if key == "account-a" else "gpt-6-luna"
+            return httpx.Response(200, json={"data": [{"id": model, "model": name}]})
+        endpoint = "/v1/systemone" if key == "account-a" else "/v1/decisions"
+        return httpx.Response(200, json={"data": [{"id": model, "supported_endpoints": [endpoint]}]})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    first, second = {**target, "api_key": "account-a"}, {**target, "api_key": "account-b"}
+    assert decisions._metadata_protocol(first, 5) == SYSTEMONE
+    assert decisions._metadata_protocol(second, 5) == OPENAI_DECISIONS  # not account-a's cached answer
+    assert decisions._metadata_protocol(first, 5) == SYSTEMONE
+    assert decisions._metadata_protocol(second, 5) == OPENAI_DECISIONS
+    assert seen_keys == ["account-a", "account-b"]  # each account read once, then served from its own entry
+    assert len(decisions._PROTOCOL_CACHE) == 2
+    assert not any(key in str(cache_key) for cache_key in decisions._PROTOCOL_CACHE for key in ("account-a", "account-b"))
 
 
 def test_real_accounting_seam_settles_reported_usage(monkeypatch):
