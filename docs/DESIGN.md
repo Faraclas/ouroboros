@@ -102,10 +102,12 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    from room between and inside objects and from the absence of lines. Nothing is
    faded to say "not yet known"; it says so in words or with an unlit mark.
 6. **Colour answers touch.** A press answers with the capsule's own colour, never a
-   sink or a lift; live work loops as three moving dots, the one status motion; a
-   loader that is not work (history, reconnecting, a widget refreshing) keeps its own
-   progress signal; nothing else animates by itself, and a state change never moves a
-   neighbour, resizes a bar or changes a height.
+   sink or a lift; live work loops as three moving dots and the owner's amber dot
+   pulses smoothly (`[data-shape="dot"][data-hue="owner"]` across sidebar, header,
+   and cards, owner 14 December 2026); a loader that is not work (history,
+   reconnecting, a widget refreshing) keeps its own progress signal; nothing else
+   animates by itself, and a state change never moves a neighbour, resizes a bar
+   or changes a height.
 
 **Seed (light | dark)**
 
@@ -144,7 +146,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   controls and a setting's value.
 - Space: 4 / 8 / 12 / 16 / 24; 14 between messages; 12 x 18 inside a bubble.
 - Motion: 120 ms for colour and shadow (`--motion-tone`); no press motion; the
-  three-dot loop only while work runs. A surface that comes, goes or fades rides one
+  three-dot loop only while work runs and the smooth opacity pulse on the owner's
+  amber dot (`[data-shape="dot"][data-hue="owner"]`). A surface that comes, goes or fades rides one
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms, a menu or the work list; what leaves eases
   in); it moves by position, opacity and a small scale, never blur. Three folds change a
@@ -871,8 +874,10 @@ status sentence's or a composer chip's dot is its tone, §4).
 - **Words carry the meaning.** A mark is decorative (`aria-hidden`); the word
   beside it or the place's accessible name says the same fact ("Working · new
   messages", "Something here waits for you"), so colour is never the only channel.
-- **Motion.** Only *moving* loops; reduced motion stops the wave, and the moving
-  dots then stand at full strength, apart from the still ones. A mark that changes
+- **Motion.** *Moving* rides its wave and the owner's amber *dot*
+  (`[data-shape="dot"][data-hue="owner"]`) breathes with a smooth fade-in/fade-out
+  pulse (owner 14 December 2026); reduced motion stops both, leaving moving dots
+  at full strength apart from still ones and the owner's dot solid amber. A mark that changes
   shape on a live chip keeps the moving dots' width, so the word beside it never
   moves. A status sentence's own dot (`.ui-status`, Settings sentences) is drawn by
   its CSS at the same 7 px in the same hues; idle `Online` and its dot use ordinary

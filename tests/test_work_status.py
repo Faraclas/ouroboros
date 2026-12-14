@@ -666,3 +666,51 @@ def test_the_works_turn_and_mains_attention_share_one_rule():
         waits, resume = owner_actions(item)
         owner_turns = [turn for turn in ws.classify_member(item)["turn"] if turn["kind"] == "action"]
         assert bool(owner_turns) is bool(waits or resume), item["activity_id"]
+
+
+def test_roll_up_room_surfaces_extra_turn_for_idle_and_deduplicates_live_questions():
+    extra = [{"kind": "question", "task_id": "done-1", "quiz_id": "q-1"}]
+    idle = ws.roll_up_room([], complete=True, extra_turn=extra)
+    assert idle["activity"] == "idle" and idle["mark"] == "none" and idle["amber"] is True
+    assert idle["works"] == [] and idle["turn"] == extra
+
+    unconfirmed = ws.roll_up_room([], complete=False, extra_turn=extra)
+    assert unconfirmed["activity"] == "unknown" and unconfirmed["mark"] == "ring" and unconfirmed["amber"] is True
+    assert unconfirmed["turn"] == extra
+
+    # A live work already carrying the same (task_id, quiz_id) is not duplicated; a distinct question joins it.
+    live_work = _work("waiting", turn=[{"kind": "question", "task_id": "live-1", "quiz_id": "q-live"}], work_id="live-1")
+    mixed = ws.roll_up_room(
+        [live_work],
+        extra_turn=[
+            {"kind": "question", "task_id": "live-1", "quiz_id": "q-live"},
+            {"kind": "question", "task_id": "done-1", "quiz_id": "q-1"},
+        ],
+    )
+    assert mixed["amber"] is True and len(mixed["turn"]) == 2
+    assert [(t["task_id"], t.get("quiz_id")) for t in mixed["turn"]] == [("live-1", "q-live"), ("done-1", "q-1")]
+
+
+def test_works_snapshot_surfaces_unanswered_owner_questions_in_idle_and_busy_rooms(stored, tmp_path):
+    questions = [
+        # Idle project room with a finished task's unanswered question (project_chat_id routes to room 77, not Main 1).
+        {"task_id": "done-p", "quiz_id": "q-1", "quiz_state": "expired_terminal", "project_chat_id": 77, "chat_id": 1},
+        # Main's own native open question routes to room 1.
+        {"task_id": "done-m", "quiz_id": "q-2", "quiz_state": "open", "chat_id": 1, "native": True},
+        # Settled questions kept only for delivery debt do not light up room amber.
+        {"task_id": "settled-1", "quiz_id": "q-3", "quiz_state": "answered", "project_chat_id": 88, "chat_id": 1},
+        {"task_id": "settled-2", "quiz_id": "q-4", "quiz_state": "closed", "project_chat_id": 88, "chat_id": 1},
+        # Live room with a non-waiting work plus an older unanswered question.
+        {"task_id": "older-in-42", "quiz_id": "q-5", "quiz_state": "open", "project_chat_id": 42, "chat_id": 1},
+    ]
+    snap = wp.works_snapshot(tmp_path, [row("live-42", "working", chat_id=42)], {}, current_questions=questions)
+    assert "88" not in snap["rooms"], "settled questions must not create an amber room"
+    proj_room = snap["rooms"]["77"]
+    assert proj_room["activity"] == "idle" and proj_room["mark"] == "none" and proj_room["amber"] is True
+    assert proj_room["turn"] == [{"kind": "question", "task_id": "done-p", "quiz_id": "q-1"}]
+    main_room = snap["rooms"]["1"]
+    assert main_room["activity"] == "idle" and main_room["amber"] is True
+    assert main_room["turn"] == [{"kind": "question", "task_id": "done-m", "quiz_id": "q-2"}]
+    busy_room = snap["rooms"]["42"]
+    assert busy_room["activity"] == "working" and busy_room["mark"] == "moving" and busy_room["amber"] is True
+    assert busy_room["turn"] == [{"kind": "question", "task_id": "older-in-42", "quiz_id": "q-5"}]

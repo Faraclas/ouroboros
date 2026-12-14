@@ -56,3 +56,19 @@ def test_an_empty_install_emits_every_work_field(gateway):  # noqa: F811
     data = gateway.client.get("/api/state").json()
     assert data["works"] == [] and data["rooms"] == {} and data["works_complete"] is True and data["works_gaps"] == []
     assert data["work_summary"]["confirmed"] is True
+
+
+def test_state_surfaces_unanswered_project_question_into_idle_room_amber(gateway):  # noqa: F811
+    from ouroboros.owner_quiz import reconcile_terminal
+    from tests.test_main_state_projection import _ask
+
+    project, task = _ask(gateway, "finished-ask")
+    write_task_result(gateway.root, task["id"], "completed", result="Done with open question")
+    reconcile_terminal(gateway.root, task["id"])
+
+    data = gateway.client.get("/api/state").json()
+    assert data["works"] == [] and data["works_complete"] is True
+    room = data["rooms"][str(project["chat_id"])]
+    assert room["activity"] == "idle" and room["mark"] == "none" and room["amber"] is True
+    assert room["turn"] == [{"kind": "question", "task_id": task["id"], "quiz_id": "format"}]
+    assert "1" not in data["rooms"], "project question lights up its Project room, not Main's row"

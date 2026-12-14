@@ -210,8 +210,8 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                         assert chip["color"] == tokens[TONE_INK[tone]], (name, chip, tokens)
                         # A mark in the ink hue takes the chip's own text colour; a fact's dot its saturated hue.
                         assert chip["markColor"] == (chip["color"] if hue == "ink" else tokens[HUE_INK[hue]]), (name, chip)
-                        moving = shape == "moving" and motion != "reduce"
-                        assert (chip["animation"] != "none") == moving, (name, motion, chip)
+                        animated = (shape == "moving" or (shape == "dot" and hue == "owner")) and motion != "reduce"
+                        assert (chip["animation"] != "none") == animated, (name, motion, chip)
                     # A live chip keeps the moving dots' width when the owner's dot takes their place: Working stays put.
                     assert abs(chips["parent"]["width"] - chips["working"]["width"]) <= 0.5, (chips["parent"], chips["working"])
                     # The unconfirmed ring is faint.

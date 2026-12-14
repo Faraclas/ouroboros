@@ -186,10 +186,17 @@ def test_sidebar_activity_census_and_navigation(subscription_ui, width, theme, r
         assert len(shown) == {'moving': 3, 'still': 3, 'pause': 2}.get(shape, 1), (project, shape, paint)
         for index, dot in enumerate(shown):
             assert (dot['width'], dot['height']) == size, (project, dot)
-            assert dot['animation'] == ('status-mark-bounce' if shape == 'moving' and not reduced else 'none')
+            expected_anim = (
+                'status-mark-bounce' if shape == 'moving' and not reduced
+                else 'status-mark-owner-pulse' if shape == 'dot' and hue == 'owner' and not reduced
+                else 'none'
+            )
+            assert dot['animation'] == expected_anim
             if shape == 'moving' and not reduced:
                 assert dot['duration'] == '1.15s'
                 assert float(dot['delay'].removesuffix('s')) == pytest.approx(index * .15)
+            elif shape == 'dot' and hue == 'owner' and not reduced:
+                assert dot['duration'] == '1.8s'
 
     def capture(suffix):
         setup_browser.capture(page, f'sidebar-{theme}-{width}-{reduced}-{suffix}')

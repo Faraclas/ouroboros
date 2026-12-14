@@ -389,7 +389,7 @@ def test_wait_reconnect_preserves_unsubmitted_form_without_context_or_animation(
     ui['emit'](ui['rows']['main-wait'])
     page.wait_for_function("() => document.querySelector('.chat-live-card[data-model-waiting=\"1\"] .chat-live-phase')"
                            "?.dataset.chipTone === 'owner'")
-    assert _chip_look(waiting_card) == {'tone': 'owner', 'shape': 'dot', 'hue': 'owner', 'animation': 'none'}
+    assert _chip_look(waiting_card) == {'tone': 'owner', 'shape': 'dot', 'hue': 'owner', 'animation': 'status-mark-owner-pulse'}
     row.locator('[data-wait-change]').click()
     field = row.locator('[data-model-role-model]')
     field.wait_for()

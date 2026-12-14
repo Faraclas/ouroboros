@@ -486,13 +486,30 @@ def roll_up_work(work_id: str, members: List[Dict[str, Any]], *, episode: Mappin
     return work
 
 
-def roll_up_room(works: List[Mapping[str, Any]], *, complete: bool = True) -> Dict[str, Any]:
+def roll_up_room(works: List[Mapping[str, Any]], *, complete: bool = True,
+                 extra_turn: Iterable[Mapping[str, Any]] = ()) -> Dict[str, Any]:
     """One room from its works: the most active work speaks; whose turn it is never replaces it. The mark moves
     while anything in the room actually runs, a paused work's finishing review included: in a room, motion wins and
-    each work's row says the rest."""
+    each work's row says the rest. ``extra_turn`` carries room-level owner obligations (such as unanswered
+    ``owner_questions`` from finished or non-waiting tasks) so idle rooms still surface owner attention."""
+    turn = [{"work_id": work["work_id"], **item} for work in works for item in work["turn"]]
+    seen_questions = {(str(item.get("task_id") or ""), str(item.get("quiz_id") or ""))
+                      for item in turn if item.get("kind") == "question"}
+    seen_tasks_without_quiz = {task_id for task_id, quiz_id in seen_questions if task_id and not quiz_id}
+    for item in extra_turn or ():
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("kind") == "question":
+            task_id, quiz_id = str(item.get("task_id") or ""), str(item.get("quiz_id") or "")
+            if (task_id, quiz_id) in seen_questions or (task_id and task_id in seen_tasks_without_quiz):
+                continue
+            seen_questions.add((task_id, quiz_id))
+            if task_id and not quiz_id:
+                seen_tasks_without_quiz.add(task_id)
+        turn.append(dict(item))
     if not works:
         activity = "idle" if complete else "unknown"
-        return {"activity": activity, "transition": "none", "call": "", "turn": [], "amber": False,
+        return {"activity": activity, "transition": "none", "call": "", "turn": turn, "amber": bool(turn),
                 "mark": "none" if complete else "ring", "confirmed": complete, "works": []}
     known = [work["activity"] for work in works if work["activity"] != "unknown"]
     activity = min(known, key=_rank) if known else "unknown"
@@ -507,7 +524,6 @@ def roll_up_room(works: List[Mapping[str, Any]], *, complete: bool = True) -> Di
             and any(work["transition"] == "pausing" for work in working):
         transition = "pausing"
     calls = {work["call"] for work in working if work.get("call")}
-    turn = [{"work_id": work["work_id"], **item} for work in works for item in work["turn"]]
     confirmed = complete and all(work["confirmed"] for work in works)
     live = any(work.get("live") for work in works)
     unknown = any(tail.get("state") == "unknown" for work in works for tail in work.get("tails") or ())
@@ -519,7 +535,7 @@ def roll_up_room(works: List[Mapping[str, Any]], *, complete: bool = True) -> Di
 
 def roll_up_summary(rooms: Mapping[Any, Mapping[str, Any]], works: List[Mapping[str, Any]],
                     *, complete: bool = True) -> Dict[str, Any]:
-    """The tray's one line: counts by activity, how many wait for the owner, and confirmation."""
+    """The tray's one line: counts by activity, how many live works wait for the owner (excludes idle room-level questions), and confirmation."""
     counts = {activity: 0 for activity in ACTIVITY_ORDER}
     for work in works:
         counts[work["activity"] if work["activity"] in counts else "unknown"] += 1

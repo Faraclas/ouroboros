@@ -316,11 +316,42 @@ def _since(row: Mapping[str, Any]) -> Optional[float]:
         return None
 
 
+def _questions_by_room(current_questions: Iterable[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Group unanswered owner questions by their display room chat_id.
+
+    Project question pointers mirror into Main (``chat_id=1``) while carrying their owning room in
+    ``project_chat_id``; Main's native questions carry ``chat_id=1`` with no ``project_chat_id``.
+    Settled questions retained only for delivery debt do not light up room owner attention.
+    """
+    from ouroboros import owner_quiz
+
+    by_room: Dict[str, List[Dict[str, Any]]] = {}
+    for row in current_questions or ():
+        if not isinstance(row, Mapping):
+            continue
+        if not owner_quiz.current_question({"state": row.get("quiz_state")}):
+            continue
+        room = row.get("project_chat_id") or row.get("chat_id")
+        if not room:
+            continue
+        task_id = str(row.get("task_id") or "")
+        if not task_id:
+            continue
+        item: Dict[str, Any] = {"kind": "question", "task_id": task_id}
+        quiz_id = str(row.get("quiz_id") or "")
+        if quiz_id:
+            item["quiz_id"] = quiz_id
+        by_room.setdefault(str(room), []).append(item)
+    return by_room
+
+
 def works_snapshot(drive_root: Any, owners: Iterable[Mapping[str, Any]], raw_facts: Mapping[str, Mapping[str, Any]],
-                   *, complete: bool = True, bindings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                   *, complete: bool = True, bindings: Optional[Mapping[str, Any]] = None,
+                   current_questions: Optional[Iterable[Mapping[str, Any]]] = None) -> Dict[str, Any]:
     """``works``, ``rooms``, ``work_summary``, ``works_complete`` and ``works_gaps`` for ``/api/state``. Never raises."""
     try:
-        return _snapshot(drive_root, list(owners or ()), dict(raw_facts or {}), complete, bindings or {})
+        return _snapshot(drive_root, list(owners or ()), dict(raw_facts or {}), complete, bindings or {},
+                         current_questions=current_questions)
     except Exception:
         log.debug("Work projection unavailable for /api/state", exc_info=True)
         return {"works": [], "rooms": {}, "work_summary": ws.roll_up_summary({}, [], complete=False),
@@ -384,7 +415,8 @@ def _wait_targets(works: List[Dict[str, Any]], drive_root: Any) -> None:
 
 
 def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Mapping[str, Any]],
-              complete: bool, bindings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+              complete: bool, bindings: Optional[Mapping[str, Any]] = None,
+              *, current_questions: Optional[Iterable[Mapping[str, Any]]] = None) -> Dict[str, Any]:
     obs = _Observations(drive_root)
     rows: Dict[str, Dict[str, Any]] = {}
     for row in owners:
@@ -514,6 +546,9 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     by_room: Dict[str, List[Dict[str, Any]]] = {}
     for work in works:
         by_room.setdefault(str(work.get("room") or 0), []).append(work)
-    rooms = {chat: ws.roll_up_room(items, complete=complete) for chat, items in by_room.items()}
+    extra_turns = _questions_by_room(current_questions or ())
+    all_chats = list(dict.fromkeys([*by_room.keys(), *extra_turns.keys()]))
+    rooms = {chat: ws.roll_up_room(by_room.get(chat, []), complete=complete, extra_turn=extra_turns.get(chat, ()))
+             for chat in all_chats}
     return {"works": works, "rooms": rooms, "work_summary": ws.roll_up_summary(rooms, works, complete=complete),
             "works_complete": bool(complete), "works_gaps": obs.gaps}

@@ -185,3 +185,40 @@ test('sidebar name tone follows the same room projection as the chat header', ()
     const idle = reconcileProjectRooms(missing.rooms, { rooms: {}, works: [], works_complete: true, supervisor_ready: true });
     assert.equal((idle.rooms.get('42') || IDLE_SUMMARY).tone, 'online');
 });
+
+test('an idle room with an unanswered owner question surfaces amber attention in summarizeRoom and reconcileProjectRooms', () => {
+    const idleRoom = {
+        activity: 'idle', transition: 'none', call: '', mark: 'none', confirmed: true, works: [],
+        amber: true, turn: [{ kind: 'question', task_id: 'done-1', quiz_id: 'q-1' }],
+    };
+    const s = summarizeRoom(idleRoom, []);
+    assert.notEqual(s, IDLE_SUMMARY);
+    assert.deepEqual(s, {
+        mark: 'none',
+        owner: true,
+        word: '',
+        note: 'A question waits for your answer',
+        label: 'A question waits for your answer',
+        tone: 'online',
+    });
+    // Quiet idle room still collapses to IDLE_SUMMARY.
+    assert.equal(summarizeRoom({ ...idleRoom, amber: false, turn: [] }, []), IDLE_SUMMARY);
+
+    // reconcileProjectRooms keeps the idle-with-amber room and clears it once settled.
+    const next = reconcileProjectRooms(new Map(), {
+        supervisor_ready: true, works_complete: true, works: [], rooms: { '77': idleRoom },
+    });
+    assert.equal(next.complete, true);
+    assert.equal(next.rooms.get('77')?.owner, true);
+    assert.equal(next.rooms.get('77')?.label, 'A question waits for your answer');
+
+    // Projects header aggregate inherits owner=true without adding a spurious "Online" word.
+    const idx = buildProjectActivityIndex(next.rooms, [77, 78]);
+    assert.deepEqual([idx.aggregate.mark, idx.aggregate.owner, idx.aggregate.label],
+        ['none', true, 'A question waits for your answer']);
+
+    const cleared = reconcileProjectRooms(next.rooms, {
+        supervisor_ready: true, works_complete: true, works: [], rooms: {},
+    });
+    assert.equal(cleared.rooms.size, 0);
+});

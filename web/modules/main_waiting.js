@@ -224,8 +224,12 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const acts = list.length - asked;
         const word = acts === 0 ? (asked === 1 ? 'question' : 'questions')
             : asked === 0 ? (acts === 1 ? 'action' : 'actions') : 'waiting';
-        pill.querySelector('.chat-question-nav-count').textContent = String(list.length);
-        pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
+        const countEl = pill.querySelector('.chat-question-nav-count');
+        const countText = String(list.length);
+        if (countEl && countEl.textContent !== countText) countEl.textContent = countText;
+        const wordEl = pill.querySelector('.chat-question-nav-word');
+        const wordText = ` ${word}`;
+        if (wordEl && wordEl.textContent !== wordText) wordEl.textContent = wordText;
         pill.querySelector('.chat-question-nav-arrow')?.classList.toggle('down', placeOf(target) >= view().bottom);
         const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
             : fmt('{n} waiting for you: show the next one', { n: list.length });

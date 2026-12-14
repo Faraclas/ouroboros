@@ -898,26 +898,35 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     }
     function fitNames() {
         if (destroyed || !row?.dataset || capsules.some((capsule) => !capsule.isSettled())) return;
-        delete row.dataset.ownerCompact;
-        row.style.setProperty('--capsule-value-cap', '');
-        capsules.forEach((capsule) => capsule.measureName());
-        if (!wraps()) return;
-        row.dataset.ownerCompact = 'true';
-        const rowStyle = win?.getComputedStyle?.(row);
-        const room = widthOf(row) - px(rowStyle?.paddingLeft) - px(rowStyle?.paddingRight);
-        if (!(room > 0) || !wraps()) return;  // not laid out (the unit-test DOM), or the line holds
-        const kids = shownKids();
-        const over = kids.reduce((sum, kid) => sum + widthOf(kid), 0) + px(rowStyle?.columnGap) * (kids.length - 1) - room + 1;  // 1 px of slack
-        // The cap that takes `over` off the widest values, each cut to it (a water level).
-        const values = capsules.map((capsule) => widthOf(capsule.el.querySelector('.chat-capsule-value'))).sort((a, b) => b - a);
-        let cap = 0;
-        for (let k = 1, sum = 0; k <= values.length; k += 1) {
-            sum += values[k - 1];
-            cap = (sum - over) / k;
-            if (k === values.length || cap >= values[k]) break;
+        // Suppress .chat-capsule-value max-width transitions while measuring uncapped widths and committing
+        // --capsule-value-cap: an in-flight CSS transition would make wraps() read stale widths and oscillate
+        // the row height through ResizeObserver.
+        row.dataset.ownerFitting = 'true';
+        try {
+            delete row.dataset.ownerCompact;
+            row.style.setProperty('--capsule-value-cap', '');
+            capsules.forEach((capsule) => capsule.measureName());
+            if (!wraps()) return;
+            row.dataset.ownerCompact = 'true';
+            const rowStyle = win?.getComputedStyle?.(row);
+            const room = widthOf(row) - px(rowStyle?.paddingLeft) - px(rowStyle?.paddingRight);
+            if (!(room > 0) || !wraps()) return;  // not laid out (the unit-test DOM), or the line holds
+            const kids = shownKids();
+            const over = kids.reduce((sum, kid) => sum + widthOf(kid), 0) + px(rowStyle?.columnGap) * (kids.length - 1) - room + 1;  // 1 px of slack
+            // The cap that takes `over` off the widest values, each cut to it (a water level).
+            const values = capsules.map((capsule) => widthOf(capsule.el.querySelector('.chat-capsule-value'))).sort((a, b) => b - a);
+            let cap = 0;
+            for (let k = 1, sum = 0; k <= values.length; k += 1) {
+                sum += values[k - 1];
+                cap = (sum - over) / k;
+                if (k === values.length || cap >= values[k]) break;
+            }
+            row.style.setProperty('--capsule-value-cap', `${Math.max(0, Math.floor(cap))}px`);
+            row.dataset.ownerCompact = 'values';
+        } finally {
+            void row.offsetWidth;
+            delete row.dataset.ownerFitting;
         }
-        row.style.setProperty('--capsule-value-cap', `${Math.max(0, Math.floor(cap))}px`);
-        row.dataset.ownerCompact = 'values';
     }
     const shared = { showToast, refreshState, onLayout, onSettled: fitNames, win, doc };
     const contextEl = byId('context-mode');
@@ -996,7 +1005,10 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             textObserver?.disconnect();
             for (const control of controls) control.destroy();
             fold?.destroy();
-            if (row?.dataset) delete row.dataset.ownerCompact;
+            if (row?.dataset) {
+                delete row.dataset.ownerCompact;
+                delete row.dataset.ownerFitting;
+            }
             row?.style?.setProperty?.('--capsule-value-cap', '');
         },
     };

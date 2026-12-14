@@ -68,9 +68,9 @@ test('the markup form is the same decorative anatomy', () => {
     assert.match(statusMarkHtml('', { shape: 'sparkle', hue: 'gold' }), /data-shape="none" data-hue="ink" hidden>/);
 });
 
-test('the owner move a server room lists reads the same on the bar and the sidebar, an unconfirmed room included', () => {
+test('the owner move a server room lists reads the same on the bar and the sidebar, an unconfirmed or idle room included', () => {
     const turn = [{ kind: 'question', quiz_id: 'q-1', task_id: 't-1' }];
-    for (const activity of ['working', 'waiting', 'paused', 'unknown']) {
+    for (const activity of ['working', 'waiting', 'paused', 'unknown', 'idle']) {
         const listed = room(activity, { turn });
         const bar = roomStatusView({ room: listed, works: [] });
         const row = summarizeRoom(listed);
@@ -195,6 +195,10 @@ test('every moving mark rides one wave: its dots start on the document timeline,
     listeners.get('animationstart').fn({ animationName: 'status-mark-bounce', target: { parentElement: mark } });
     assert.deepEqual(mark.children.map((dot) => dot.animations[0].startTime), [0, 0, 0], 'all three dots, delays kept');
     assert.equal(other.startTime, 900);
+    const pulse = { animationName: 'status-mark-owner-pulse', startTime: 420 };
+    mark.children[0].animations = [pulse];
+    listeners.get('animationstart').fn({ animationName: 'status-mark-owner-pulse', target: { parentElement: mark } });
+    assert.equal(pulse.startTime, 0, 'owner pulse marks also share the document timeline');
     listeners.get('animationstart').fn({ animationName: 'thinking-pulse', target: { parentElement: mark } });
     dispose();
     assert.equal(listeners.has('animationstart'), false, 'the disposer removes the hook');

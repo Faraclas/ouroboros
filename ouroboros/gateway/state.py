@@ -265,7 +265,7 @@ def _state_snapshot(request: Request) -> Dict[str, Any]:
                                        bindings_complete=bindings_complete)
     from ouroboros.gateway.work_projection import works_snapshot
     works = works_snapshot(drive_root, decision_owners, work_facts, complete=activity_availability["complete"],
-                           bindings=task_bindings)
+                           bindings=task_bindings, current_questions=decisions.get("current_questions"))
     # Registered-project facts (never raise): the compact sidebar list, and the
     # COMPLETE (uncapped, all-status) project chat_ids for the live WS fan-out
     # isolation SSOT — distinct from the capped/filtered sidebar list, so

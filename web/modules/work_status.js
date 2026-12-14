@@ -214,7 +214,7 @@ export function roomStatusView(state, { connected = true, ready = true, boot = n
     case 'waiting': return view('online', activityWord(room), asked(room) ? 'wait' : 'held', mark, turn);
     case 'paused': return view('online', activityWord(room), 'held', mark, turn);
     case 'unknown': return view('online', activityWord(room), 'unknown', mark, turn);  // a listed turn still waits
-    default: return ready ? view('online', 'Online', 'online', mark)
+    default: return ready ? view('online', 'Online', 'online', mark, turn)
         : { ...view('starting', 'Starting…', 'starting', 'none'), ...startingStatus(boot) };
     }
 }

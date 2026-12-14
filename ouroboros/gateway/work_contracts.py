@@ -159,7 +159,7 @@ class Work(TypedDict):
 
 
 class RoomStatus(TypedDict):
-    """One room's status from its works: the most active work speaks; ``amber`` while something waits for the owner."""
+    """One room's status from its works and unanswered room-level owner questions: the most active work speaks; ``amber`` while ``turn`` holds something for the owner (including unanswered questions from finished or non-waiting tasks)."""
 
     activity: str
     transition: str

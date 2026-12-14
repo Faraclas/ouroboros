@@ -34,10 +34,11 @@ export const MARK_RANK = Object.freeze(['moving', 'still', 'pause', 'ring', 'non
  * room that is not at rest with a shape this client does not know is drawn unconfirmed, never as something it is not.
  */
 export function summarizeRoom(room, works = []) {
-    if (!room || typeof room !== 'object' || room.activity === 'idle') return IDLE_SUMMARY;
-    const mark = MARK_RANK.includes(room.mark) ? room.mark : 'ring';
-    const word = activityWord(room);
-    const speaker = roomSpeaker(room, works, word);
+    if (!room || typeof room !== 'object' || (room.activity === 'idle' && !room.amber)) return IDLE_SUMMARY;
+    const idle = room.activity === 'idle';
+    const mark = MARK_RANK.includes(room.mark) ? room.mark : (idle ? 'none' : 'ring');
+    const word = idle ? '' : activityWord(room);
+    const speaker = idle ? null : roomSpeaker(room, works, word);
     const line = speaker ? workLine(speaker, word) : '';
     const note = amberNote(roomAmber(room));
     const tone = roomStatusView({ room, works }).tone;
