@@ -5,8 +5,8 @@ mechanical truncation or silent summarization (BIBLE P1/P5):
 
 - If a live root task is actively running in the target room (pooled ``RUNNING``
   or in-process ``direct_chat_turns()``), writes a typed ``KIND_COMPACT_CONTEXT``
-  control to that root's mailbox so the mind folds older tool context via
-  ``compact_context(working_note=...)`` at its next tool boundary.
+  control to that root's mailbox so the mind can fold older tool context via
+  ``compact_context(working_note=...)``.
 - Otherwise (room is idle), inspects the room's open rows and unfolded pages.
   If a manual compaction task is already pending in the room, returns
   ``already_queued``. If the room has no open rows and fewer than two unfolded
@@ -19,18 +19,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
+import threading
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
+from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root
 from ouroboros.task_results import (
     STATUS_SCHEDULED,
-    load_task_result,
     resolve_task_lineage,
-    write_task_result,
 )
 from ouroboros.utils import utc_now_iso
 
@@ -38,6 +37,17 @@ log = logging.getLogger(__name__)
 
 _REQUEST_ID_MAX = 128
 _MAIN_CHAT_ID = 1
+_ROOM_COMPACT_LOCKS_GUARD = threading.Lock()
+_ROOM_COMPACT_LOCKS: Dict[int, threading.Lock] = {}
+
+
+def _room_compact_lock(chat_id: int) -> threading.Lock:
+    with _ROOM_COMPACT_LOCKS_GUARD:
+        lock = _ROOM_COMPACT_LOCKS.get(chat_id)
+        if lock is None:
+            lock = threading.Lock()
+            _ROOM_COMPACT_LOCKS[chat_id] = lock
+        return lock
 
 
 def _find_room_live_tasks_locked(chat_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -46,6 +56,8 @@ def _find_room_live_tasks_locked(chat_id: int) -> Tuple[Optional[Dict[str, Any]]
     Must be called while holding ``supervisor.queue._queue_lock``.
     """
     from supervisor import queue as q
+    from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry, is_parked_owner_wait
+    from supervisor.worker_owner_wait import waiting_on_owner
     from supervisor.workers import direct_chat_turns
 
     def _is_room_root(task: Dict[str, Any], tid: str) -> bool:
@@ -66,22 +78,26 @@ def _find_room_live_tasks_locked(chat_id: int) -> Tuple[Optional[Dict[str, Any]]
         )
         return bool(lineage["is_root_task"])
 
-    def _is_parked(meta: Optional[Dict[str, Any]], task: Dict[str, Any]) -> bool:
+    def _is_pooled_parked(meta: Dict[str, Any]) -> bool:
         """A root parked in an owner wait, sleep or Pause stays in RUNNING for custody,
         but is NOT actively executing a round and must never be woken by a compaction nudge."""
-        for holder in (meta, task):
-            if not isinstance(holder, dict):
-                continue
-            if holder.get("owner_wait") or holder.get("sleep_wait") or holder.get("paused"):
-                return True
-        return False
+        attempt = int(meta.get("attempt") or 1)
+        return waiting_on_owner(meta, attempt) or bool(meta.get("sleep_wait")) or bool(meta.get("paused"))
+
+    def _is_direct_parked(tid: str, turn: Dict[str, Any]) -> bool:
+        entry = get_direct_activity_registry().get(tid)
+        if entry is not None and entry.parked_wait is not None:
+            return is_parked_direct_entry(entry)
+        if turn.get("owner_wait") is not None:
+            return is_parked_owner_wait(tid, turn.get("owner_wait"))
+        return bool(turn.get("sleep_wait")) or bool(turn.get("paused"))
 
     # 1. Pooled running root in this room (skipping parked owner-wait / sleep / Pause roots).
     for tid, meta in (q.RUNNING or {}).items():
         if not isinstance(meta, dict):
             continue
         task = meta.get("task")
-        if isinstance(task, dict) and _is_room_root(task, str(tid)) and not _is_parked(meta, task):
+        if isinstance(task, dict) and _is_room_root(task, str(tid)) and not _is_pooled_parked(meta):
             return dict(task, id=str(task.get("id") or tid)), None
 
     # 2. In-process direct chat turn in this room (skipping parked turns).
@@ -89,7 +105,7 @@ def _find_room_live_tasks_locked(chat_id: int) -> Tuple[Optional[Dict[str, Any]]
         if not isinstance(turn, dict):
             continue
         tid = str(turn.get("id") or turn.get("task_id") or "")
-        if tid and _is_room_root(turn, tid) and not _is_parked(None, turn):
+        if tid and _is_room_root(turn, tid) and not _is_direct_parked(tid, turn):
             return dict(turn, id=tid), None
 
     # 3. Already-queued manual compaction task in this room.
@@ -106,29 +122,20 @@ def _find_room_live_tasks_locked(chat_id: int) -> Tuple[Optional[Dict[str, Any]]
     return None, None
 
 
-def _room_compaction_needed(drive_root: pathlib.Path, chat_id: int) -> Tuple[int, int]:
-    """Return ``(open_rows_count, unfolded_pages_count)`` for ``chat_id``."""
-    from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_inventory import open_room_rows
+def _room_compaction_needed(drive_root: pathlib.Path, chat_id: int) -> Tuple[bool, bool]:
+    """Bounded check: ``(has_open_rows, has_multiple_unfolded_pages)`` for ``chat_id``."""
+    from ouroboros.memory_inventory import room_compaction_needed
 
-    room = str(chat_id)
-    open_rows = len(open_room_rows(drive_root, room))
-    store = ChronicleStore(drive_root)
-    unfolded_pages = sum(
-        1
-        for rec in store.room_records(room)
-        if isinstance(rec, dict) and rec.get("kind") == "page" and not rec.get("folded_into")
-    )
-    return open_rows, unfolded_pages
+    return room_compaction_needed(drive_root, str(chat_id))
 
 
-def _build_compaction_prompt(chat_id: int, project_id: str, open_rows: int, unfolded_pages: int) -> str:
+def _build_compaction_prompt(chat_id: int, project_id: str, has_open: bool, has_multiple_unfolded: bool) -> str:
     room_label = f"project room `{project_id}` (chat_id={chat_id})" if project_id else "Main (chat_id=1)"
     parts = []
-    if open_rows > 0:
-        parts.append(f"{open_rows} open verbatim row(s)")
-    if unfolded_pages >= 2:
-        parts.append(f"{unfolded_pages} unfolded chronicle page(s)")
+    if has_open:
+        parts.append("open verbatim rows")
+    if has_multiple_unfolded:
+        parts.append("multiple unfolded chronicle pages")
     inventory = " and ".join(parts) if parts else "open room memory"
     return (
         f"The owner requested manual room memory compaction for {room_label} ({inventory}).\n\n"
@@ -225,7 +232,7 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
                 "project_id": project_id,
                 "chat_id": chat_id,
                 "task_id": target_id,
-                "message": "Compaction requested for the running task (will fold at next tool boundary).",
+                "message": "Compaction request queued for the running task.",
             })
         if pending_compact_id:
             return JSONResponse({
@@ -239,12 +246,12 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
 
     # Step 2: Room is idle — check whether there is anything to compact.
     try:
-        open_rows, unfolded_pages = _room_compaction_needed(drive_root, chat_id)
+        has_open, has_multiple_unfolded = _room_compaction_needed(drive_root, chat_id)
     except Exception as exc:
         log.warning("compact-context room inspection failed for chat %s", chat_id, exc_info=True)
         return json_exception(exc, 503)
 
-    if open_rows == 0 and unfolded_pages < 2:
+    if not has_open and not has_multiple_unfolded:
         return JSONResponse({
             "ok": True,
             "action": "nothing_to_compact",
@@ -255,6 +262,8 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
         })
 
     # Step 3: Admit a focused room-memory compaction task.
+    from ouroboros.gateway.tasks import _enqueue_api_task_durably
+
     task_id = uuid.uuid4().hex[:16]
     admission_token = uuid.uuid4().hex
     reservation = q.reserve_task_admission(
@@ -269,7 +278,7 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
         return json_error(f"Could not start compaction task: {reason}", status_code, reason_code=reason)
 
     now_iso = utc_now_iso()
-    description = _build_compaction_prompt(chat_id, project_id, open_rows, unfolded_pages)
+    description = _build_compaction_prompt(chat_id, project_id, has_open, has_multiple_unfolded)
     metadata: Dict[str, Any] = {
         "manual_compaction": True,
         "request_id": request_id,
@@ -310,70 +319,97 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
         q.release_task_admission(task_id, admission_token)
         return json_exception(exc, 503)
 
-    with q.prepared_root_billing(task), q._queue_lock:
-        # Re-check under the lock in case a task started or queued while inspecting.
-        running_root, pending_compact_id = _find_room_live_tasks_locked(chat_id)
-        if running_root is not None:
-            q.release_task_admission(task_id, admission_token)
-            target_id = str(running_root.get("id") or "")
-            drive = q._task_drive_for_task(running_root, target_id)
-            if not write_owner_message(
-                drive,
-                "owner_compact_context",
-                target_id,
-                msg_id=f"compact:{request_id}",
-                kind=KIND_COMPACT_CONTEXT,
-            ):
-                return json_error(
-                    "Could not write compaction nudge to the running task's mailbox.",
-                    503,
-                    reason_code="mailbox_write_failed",
-                )
-            return JSONResponse({
-                "ok": True,
-                "action": "nudged_running_task",
-                "project_id": project_id,
-                "chat_id": chat_id,
-                "task_id": target_id,
-                "message": "Compaction requested for the running task (will fold at next tool boundary).",
-            })
-        if pending_compact_id:
-            q.release_task_admission(task_id, admission_token)
-            return JSONResponse({
-                "ok": True,
-                "action": "already_queued",
-                "project_id": project_id,
-                "chat_id": chat_id,
-                "task_id": pending_compact_id,
-                "message": "Room memory compaction is already queued.",
-            })
+    with _room_compact_lock(chat_id):
+        with q._queue_lock:
+            # Re-check under the lock in case a task started or queued while inspecting.
+            running_root, pending_compact_id = _find_room_live_tasks_locked(chat_id)
+            if running_root is not None:
+                q.release_task_admission(task_id, admission_token)
+                target_id = str(running_root.get("id") or "")
+                drive = q._task_drive_for_task(running_root, target_id)
+                if not write_owner_message(
+                    drive,
+                    "owner_compact_context",
+                    target_id,
+                    msg_id=f"compact:{request_id}",
+                    kind=KIND_COMPACT_CONTEXT,
+                ):
+                    return json_error(
+                        "Could not write compaction nudge to the running task's mailbox.",
+                        503,
+                        reason_code="mailbox_write_failed",
+                    )
+                return JSONResponse({
+                    "ok": True,
+                    "action": "nudged_running_task",
+                    "project_id": project_id,
+                    "chat_id": chat_id,
+                    "task_id": target_id,
+                    "message": "Compaction request queued for the running task.",
+                })
+            if pending_compact_id:
+                q.release_task_admission(task_id, admission_token)
+                return JSONResponse({
+                    "ok": True,
+                    "action": "already_queued",
+                    "project_id": project_id,
+                    "chat_id": chat_id,
+                    "task_id": pending_compact_id,
+                    "message": "Room memory compaction is already queued.",
+                })
 
+        result_fields = {
+            "created_at": now_iso,
+            "chat_id": chat_id,
+            "title": "Compact room memory",
+            "suggested_name": "Compact room memory",
+            "project_id": project_id,
+            **({"_project_admission": project_basis} if project_id and project_basis else {}),
+            "description": description,
+            "workspace_root": workspace_root,
+            "workspace_mode": "shared" if workspace_root else "",
+            "memory_mode": "shared",
+            "root_task_id": task_id,
+            "delegation_role": "root",
+            "task_contract": task.get("task_contract"),
+            "metadata": metadata,
+            "api_admission": {"token": admission_token, "status": "accepted"},
+            "result": "Room memory compaction task accepted and durably scheduled.",
+        }
         try:
-            admitted = q.enqueue_task(task)
+            admitted = _enqueue_api_task_durably(
+                task,
+                drive_root=drive_root,
+                task_id=task_id,
+                admission_token=admission_token,
+                result_fields=result_fields,
+            )
+            if admitted.get("_admission_uncertain"):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "status": "unconfirmed",
+                        "error": "Compaction task admission persistence is unconfirmed; its resources were retained.",
+                        "detail": admitted["_admission_uncertain"],
+                    },
+                    status_code=503,
+                )
             if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
+                q.release_task_admission(task_id, admission_token)
                 reason = str(admitted.get("reason_code") or admitted.get("reason") or "admission_blocked")
                 return json_error(f"Could not start compaction task: {reason}", 409, reason_code=reason)
-            if q.persist_queue_snapshot(reason="owner_compact_context") is not True:
-                raise RuntimeError("Queue snapshot persistence was not confirmed")
-            write_task_result(
-                drive_root,
-                task_id,
-                STATUS_SCHEDULED,
-                created_at=now_iso,
-                chat_id=chat_id,
-                title="Compact room memory",
-                suggested_name="Compact room memory",
-                project_id=project_id,
-                root_task_id=task_id,
-                delegation_role="root",
-                metadata=metadata,
-            )
-            from ouroboros.project_attention import note_admission
-            note_admission(drive_root, admitted)
         except Exception as exc:
-            return json_exception(exc, 503)
-        finally:
-            q.release_task_admission(task_id, admission_token)
+            log.warning("Compaction task admission settlement is unconfirmed for %s", task_id, exc_info=True)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "task_id": task_id,
+                    "status": "unconfirmed",
+                    "error": f"Compaction task admission settlement is unconfirmed: {exc}",
+                },
+                status_code=503,
+            )
 
     return JSONResponse({
         "ok": True,
@@ -387,7 +423,17 @@ def _api_owner_compact_context_sync(request: Request, body: Any) -> JSONResponse
 
 async def api_owner_compact_context(request: Request) -> JSONResponse:
     """POST /api/owner/compact-context — state-aware manual compaction for a room."""
-    body = await request_json_or(request, {})
+    from ouroboros.gateway.widget_assets import _from_parent_page
+
+    if not _from_parent_page(request):
+        return json_error("Cross-origin requests are forbidden.", 403, reason_code="cross_origin_forbidden")
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return json_error("Expected application/json.", 400, reason_code="invalid_request_body")
+    try:
+        body = await request.json()
+    except Exception:
+        return json_error("Expected a valid JSON object.", 400, reason_code="invalid_request_body")
     return await asyncio.to_thread(_api_owner_compact_context_sync, request, body)
 
 

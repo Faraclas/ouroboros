@@ -3,7 +3,7 @@ import json
 import logging
 import pathlib
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros.task_results import validate_task_id
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -756,7 +756,8 @@ class OwnerMailboxPeek:
         self._empty_key: Any = None
 
     @staticmethod
-    def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set) -> tuple:
+    def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set,
+                     exclude_kinds: frozenset = frozenset()) -> tuple:
         files = []
         for path in (_mailbox_path(root, task_id), _ack_path(root, task_id)):
             try:
@@ -764,11 +765,14 @@ class OwnerMailboxPeek:
                 files.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
             except FileNotFoundError:
                 files.append(None)
-        return (str(root.resolve()), task_id, None if attempt is None else str(attempt), frozenset(seen), tuple(files))
+        return (str(root.resolve()), task_id, None if attempt is None else str(attempt),
+                frozenset(seen), exclude_kinds, tuple(files))
 
-    def pending(self, root: pathlib.Path, task_id: str, seen: set, attempt: Any) -> bool:
+    def pending(self, root: pathlib.Path, task_id: str, seen: set, attempt: Any, *,
+                exclude_kinds: Iterable[str] = ()) -> bool:
+        excluded = frozenset(str(k) for k in exclude_kinds)
         try:
-            before = self._fingerprint(root, task_id, attempt, seen)
+            before = self._fingerprint(root, task_id, attempt, seen, excluded)
         except OSError:
             before = None
         if before is not None and before == self._empty_key:
@@ -777,9 +781,11 @@ class OwnerMailboxPeek:
         status: Dict[str, bool] = {}
         # Drain changes only this private set; normal loop delivery owns the real one.
         entries = drain_owner_entries(root, task_id, set(seen), attempt, _read_status=status)
+        if excluded:
+            entries = [e for e in entries if str(e.get("kind") or "") not in excluded]
         if not entries and before is not None and status.get("complete"):
             try:
-                if before == self._fingerprint(root, task_id, attempt, seen):
+                if before == self._fingerprint(root, task_id, attempt, seen, excluded):
                     self._empty_key = before
             except OSError:
                 pass  # uncertainty never becomes a remembered empty mailbox

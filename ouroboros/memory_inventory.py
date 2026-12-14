@@ -408,6 +408,28 @@ def open_room_rows(root: Any, room_id: Any) -> List[Entry]:
     return in_reading_order(kept, rooms_read_by_time(root, (entry[1] for entry in kept)), lambda entry: entry[1])
 
 
+def room_compaction_needed(root: Any, room_id: Any) -> Tuple[bool, bool]:
+    """Bounded existence/threshold check: ``(has_open_rows, has_multiple_unfolded_pages)``."""
+    store, room = ChronicleStore(root), str(room_id)
+    has_open = False
+    if str(room).lstrip("-").isdigit():
+        frontier = _active_frontier(store)
+        if frontier is not None:
+            lower = chat_chain.position_boundary(root, int(frontier["pos"]))
+            sealed = store.sealed_row_refs(room)
+            for address, _row, _pos in chat_chain.iter_room_rows(root, room, lower=lower):
+                if address["row_sha256"] not in sealed:
+                    has_open = True
+                    break
+    unfolded = 0
+    for rec in store.room_records(room, kinds=("page",)):
+        if isinstance(rec, dict) and rec.get("kind") == "page" and not rec.get("folded_into"):
+            unfolded += 1
+            if unfolded >= 2:
+                break
+    return has_open, unfolded >= 2
+
+
 # --- legacy units -------------------------------------------------------------------------------
 
 @dataclass(frozen=True)

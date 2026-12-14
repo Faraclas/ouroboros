@@ -30,7 +30,7 @@ def _make_client(tmp_path: pathlib.Path) -> TestClient:
 def test_compact_context_idle_nothing_to_compact(tmp_path: pathlib.Path) -> None:
     client = _make_client(tmp_path)
     with patch("ouroboros.gateway.context_compaction._find_room_live_tasks_locked", return_value=(None, None)), \
-         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(0, 1)):
+         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(False, False)):
         resp = client.post("/api/owner/compact-context", json={})
     assert resp.status_code == 200
     data = resp.json()
@@ -55,7 +55,7 @@ def test_compact_context_idle_starts_room_compaction_and_dedupes_pending(tmp_pat
     with patch.object(q, "RUNNING", {}), \
          patch.object(q, "PENDING", []), \
          patch("supervisor.workers.direct_chat_turns", return_value=[]), \
-         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(12, 0)), \
+         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(True, False)), \
          patch.object(q, "reserve_task_admission", return_value={"status": "reserved"}), \
          patch.object(q, "release_task_admission"), \
          patch.object(q, "enqueue_task", side_effect=fake_enqueue), \
@@ -196,10 +196,10 @@ def test_parked_owner_wait_root_is_not_nudged_and_wait_entries_ignores_compact(t
         "drive_root": str(tmp_path),
     }
 
-    with patch.object(q, "RUNNING", {"wait1234567890ab": {"task": parked_task, "owner_wait": {"quiz_id": "q1"}}}), \
+    with patch.object(q, "RUNNING", {"wait1234567890ab": {"task": parked_task, "attempt": 1, "owner_wait": {"quiz_id": "q1", "state": "waiting", "task_attempt": 1}}}), \
          patch.object(q, "PENDING", []), \
          patch("supervisor.workers.direct_chat_turns", return_value=[]), \
-         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(0, 0)):
+         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(False, False)):
         resp = client.post("/api/owner/compact-context", json={"request_id": "parked-1"})
     assert resp.status_code == 200
     data = resp.json()
@@ -209,6 +209,184 @@ def test_parked_owner_wait_root_is_not_nudged_and_wait_entries_ignores_compact(t
     assert write_owner_message(tmp_path, "owner_compact_context", "wait1234567890ab", msg_id="compact:w1", kind=KIND_COMPACT_CONTEXT)
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="wait1234567890ab", task_attempt=1, _loop_mailbox_seen_ids=set())
     assert _wait_entries(ctx) == []
+
+
+def test_compact_context_resumed_pooled_wait_is_nudged_and_direct_park_is_skipped(tmp_path: pathlib.Path) -> None:
+    from supervisor import queue as q
+    from supervisor import workers
+    from supervisor.active_activity import get_direct_activity_registry
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+
+    client = _make_client(tmp_path)
+    resumed_task = {
+        "id": "resm1234567890ab",
+        "chat_id": 1,
+        "root_task_id": "resm1234567890ab",
+        "delegation_role": "root",
+        "drive_root": str(tmp_path),
+    }
+    resumed_meta = {
+        "task": resumed_task,
+        "attempt": 1,
+        "owner_wait": {"quiz_id": "q1", "state": "resumed", "task_attempt": 1},
+    }
+    with patch.object(q, "RUNNING", {"resm1234567890ab": resumed_meta}), \
+         patch.object(q, "PENDING", []), \
+         patch("supervisor.workers.direct_chat_turns", return_value=[]), \
+         patch.object(q, "_task_drive_for_task", return_value=tmp_path):
+        resp = client.post("/api/owner/compact-context", json={"request_id": "resumed-1"})
+    assert resp.status_code == 200
+    assert resp.json()["action"] == "nudged_running_task"
+    assert resp.json()["task_id"] == "resm1234567890ab"
+    assert resp.json()["message"] == "Compaction request queued for the running task."
+
+    # Direct turn parked via DirectActivityRegistry.mark_parked is visible on direct_chat_turns() and skipped.
+    reg = get_direct_activity_registry()
+    reg.clear()
+    tid = "dpark1234567890a"
+    write_task_result(tmp_path, tid, STATUS_RUNNING, chat_id=1,
+                      owner_wait={"quiz_id": "q1", "state": "waiting", "task_attempt": 1})
+    reg.register(tid, 1)
+    reg.mark_parked(tid, {"quiz_id": "q1", "state": "waiting", "task_attempt": 1}, drive_root=tmp_path)
+    fake_agent = SimpleNamespace(
+        _busy=True,
+        _current_task_id=tid,
+        _accepting_owner_messages=True,
+        _current_task_metadata={},
+        _current_task_text="hi",
+        _current_chat_id=1,
+        _task_started_ts=1.0,
+        _direct_turn_stamps=None,
+    )
+    try:
+        with patch.object(q, "RUNNING", {}), \
+             patch.object(q, "PENDING", []), \
+             patch.object(workers, "get_direct_chat_agent", return_value=fake_agent), \
+             patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(False, False)):
+            turns = workers.direct_chat_turns()
+            assert len(turns) == 1
+            resp2 = client.post("/api/owner/compact-context", json={"request_id": "dpark-1"})
+        assert resp2.status_code == 200
+        assert resp2.json()["action"] == "nothing_to_compact"
+    finally:
+        reg.clear()
+
+
+def test_compact_context_same_origin_and_json_validation(tmp_path: pathlib.Path) -> None:
+    client = _make_client(tmp_path)
+    with patch("ouroboros.gateway.context_compaction._find_room_live_tasks_locked", return_value=(None, None)), \
+         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(False, False)):
+        # Cross-origin and opaque-origin requests are refused before touching room state.
+        r_cross = client.post("/api/owner/compact-context", json={}, headers={"Origin": "https://evil.example"})
+        assert r_cross.status_code == 403
+        assert r_cross.json()["reason_code"] == "cross_origin_forbidden"
+
+        r_site = client.post("/api/owner/compact-context", json={}, headers={"Sec-Fetch-Site": "cross-site"})
+        assert r_site.status_code == 403
+
+        r_null = client.post("/api/owner/compact-context", json={}, headers={"Origin": "null"})
+        assert r_null.status_code == 403
+
+        # Invalid JSON / non-JSON / non-object JSON are refused (never coerced to {}).
+        r_bad_ct = client.post("/api/owner/compact-context", content=b"{}", headers={"Content-Type": "text/plain"})
+        assert r_bad_ct.status_code == 400
+        r_bad_json = client.post("/api/owner/compact-context", content=b"{not-json", headers={"Content-Type": "application/json"})
+        assert r_bad_json.status_code == 400
+        r_list = client.post("/api/owner/compact-context", json=[1, 2])
+        assert r_list.status_code == 400
+
+        # Same-origin succeeds.
+        r_ok = client.post("/api/owner/compact-context", json={}, headers={"Sec-Fetch-Site": "same-origin"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["action"] == "nothing_to_compact"
+
+
+def test_compact_context_unconfirmed_snapshot_retains_queue_and_dedupes_retry(tmp_path: pathlib.Path) -> None:
+    from supervisor import queue as q
+
+    client = _make_client(tmp_path)
+    pending: list = []
+
+    def fake_enqueue(task, **_kwargs):
+        pending.append(task)
+        return task
+
+    with patch.object(q, "RUNNING", {}), \
+         patch.object(q, "PENDING", pending), \
+         patch("supervisor.workers.direct_chat_turns", return_value=[]), \
+         patch("ouroboros.gateway.context_compaction._room_compaction_needed", return_value=(True, False)), \
+         patch.object(q, "reserve_task_admission", return_value={"status": "reserved"}), \
+         patch.object(q, "release_task_admission") as release_mock, \
+         patch.object(q, "enqueue_task", side_effect=fake_enqueue), \
+         patch.object(q, "persist_queue_snapshot", return_value=False):
+        r1 = client.post("/api/owner/compact-context", json={"request_id": "unc-1"})
+        assert r1.status_code == 503
+        d1 = r1.json()
+        assert d1["status"] == "unconfirmed"
+        assert d1["task_id"]
+        assert len(pending) == 1
+        assert pending[0]["id"] == d1["task_id"]
+        release_mock.assert_not_called()
+
+        # Retrying while queued returns already_queued with the same task_id rather than minting a second task.
+        r2 = client.post("/api/owner/compact-context", json={"request_id": "unc-2"})
+        assert r2.status_code == 200
+        assert r2.json()["action"] == "already_queued"
+        assert r2.json()["task_id"] == d1["task_id"]
+        assert len(pending) == 1
+
+
+def test_owner_wait_ignores_compact_context_and_reaches_deadline(tmp_path: pathlib.Path) -> None:
+    import datetime as dt
+    import queue as pyqueue
+    from ouroboros import owner_wait
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+
+    # 1. Pooled worker_owner_wait: KIND_COMPACT_CONTEXT in mailbox must NOT starve deadline timeout.
+    tid = "poolwait12345678"
+    write_task_result(tmp_path, tid, STATUS_RUNNING, chat_id=1)
+    assert write_owner_message(tmp_path, "owner_compact_context", tid, msg_id="compact:pw1", kind=KIND_COMPACT_CONTEXT)
+    past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5)).isoformat()
+    checkpoint = {"wait_id": "w1", "task_attempt": 1, "quiz_id": "q1", "wait_deadline_at": past, "source_ref": "sr1"}
+    in_q: pyqueue.Queue = pyqueue.Queue()
+    out_q: pyqueue.Queue = pyqueue.Queue()
+    in_q.put({"type": "owner_wait", "task_id": tid, "task_attempt": 1, "wait_id": "w1", "phase": "parked"})
+    in_q.put({"type": "owner_wait", "task_id": tid, "task_attempt": 1, "wait_id": "w1", "phase": "resume_granted", "resume_reason": "timeout"})
+    ctx = SimpleNamespace(
+        drive_root=tmp_path,
+        budget_drive_root=tmp_path,
+        task_id=tid,
+        task_attempt=1,
+        _loop_mailbox_seen_ids=set(),
+        pending_events=[],
+        model_wait_context=None,
+    )
+    outcome = owner_wait.worker_owner_wait(0, in_q, out_q, ctx, checkpoint)
+    assert outcome == "timeout"
+    # Compaction nudge remains drainable on the next active round.
+    assert len(drain_owner_entries(tmp_path, tid, set(), attempt_key=1)) == 1
+
+    # 2. Direct direct_owner_wait: KIND_COMPACT_CONTEXT alone must NOT wake; deadline timeout still fires.
+    tid2 = "dirwait123456789"
+    write_task_result(tmp_path, tid2, STATUS_RUNNING, chat_id=1)
+    assert write_owner_message(tmp_path, "owner_compact_context", tid2, msg_id="compact:dw1", kind=KIND_COMPACT_CONTEXT)
+    checkpoint2 = {"wait_id": "w2", "task_attempt": 1, "quiz_id": "q2", "wait_deadline_at": past, "source_ref": "sr2"}
+    ctx2 = SimpleNamespace(
+        drive_root=tmp_path,
+        budget_drive_root=tmp_path,
+        task_id=tid2,
+        task_attempt=1,
+        current_chat_id=1,
+        _loop_mailbox_seen_ids=set(),
+        pending_events=[],
+        event_queue=None,
+        model_wait_context=SimpleNamespace(control_reason=lambda: ""),
+    )
+    with patch("supervisor.workers._repo_writer_gate_lock", __import__("threading").Lock()), \
+         patch("supervisor.workers.repo_writer_admission_closed", return_value=False):
+        outcome2 = owner_wait.direct_owner_wait(ctx2, checkpoint2)
+    assert outcome2 == "timeout"
+    assert len(drain_owner_entries(tmp_path, tid2, set(), attempt_key=1)) == 1
 
 
 def test_compact_context_excluded_from_owner_authority_and_revoked_on_retry(tmp_path: pathlib.Path) -> None:

@@ -33,7 +33,7 @@ from typing import Any
 from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS as _SEND_OBSERVER_KEYS  # a resumed task keeps the send observer's state
 from ouroboros.observability import without_finalization_timing
-from ouroboros.owner_mailbox import OwnerMailboxPeek
+from ouroboros.owner_mailbox import KIND_COMPACT_CONTEXT, OwnerMailboxPeek
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
@@ -81,6 +81,9 @@ def classify_wake(entries: list[dict], quiz_id: str) -> str:
     return "mail:unknown" if entries else "unknown"
 
 
+_NON_WAKING_WAIT_KINDS = frozenset({KIND_COMPACT_CONTEXT})
+
+
 def _wait_entries(ctx: Any) -> list[dict]:
     """Observe on a private seen-set; only the loop may ACK or deliver.
 
@@ -88,14 +91,14 @@ def _wait_entries(ctx: Any) -> list[dict]:
     parked owner-question, Pause, or sleep wait; it remains in the mailbox for
     the next active round instead.
     """
-    from ouroboros.owner_mailbox import KIND_COMPACT_CONTEXT, drain_owner_entries
+    from ouroboros.owner_mailbox import drain_owner_entries
 
     return [
         entry for entry in drain_owner_entries(
             pathlib.Path(ctx.drive_root), ctx.task_id,
             set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1,
         )
-        if str(entry.get("kind") or "") != KIND_COMPACT_CONTEXT
+        if str(entry.get("kind") or "") not in _NON_WAKING_WAIT_KINDS
     ]
 
 
@@ -509,13 +512,14 @@ def worker_owner_wait(wid: int, in_q: Any, out_q: Any, ctx: Any,
                     resume_requested = True
             elif peek.pending(
                     pathlib.Path(ctx.drive_root), ctx.task_id,
-                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1):
+                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1,
+                    exclude_kinds=_NON_WAKING_WAIT_KINDS):
                 waking_entries = _wait_entries(ctx)
                 if waking_entries:
                     outcome = classify_wake(waking_entries, str(checkpoint.get("quiz_id") or ""))
                     out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
                     resume_requested = True
-            elif deadline is not None and utc_now() >= deadline:
+            if not resume_requested and deadline is not None and utc_now() >= deadline:
                 outcome = "timeout"
                 out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
                 resume_requested = True
@@ -832,7 +836,8 @@ def direct_owner_wait(ctx: Any, checkpoint: dict) -> str:
                     continue
             elif woke is None and peek.pending(
                     pathlib.Path(ctx.drive_root), ctx.task_id,
-                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1):
+                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1,
+                    exclude_kinds=_NON_WAKING_WAIT_KINDS):
                 if _admit_direct_continuation_wake(ctx.task_id, wait, root):
                     break
                 time.sleep(0.05)

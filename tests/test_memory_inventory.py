@@ -481,3 +481,23 @@ def test_the_inventory_imports_no_model_client_and_reads_projects_lazily():
     assert {"ouroboros.project_dialogue", "ouroboros.projects_registry"} <= nested
     assert not {"ouroboros.project_dialogue", "ouroboros.projects_registry"} & top
     assert mi.VIEW_TRACE_KEY == "memory_view"
+
+
+def test_room_compaction_needed_matches_open_rows_and_unfolded_pages(tmp_path):
+    shared.world(tmp_path)
+    open_rows = mi.open_room_rows(tmp_path, "1")
+    assert len(open_rows) >= 2
+    assert mi.room_compaction_needed(tmp_path, "1") == (True, False)
+
+    # Seal first open row -> still has open rows, 1 unfolded page.
+    p1 = _page(tmp_path, "1", open_rows[0][2], open_rows[0][2])
+    assert mi.room_compaction_needed(tmp_path, "1") == (True, False)
+
+    # Seal remaining open rows into a second page -> no open rows, 2 unfolded pages.
+    p2 = _page(tmp_path, "1", open_rows[1][2], open_rows[-1][2])
+    assert mi.open_room_rows(tmp_path, "1") == []
+    assert mi.room_compaction_needed(tmp_path, "1") == (False, True)
+
+    # Fold both pages into a part -> back to (False, False).
+    _part(tmp_path, "1", [p1["id"], p2["id"]])
+    assert mi.room_compaction_needed(tmp_path, "1") == (False, False)
