@@ -925,9 +925,6 @@ def _prepare_review_commit_worktree(
             if not merge_path.is_absolute():
                 merge_path = pathlib.Path(ctx.repo_dir) / merge_path
             if merge_path.is_file():
-                unmerged = run_cmd(["git", "diff", "--name-only", "--diff-filter=U"], cwd=ctx.repo_dir).strip()
-                if unmerged:
-                    return False, f"⚠️ GIT_ERROR (checkout): Repository has unmerged paths.\n{unmerged}"
                 return False, ""
         except Exception as exc:
             return False, f"⚠️ GIT_ERROR (checkout): Could not verify merge index state: {_sanitize_git_error(str(exc))}"
@@ -1006,11 +1003,9 @@ def _task_attributed_commit_paths(
         # No host-captured baseline (manual ToolContext, external dry-run
         # review): the legacy explicit/whole-tree staging contract applies.
         return paths, None, "", None
+    reviewed_tree = str(getattr(getattr(ctx, "_author_commit_source", None), "staged_tree_sha", "") or "")
     selected, attribution, error = resolve_attributed_git_paths(
-        results_root,
-        evidence_task_id,
-        pathlib.Path(ctx.repo_dir),
-        paths,
+        results_root, evidence_task_id, pathlib.Path(ctx.repo_dir), paths, reviewed_tree_sha=reviewed_tree,
     )
     return selected, attribution, error, (results_root, evidence_task_id)
 
@@ -1275,11 +1270,15 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             # entry that --diff-filter=U misses), then mark the crash-window phase before the
             # native 2-parent commit (MERGE_HEAD is still set, so `git commit` records both
             # parents — reviewed pre_update_sha + target).
-            from supervisor.update_merge import managed_assisted_marker_check
+            from ouroboros.tools.git_plumbing import managed_marker_check_for
 
-            _mok, _merr = managed_assisted_marker_check()
+            _mok, _merr = managed_marker_check_for(ctx, post_fingerprint)
             if not _mok:
-                return _fail(_merr)
+                if "unresolved conflict markers" not in _merr or review_enforcement_blocks("blocking"):
+                    return _fail(_merr)
+                from ouroboros.tools.review import _handle_review_block_or_warning
+                ctx._last_review_block_reason = "managed_markers"
+                _handle_review_block_or_warning(ctx, True, _merr, "")
             # Merge-write onto the FRESH durable tx: ``_managed_tx`` was
             # snapshotted BEFORE the stage cycle, and the compensating tests
             # preflight records ``tests_evidence`` into the durable marker

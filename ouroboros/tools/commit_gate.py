@@ -608,6 +608,7 @@ def _record_commit_attempt(
         review_contract_fingerprint = _req("review_contract_fingerprint")
         review_retry_key = _req("review_retry_key")
         review_record_id = str(_req("review_record_id") or getattr(ctx, "_current_review_record_id", "") or "")
+        staged_tree_sha = str(_req("staged_tree_sha") or "")
         root_task_id = resolve_root_task_id(ctx)
         dr = pathlib.Path(ctx.drive_root)
         repo_key = make_repo_key(pathlib.Path(ctx.repo_dir))
@@ -782,13 +783,10 @@ def _record_commit_attempt(
                     review_retry_key or str(getattr(existing, "review_retry_key", "") or "")
                 ),
                 root_task_id=root_task_id or str(getattr(existing, "root_task_id", "") or ""),
-                review_owner_session_id=str(
-                    getattr(existing, "review_owner_session_id", "") or ""
-                ),
-                review_owner_pid=int(
-                    getattr(existing, "review_owner_pid", 0) or 0
-                ),
+                review_owner_session_id=str(getattr(existing, "review_owner_session_id", "") or ""),
+                review_owner_pid=int(getattr(existing, "review_owner_pid", 0) or 0),
                 review_record_id=review_record_id or str(getattr(existing, "review_record_id", "") or ""),
+                staged_tree_sha=staged_tree_sha or str(getattr(existing, "staged_tree_sha", "") or ""),
             )
             if status != "reviewing" and "late_result_pending" not in legacy_kwargs and not review_enforcement_blocks("blocking"):
                 attempt.late_result_pending = bool(getattr(existing, "late_result_pending", False)) or _attempt_has_active_review_custody(attempt)
@@ -1085,6 +1083,7 @@ def deterministic_preflight(ctx: ToolContext, commit_message: str, paths: Option
     contribution form too; it grants no commit authority. Returns the blocking message or ""."""
     from ouroboros.commit_admission import release_metadata_preflight, syntax_preflight_staged_py_files
     from ouroboros.review import diff_pulse
+    from ouroboros.tools.git_plumbing import staged_conflict_marker_preflight
     from ouroboros.tools.review_helpers import check_worktree_readiness
     from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -1102,9 +1101,9 @@ def deterministic_preflight(ctx: ToolContext, commit_message: str, paths: Option
                 "task_id": str(getattr(ctx, "task_id", "") or "")})
         except Exception:
             pass
-    return (release_metadata_preflight(repo_dir, commit_message, paths, source="index",
-                                       neutral_allowed=review_only or _neutral_commit_allowed(ctx))
-            or syntax_preflight_staged_py_files(repo_dir, list(paths or [])) or "")
+    marker_msg = staged_conflict_marker_preflight(repo_dir, ctx)
+    release_msg = release_metadata_preflight(repo_dir, commit_message, paths, source="index", neutral_allowed=review_only or _neutral_commit_allowed(ctx))
+    return release_msg or marker_msg or syntax_preflight_staged_py_files(repo_dir, list(paths or [])) or ""
 
 
 def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str, goal: str, scope: str,
@@ -1162,6 +1161,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
         git_mod._record_commit_attempt(ctx, message, "reviewed", phase="review_only", block_reason=reason,
             late_result_pending=False, duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],
             post_review_fingerprint=after.get("fingerprint", ""), fingerprint_status="matched",
+            staged_tree_sha=str((before.get("binding") or {}).get("tree_sha") or ""),
             critical_findings=findings if findings is not None else getattr(ctx, "_last_review_critical_findings", []),
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
