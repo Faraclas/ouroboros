@@ -41,7 +41,8 @@ from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-expo
 )
 from ouroboros.gateway.management_contracts import (  # noqa: F401 -- public re-exports
     ExtensionsIndexResponse, LocalModelStatusResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
-    McpStatusResponse, ModelCatalogResponse, SkillLifecycleQueueResponse,
+    McpStatusResponse, ModelCatalogRefreshRequest, ModelCatalogRefreshResponse, ModelCatalogResponse,
+    PrimaryModelCapabilities, SkillLifecycleQueueResponse,
 )
 from ouroboros.gateway.schedule_contracts import (  # noqa: F401 -- public re-exports
     ScheduleActionResponse,
@@ -729,6 +730,7 @@ class ProjectCognition(TypedDict):
     context_mode: str
     effort_range: EffortRange
     primary_model: PrimaryModel
+    primary_model_capabilities: NotRequired[PrimaryModelCapabilities]
 
 
 class OwnerEffortRangeResponse(TypedDict):
@@ -772,6 +774,7 @@ class StateResponse(WorkStateFields):
     context_mode: str
     subagents_mode: Literal["off", "auto", "swarm"]  # Main stored choice
     primary_model: PrimaryModel  # Main global primary; Projects carry theirs in cognition
+    primary_model_capabilities: NotRequired[PrimaryModelCapabilities]
     subagents_availability: Literal["available", "disabled", "unsaved"]
     context_mode_auto_low: bool  # frozen compatibility field, always False (persistent auto-Low is retired)
     effort_range: EffortRange  # the owner's effort range (POST /api/owner/effort-range), the tolerant read
@@ -1559,7 +1562,7 @@ __all__ = [
     "MarketplaceInstalledResponse",
     "LocalModelStatusResponse",
     "McpStatusResponse",
-    "ModelCatalogResponse", "OpenAICompatibleModelsResponse",
+    "ModelCatalogResponse", "ModelCatalogRefreshRequest", "ModelCatalogRefreshResponse", "PrimaryModelCapabilities", "OpenAICompatibleModelsResponse",
     "ProviderTestRequest", "ProviderTestResponse",
     "FileBrowserListResponse",
     "ChatHistoryResponse",

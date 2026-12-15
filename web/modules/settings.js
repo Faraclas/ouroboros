@@ -1211,7 +1211,7 @@ export function initSettings({ state, setBeforePageLeave, ws } = {}) {
     });
 
     byId('btn-refresh-model-catalog').addEventListener('click', async (event) => {
-        await refreshModelCatalog({ button: event.currentTarget });
+        await refreshModelCatalog({ button: event.currentTarget, probe: true });
     });
 
     byId('btn-reload-settings')?.addEventListener('click', async () => {

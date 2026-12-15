@@ -630,11 +630,15 @@ class ModelCatalogItem(TypedDict, total=False):
     account_fingerprint: str
     context_window: Any
     max_context_window: Any
+    max_input_tokens: Any
     max_output_tokens: Any
+    pricing_tiers: Dict[str, int]
     is_default: bool
     supported_options: Any
     reasoning_efforts: List[str]
+    reasoning_off_supported: bool
     default_reasoning_effort: Optional[str]
+    capability_source: str
     input_modalities: List[str]
     provenance: Any
     observed_at: Optional[str]
@@ -661,6 +665,33 @@ class ModelCatalogResponse(TypedDict, total=False):
     model_sources: Required[List[Dict[str, Any]]]
     account_catalogs: List[Dict[str, Any]]
     partial: bool
+
+
+class ModelCatalogRefreshRequest(TypedDict, total=False):
+    """``POST /api/model-catalog/refresh``: explicit on-demand Foundry discovery and thinking probes."""
+
+    probe_thinking: bool
+    force_probe: bool
+    connection: str
+    model: str
+
+
+class ModelCatalogRefreshResponse(ModelCatalogResponse, total=False):
+    """``POST /api/model-catalog/refresh``: refreshed catalog plus per-refresh summary."""
+
+    refresh_summary: Dict[str, Any]
+
+
+class PrimaryModelCapabilities(TypedDict, total=False):
+    """Cached pure-disk capability snapshot for a room's primary model (zero network I/O)."""
+
+    context_window: int
+    max_input_tokens: int
+    max_output_tokens: int
+    pricing_tiers: Dict[str, int]
+    reasoning_efforts: List[str]
+    reasoning_off_supported: bool
+    capability_source: str
 
 
 class OpenAICompatibleModelsRequest(TypedDict):
@@ -1026,7 +1057,8 @@ __all__ = [
     "ClaudexorQuotaRefreshRequest", "ClaudexorAccountResources", "ClaudexorAccountResetRequest",
     "ClaudexorAccountResetReceipt", "ClaudexorLoginRequest", "ClaudexorLoginInputRequest",
     "ClaudexorProfileEnabledResponse", "ReviewPoolResponse",
-    "ModelCatalogItem", "ModelCatalogResponse", "OpenAICompatibleModelsRequest", "LocalModelStartRequest",
+    "ModelCatalogItem", "ModelCatalogResponse", "ModelCatalogRefreshRequest", "ModelCatalogRefreshResponse",
+    "PrimaryModelCapabilities", "OpenAICompatibleModelsRequest", "LocalModelStartRequest",
     "LocalModelStartResponse", "LocalModelRuntimeMissingResponse", "LocalModelStatusResponse",
     "LocalModelTestResponse", "McpListingAttempt", "McpServerStatus", "McpStatusResponse", "McpRefreshRequest",
     "McpRefreshResponse", "McpTestRequest", "McpTestResponse",

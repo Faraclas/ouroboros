@@ -56,6 +56,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "DELETE /api/places/{place_id}",
     "POST /api/skills/{skill}/publish-preflight",
     "GET /api/model-catalog",
+    "POST /api/model-catalog/refresh",
     "POST /api/tasks",
     "GET /api/tasks",
     "GET /api/tasks/{task_id}",
@@ -322,6 +323,9 @@ HTTP_SHAPES: dict[str, Shape] = {
              "{source_id, mode} picks where it would go (default: the skill's origin, else the hub)"),
     "GET /api/model-catalog": Shape("200:ModelCatalogResponse 400:ErrorResponse", query="source_id credential_profile_id",
                                     note="read-only; a provider that failed is an errors row, not a failed read"),
+    "POST /api/model-catalog/refresh": Shape(
+        "200:ModelCatalogRefreshResponse 400,403:ErrorResponse", "ModelCatalogRefreshRequest",
+        note="explicit on-demand Foundry discovery, Registry lookup and thinking-level probing; returns refreshed catalog plus refresh_summary"),
     "POST /api/providers/test": Shape("200:ProviderTestResponse 400:ErrorResponse", "ProviderTestRequest",
                                       note="a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(

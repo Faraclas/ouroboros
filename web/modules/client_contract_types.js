@@ -1164,6 +1164,18 @@
  */
 
 /**
+ * Cached pure-disk capability snapshot for a room's primary model (zero network I/O).
+ * @typedef {Object} PrimaryModelCapabilities
+ * @property {number=} context_window
+ * @property {number=} max_input_tokens
+ * @property {number=} max_output_tokens
+ * @property {Object<string, number>=} pricing_tiers
+ * @property {string[]=} reasoning_efforts
+ * @property {boolean=} reasoning_off_supported
+ * @property {string=} capability_source
+ */
+
+/**
  * @typedef {Object} OwnerPrimaryModelRequest
  * @property {PrimaryModel} primary_model
  * @property {PrimaryModel} expected_primary_model

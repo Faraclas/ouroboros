@@ -241,7 +241,7 @@ ouroboros/ — agent core and shared runtime (§6)
   memory_view.py, memory_view_legacy.py, memory_view_account.py — role-based story/room views, selected accounts, source changes and retained addresses (§6)
   memory_reader.py — extensions' read of whole memory (PluginAPI read_memory, ouroboros.memory/1): catalog/document/changes over the owners' readers (§11)
   memory_floor.py, memory_max.py — physical memory-view floor (overflow becomes address lines, people's words last); lost-Max episode (§6 Context fitting)
-  capability_evidence.py, response_limits.py, density_probe.py — sourced capability, token-density and maximum-response evidence (`data/state/capability_evidence.json`; windows size sends and grant no review authority); the bounded cold-start review-density probe, re-exported by capability_evidence (§6 Prompt size, density and windows)
+  capability_evidence.py, foundry_model_catalog.py, response_limits.py, density_probe.py — sourced capability, on-demand Foundry catalog/limits, density and max-response evidence (`data/state/capability_evidence.json`; windows size sends, grant no review authority) (§6)
   context_layout.py — doc-layout SSOT; `book_navigation` in Low/Nano, full ARCHITECTURE in Max; reduction relocates, never silently truncates (§6 Context fitting)
   reference_books.py — ordered book reader/validator; free worktree balance vs cached official merge-base, unknown if unavailable, nonblocking (DEVELOPMENT "Documentation contract")
   local_model_server.py — read-only local formatter measurement and serving-process probe

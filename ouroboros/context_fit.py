@@ -731,6 +731,32 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     return route, settings
 
 
+def _is_interactive_owner_main_turn(task: Mapping[str, Any]) -> bool:
+    """True only for owner-initiated interactive Main turns (never scheduler/consciousness/evolution/presence/subagents)."""
+    meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), Mapping) else {}
+    extra = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    task_type = str(task.get("type") or "").strip().lower()
+    if task_type not in {"", "task", "chat", "direct"}:
+        return False
+    automated = {"scheduler", "consciousness", "evolution", "presence"}
+    for src in (task, meta, extra):
+        if str(src.get("delegation_role") or "").strip().lower() == "subagent":
+            return False
+        if src.get("presence") or src.get("presence_binding") or src.get("place_id"):
+            return False
+        origin = src.get("origin")
+        if isinstance(origin, Mapping):
+            if origin.get("owner_ingress") is False or origin.get("presence") or origin.get("place_id"):
+                return False
+        for field in ("actor_id", "initiator"):
+            val = str(src.get(field) or "").strip().lower()
+            if val in automated or any(val.startswith(f"{prefix}:") for prefix in automated):
+                return False
+        if str(src.get("session_id") or "").strip().lower().startswith("schedule-"):
+            return False
+    return True
+
+
 def resolve_context_fit_route(
     task: Dict[str, Any],
     *,
@@ -758,6 +784,20 @@ def resolve_context_fit_route(
             account = route["room_primary"]["credential_profile_id"]
         if (route["model"], route["use_local"], account or "") != (main["model"], main["use_local"], main["credential_profile_id"]):
             window = 0  # an assertion about global Main's model is not a limit on another binding
+    if allow_fetch and not route["use_local"] and route["model_role"] == "main" and _is_interactive_owner_main_turn(task):
+        from ouroboros.decision_models import azure_foundry_origin
+        if azure_foundry_origin(route["base_url"]):
+            try:
+                from ouroboros.foundry_model_catalog import ensure_foundry_model_cataloged
+                from ouroboros.llm_routing import resolve_target
+                api_key = str(resolve_target(route["model"], settings).get("api_key") or "")
+                ensure_foundry_model_cataloged(
+                    DATA_DIR, model=route["model"], base_url=route["base_url"], api_key=api_key,
+                    provider=route["provider"], settings=settings, probe_thinking=True,
+                    allow_fetch=True, inherit_usage_scope=True,
+                )
+            except Exception:
+                log.debug("lazy Foundry model catalog discovery skipped", exc_info=True)
     evidence = probe(
         DATA_DIR,
         provider=route["provider"],

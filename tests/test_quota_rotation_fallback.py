@@ -592,6 +592,8 @@ def test_presence_quota_turn_never_waits_and_ends_in_a_typed_temporary_refusal_w
     if configured_fallback:
         monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", FALLBACK)
         monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
+    else:
+        monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS", raising=False)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     api_calls = _api_fallback(ctx, monkeypatch, answer=False)
     gateway.results, gateway.dispatch = [_pool_quota()], ["not_started"]

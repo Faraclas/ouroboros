@@ -312,10 +312,12 @@ def _load(drive_root: Any) -> Dict[str, Any]:
         data.setdefault("rejected_params", {})
         data.setdefault("token_density", {})
         data.setdefault("image_input", {})  # route-scoped catalog statements (vision_routing)
+        data.setdefault("foundry_catalog", {})
         return data
     return {
         "probes": {}, "owner_acks": {}, "effort_ceilings": {},
         "effort_floors": {}, "rejected_params": {}, "token_density": {}, "image_input": {},
+        "foundry_catalog": {},
     }
 
 
@@ -818,6 +820,89 @@ def cached_copilot_evidence(drive_root: Any, *, model: str, base_url: str, api_k
     return _cached_evidence(row, fp, model, provider)
 
 
+def record_copilot_catalog_snapshot(
+    drive_root: Any, *, base_url: str, api_key: str, payload: Any, connection_name: str = "",
+    raise_on_error: bool = False,
+) -> int:
+    """Atomically persist Copilot 2026-08-01 /models rows into probes and response_limits in one transaction."""
+    from dataclasses import asdict
+    from ouroboros.copilot_model_limits import catalog_limits, metadata_scope
+    from ouroboros.response_limits import metadata_limit
+
+    scope = metadata_scope(base_url, api_key)
+    items = payload.get("data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+    if not scope or not isinstance(items, list) or not items:
+        return 0
+    id_counts: Dict[str, int] = {}
+    for row in items:
+        if isinstance(row, dict) and (mid := str(row.get("id") or "").strip()):
+            id_counts[mid] = id_counts.get(mid, 0) + 1
+    provider, observed_at, conn = "openai-compatible", utc_now_iso(), str(connection_name or "").strip()
+    probe_rows: Dict[str, Dict[str, Any]] = {}
+    limit_rows: Dict[str, Dict[str, Any]] = {}
+    stored = 0
+    for row in items:
+        raw_id = str(row.get("id") or "").strip() if isinstance(row, dict) else ""
+        if not raw_id or id_counts.get(raw_id) != 1:
+            continue
+        facts = catalog_limits({"data": [row]}, raw_id)
+        if not facts:
+            continue
+        window = facts["total"] or facts["input"]
+        has_output = bool(facts["output"] or facts["non_streaming_output"])
+        if not window and not has_output:
+            continue
+        model_names = [f"{provider}::{raw_id}"] + ([f"{provider}@{conn}::{raw_id}"] if conn else [])
+        if window:
+            declared = [{"kind": kind, "tokens": facts[kind]} for kind in ("input", "total") if facts[kind]]
+            details: Dict[str, Any] = {
+                key: facts[key] for key in ("version", "tokenizer", "preferred_tier", "non_streaming_output")
+            }
+            if facts.get("reasoning_efforts"):
+                details["reasoning_efforts"] = list(facts["reasoning_efforts"])
+                details["reasoning_off_supported"] = bool(facts.get("reasoning_off_supported"))
+            for model_name in model_names:
+                fp = route_fingerprint(provider=provider, model=model_name, base_url=base_url)
+                probe_rows[f"{fp}:{scope}"] = CapabilityEvidence(
+                    window, STATUS_CONFIRMED, SOURCE_PROVIDER_METADATA, fp, model_name, provider,
+                    ts=observed_at, detail="Copilot /models " + facts["version"],
+                    window_kind="total" if facts["total"] else "input", declared_limits=declared,
+                    pricing_tiers=facts["pricing_tiers"], metadata_scope=scope,
+                    catalog_prices=facts["catalog_prices"],
+                    has_long_context_surcharge=facts["has_long_context_surcharge"],
+                    catalog_details=details,
+                ).to_json()
+        if has_output:
+            rl_rec = metadata_limit(
+                provider=provider, model=model_names[0], base_url=base_url,
+                maximum=facts["output"], source="Copilot /models " + facts["version"],
+                observed_at=observed_at, metadata_scope=scope,
+                max_non_streaming_output_tokens=facts["non_streaming_output"],
+            )
+            limit_rows[f"{rl_rec.route_fp}:{scope}"] = asdict(rl_rec)
+        stored += 1
+    if not probe_rows and not limit_rows:
+        return 0
+    try:
+        with _store_transaction(drive_root):
+            data = _load(drive_root)
+            _drop_expired_probes(data)
+            if probe_rows:
+                data.setdefault("probes", {}).update(probe_rows)
+            if limit_rows:
+                data.setdefault("response_limits", {}).update(limit_rows)
+            if not _save(drive_root, data):
+                if raise_on_error:
+                    raise OSError("Could not persist Copilot catalog snapshot")
+                return 0
+            return stored
+    except Exception:
+        if raise_on_error:
+            raise
+        log.debug("record_copilot_catalog_snapshot failed", exc_info=True)
+        return 0
+
+
 def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
                                 options: Any, *, evidence_root=None, record: bool = True) -> CapabilityEvidence:
     """Resolve advertised capacity on the catalog's actual account, never CLI policy.
@@ -1028,6 +1113,15 @@ def _probe_window(
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         )
 
+    if provider in {"openai-compatible", "anthropic"} and base_url:
+        from ouroboros.foundry_model_catalog import foundry_window_evidence
+        foundry_ev = foundry_window_evidence(
+            drive_root, provider=provider, model=model, base_url=base_url,
+            fp=fp, allow_fetch=allow_fetch, api_key=api_key,
+        )
+        if foundry_ev is not None:
+            return foundry_ev
+
     from ouroboros.copilot_model_limits import metadata_scope
     from ouroboros.copilot_responses import copilot_endpoint
     copilot = provider == "openai-compatible" and copilot_endpoint(base_url)
@@ -1096,12 +1190,16 @@ def _probe_window(
             declared = [{"kind": kind, "tokens": facts[kind]} for kind in ("input", "total") if facts[kind]]
             window = facts["total"] or facts["input"]
             if window:
+                details = {key: facts[key] for key in ("version", "tokenizer", "preferred_tier", "non_streaming_output")}
+                if facts.get("reasoning_efforts"):
+                    details["reasoning_efforts"] = list(facts["reasoning_efforts"])
+                    details["reasoning_off_supported"] = bool(facts.get("reasoning_off_supported"))
                 ev = CapabilityEvidence(window, STATUS_CONFIRMED, SOURCE_PROVIDER_METADATA, fp, model, provider,
                     ts=observed_at, detail="Copilot /models " + facts["version"],
                     window_kind="total" if facts["total"] else "input", declared_limits=declared,
                     pricing_tiers=facts["pricing_tiers"], metadata_scope=scope,
                     catalog_prices=facts["catalog_prices"], has_long_context_surcharge=facts["has_long_context_surcharge"],
-                    catalog_details={key: facts[key] for key in ("version", "tokenizer", "preferred_tier", "non_streaming_output")})
+                    catalog_details=details)
                 _store_evidence(drive_root, "probes", cache_key, ev.to_json())
                 return ev
     else:

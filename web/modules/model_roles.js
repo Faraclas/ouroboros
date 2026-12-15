@@ -12,6 +12,7 @@ import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING
 import { revealNewRow } from './ui_helpers.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { modelChooserHtml, bindModelChoosers, updateModelChooser, setModelChooserSearch } from './model_chooser.js';
+import { OWNER_TIERS, effortLabel, effortTier } from './effort_levels.js';
 
 export const MODEL_ACCOUNTS_KEY = 'OUROBOROS_MODEL_ACCOUNTS';
 export const MODEL_CONTEXT_KEY = 'OUROBOROS_MODEL_CONTEXT_WINDOWS';
@@ -63,6 +64,100 @@ export function modelSourceGroups({ sources = [], providers = [], connections = 
 
 export function modelContextNote(preview) {
     return preview?.window?.text || 'Context limit not known for this route.';
+}
+
+export function formatTokenCount(tokens) {
+    const n = Number(tokens || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+    return String(Math.round(n));
+}
+
+export function formatReasoningEfforts(efforts, { offSupported } = {}) {
+    if (!Array.isArray(efforts) || !efforts.length) return '';
+    const set = new Set(efforts.map(effortTier).filter(Boolean));
+    if (offSupported === true) set.add('none');
+    const ordered = OWNER_TIERS.filter((tier) => set.has(tier));
+    if (!ordered.length) return efforts.map(effortLabel).join(', ');
+    const first = OWNER_TIERS.indexOf(ordered[0]);
+    const last = OWNER_TIERS.indexOf(ordered[ordered.length - 1]);
+    if (ordered.length >= 2 && last - first + 1 === ordered.length) {
+        return `${effortLabel(ordered[0])}–${effortLabel(ordered[ordered.length - 1])}`;
+    }
+    return ordered.map(effortLabel).join(', ');
+}
+
+export function modelCapabilitiesLine(item) {
+    if (!item || typeof item !== 'object') return '';
+    const parts = [];
+    const input = Number(item.max_input_tokens || 0);
+    const total = Number(item.context_window || item.max_context_window || 0);
+    const output = Number(item.max_output_tokens || 0);
+    if (input > 0 && total > 0 && input !== total) {
+        parts.push(`Context: ${formatTokenCount(total)} (${formatTokenCount(input)} input)`);
+    } else if (input > 0) {
+        parts.push(`Context: ${formatTokenCount(input)} input`);
+    } else if (total > 0) {
+        parts.push(`Context: ${formatTokenCount(total)}`);
+    }
+    if (output > 0) parts.push(`Max output: ${formatTokenCount(output)}`);
+    const thinking = formatReasoningEfforts(item.reasoning_efforts, { offSupported: item.reasoning_off_supported });
+    if (thinking) parts.push(`Thinking: ${thinking}`);
+    return parts.join(' · ');
+}
+
+export function contextTierPresets(item, preview) {
+    const tiers = item?.pricing_tiers || preview?.window?.pricing_tiers || null;
+    const rawReserve = Number(preview?.window?.reserve || 0);
+    const reserve = Number.isSafeInteger(rawReserve) && rawReserve > 0 ? rawReserve : 0;
+    const maxInput = Number(item?.max_input_tokens || preview?.window?.max_input_tokens || 0);
+    const ctxWindow = Number(item?.context_window || item?.max_context_window || preview?.window?.context_window || 0);
+    const fmt = (n) => Number(n).toLocaleString('en-US');
+    const found = [];
+    const seen = new Set();
+    const add = (value, label, title) => {
+        const n = Number(value || 0);
+        if (!Number.isSafeInteger(n) || n <= 0 || seen.has(n)) return;
+        seen.add(n);
+        found.push({ value: n, label, title });
+    };
+    const maxSafeTotal = (Number.isSafeInteger(ctxWindow) && ctxWindow > 0)
+        ? (reserve > 0 && Number.isSafeInteger(maxInput) && maxInput > 0
+            ? Math.min(ctxWindow, maxInput + reserve)
+            : ctxWindow)
+        : 0;
+    if (maxSafeTotal > 0) {
+        const totalTitle = reserve > 0 && maxSafeTotal > reserve
+            ? `Sets Window to ${fmt(maxSafeTotal)} total (${fmt(maxSafeTotal - reserve)} usable input + ${fmt(reserve)} reply reserve)`
+            : `Sets Window to ${fmt(maxSafeTotal)} total`;
+        const totalLabel = maxSafeTotal < ctxWindow
+            ? `${formatTokenCount(maxSafeTotal - reserve)} input`
+            : `${formatTokenCount(maxSafeTotal)} total`;
+        add(maxSafeTotal, totalLabel, totalTitle);
+    }
+    if (reserve > 0) {
+        const addInputPreset = (inputTokens) => {
+            const inp = Number(inputTokens || 0);
+            if (!Number.isSafeInteger(inp) || inp <= 0) return;
+            const rawTotal = inp + reserve;
+            const cap = maxSafeTotal > 0 ? maxSafeTotal : ctxWindow;
+            const totalTokens = cap > 0 && rawTotal > cap ? cap : rawTotal;
+            const usableInput = Math.max(0, totalTokens - reserve);
+            add(
+                totalTokens,
+                `${formatTokenCount(usableInput)} input`,
+                `Sets Window to ${fmt(totalTokens)} total (${fmt(usableInput)} usable input + ${fmt(reserve)} reply reserve)`,
+            );
+        };
+        if (tiers && typeof tiers === 'object') {
+            for (const tokens of Object.values(tiers)) addInputPreset(tokens);
+        }
+        if (maxInput > 0) addInputPreset(maxInput);
+    }
+    if (!found.length) return [];
+    found.sort((a, b) => a.value - b.value);
+    return [{ value: 0, label: 'Auto', title: 'Use automatic context window' }, ...found];
 }
 
 // The slot an empty role uses: Main, except the Safety Supervisor, which checks with the Light model (and so
@@ -255,12 +350,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         // Context and response limits describe chat routes; a decision model answers typed questions only.
         if (!showContext || isDecisionSlot(row.slot)) return '';
         return `<details class="model-role-details"><summary>Context &amp; processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, processingPreference))}</span></summary>
+            <div class="ui-field-help model-role-capabilities" data-model-capabilities hidden></div>
             <label class="ui-field">Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing"`, row.processing_preference)}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
             <div class="ui-field-help" data-processing-capability></div>
             <div class="model-role-context">
                 <label class="ui-field">Window <input id="${escapeHtml(inputIdFor(row))}-context" class="ui-control" data-model-role-context type="number" min="0" step="1"
                     placeholder="Auto" value="${escapeHtml(row.context || '')}" aria-label="${escapeHtml(row.slot.label)} context window"></label>
+                <div class="model-context-presets" data-context-presets hidden></div>
                 <span data-model-context-note>${escapeHtml(modelContextNote(row.windowPreview))}</span>
                 <button type="button" class="btn btn-default" data-window-clear hidden>Clear confirmation</button>
             </div>
@@ -269,6 +366,36 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 <button type="button" class="btn btn-default" data-response-apply>Apply maximum</button>
                 <span class="ui-field-help" data-response-note>Auto. Applies to this exact model and server; blank restores metadata.</span>
             </div></details>`;
+    }
+
+    function renderContextPresets(row, node) {
+        const box = node.querySelector('[data-context-presets]');
+        if (!box) return;
+        const presets = contextTierPresets(currentItem(row), row.windowPreview);
+        if (!presets.length) {
+            box.hidden = true;
+            if (box.innerHTML) box.innerHTML = '';
+            return;
+        }
+        const activeVal = Number(row.context || 0);
+        box.hidden = false;
+        const existing = [...box.querySelectorAll('[data-context-preset]')];
+        const sameKeys = existing.length === presets.length && existing.every((btn, idx) =>
+            Number(btn.dataset.contextPreset) === presets[idx].value && btn.textContent === presets[idx].label
+        );
+        if (sameKeys) {
+            for (let idx = 0; idx < presets.length; idx += 1) {
+                const btn = existing[idx];
+                const pressed = String(activeVal === presets[idx].value);
+                if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+                const title = presets[idx].title || '';
+                if (btn.title !== title) btn.title = title;
+            }
+            return;
+        }
+        box.innerHTML = presets.map((preset) =>
+            `<button type="button" class="btn btn-default model-context-preset" data-context-preset="${preset.value}" title="${escapeHtml(preset.title || '')}" aria-pressed="${String(activeVal === preset.value)}">${escapeHtml(preset.label)}</button>`
+        ).join('');
     }
 
     function rowHtml(row, index, total) {
@@ -327,7 +454,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const responseIdentity = JSON.stringify([responseModel(row), row.local, row.account]);
             const windowIdentity = JSON.stringify([responseIdentity, row.context]);
             if (row.windowIdentity !== windowIdentity) {
-                row.windowPreview = null;
+                if (row.responseIdentity !== responseIdentity) row.windowPreview = null;
                 if (showContext && !isDecisionSlot(row.slot)) void responseLimit(row, node);
                 row.windowIdentity = windowIdentity;
             }
@@ -361,10 +488,16 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 ...item, value: keepSource ? String(item.value || item.id) : parseModelSource(item.value || item.id).model,
             }))));
             const details = showContext && !isDecisionSlot(row.slot);
-            if (details) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
-            if (details) node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, processingPreference);
-            if (details) node.querySelector('[data-processing-capability]').textContent = processingCapabilityNote(row.processing_preference || processingPreference, currentItem(row)?.processing,
-                catalog.model_sources.find((source) => source.id === sourceId(row))?.processingPreferences);
+            if (details) {
+                const capLine = modelCapabilitiesLine(currentItem(row));
+                const capNode = node.querySelector('[data-model-capabilities]');
+                if (capNode) { capNode.textContent = capLine; capNode.hidden = !capLine; }
+                renderContextPresets(row, node);
+                node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
+                node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, processingPreference);
+                node.querySelector('[data-processing-capability]').textContent = processingCapabilityNote(row.processing_preference || processingPreference, currentItem(row)?.processing,
+                    catalog.model_sources.find((source) => source.id === sourceId(row))?.processingPreferences);
+            }
             const status = node.querySelector('[data-model-role-status]');
             const rowCatalog = catalogs.get(catalogKey(row));
             // A subscription row reports its own account read in full; an API row
@@ -454,6 +587,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!data.response_limit || !data.route) throw new Error('Maximum response is not checked');
             row.windowPreview = data;
             node.querySelector('[data-model-context-note]').textContent = modelContextNote(data);
+            renderContextPresets(row, node);
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
             if (apply) {
@@ -524,6 +658,19 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             });
             node.querySelector('[data-model-role-context]')?.addEventListener('input', (event) => {
                 row.context = event.target.value; changed(row.slot.slot); updateCatalogViews();
+            });
+            node.querySelector('[data-context-presets]')?.addEventListener('click', (event) => {
+                const button = event.target?.closest?.('[data-context-preset]');
+                if (!button) return;
+                const field = node.querySelector('[data-model-role-context]');
+                if (!field) return;
+                const next = Number(button.dataset.contextPreset || 0);
+                field.value = next > 0 ? String(next) : '';
+                row.context = field.value;
+                const EventCtor = getDoc()?.defaultView?.Event || globalThis.Event;
+                for (const type of ['input', 'change']) {
+                    field.dispatchEvent?.(typeof EventCtor === 'function' ? new EventCtor(type, { bubbles: true }) : { type, target: field });
+                }
             });
             node.querySelector('[data-model-role-processing]')?.addEventListener('change', (event) => {
                 row.processing_preference = event.target.value; changed(row.slot.slot); updateCatalogViews();

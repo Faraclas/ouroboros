@@ -78,8 +78,16 @@ def window_projection(record):
                       retired_ack=record.retired_ack, usable=record.usable, boundary_tokens=record.boundary, text=text)
     if record.catalog_details:
         projection["catalog_details"] = dict(record.catalog_details)
-        projection["text"] += (f"; Copilot catalog API {record.catalog_details.get('version', 'unknown')}"
-                               " (inference uses no catalog version header; advertised, not a send guarantee)")
+        if record.catalog_details.get("source") == "azure_foundry_registry":
+            model_name = str(record.catalog_details.get("model_name") or "").strip()
+            model_version = str(record.catalog_details.get("model_version") or "").strip()
+            label = " ".join(part for part in (model_name, model_version) if part)
+            projection["text"] += (
+                f"; Azure Foundry Model Registry ({label})" if label else "; Azure Foundry Model Registry"
+            )
+        else:
+            projection["text"] += (f"; Copilot catalog API {record.catalog_details.get('version', 'unknown')}"
+                                   " (inference uses no catalog version header; advertised, not a send guarantee)")
     if record.pricing_tiers:
         tiers = record.pricing_tiers
         parts = [f"{name.replace('_', ' ')} ≤ {tiers[name]:,}" for name in ("default", "long_context") if name in tiers]

@@ -4787,6 +4787,10 @@ textarea.chat-input::placeholder { color: var(--text-muted); }
 .room-model-editor .model-role-controls { flex-wrap: wrap; align-items: flex-end; }
 .room-model-editor .model-role-controls > .ui-field { flex: 1 1 180px; min-width: 0; }
 .room-model-editor .model-role-head { flex-wrap: wrap; }
+.room-model-capabilities, .model-role-capabilities { margin-top: var(--space-1); }
+.model-context-presets { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+.model-context-preset { font-size: var(--type-meta); padding: 2px var(--space-2); }
+.model-context-preset[aria-pressed="true"] { background: var(--accent-10); border-color: var(--accent); color: var(--accent-light); }
 .chat-toolbar-row[data-owner-compact="values"] .chat-capsule:not([data-open="true"]) .chat-capsule-value {
     max-width: var(--capsule-value-cap);
     text-overflow: ellipsis;
@@ -4949,6 +4953,9 @@ textarea.chat-input::placeholder { color: var(--text-muted); }
 }
 .chat-effort-seg-text {
     display: block;
+}
+.chat-effort-seg[data-in="false"][data-primary-supported="false"] .chat-effort-seg-text {
+    opacity: 0.42;
 }
 /* Handles: the pill is the recommended level, the brackets are min and max. A tap or a key
    moves every handle with the same short transition, so a pushed bracket keeps pace. */

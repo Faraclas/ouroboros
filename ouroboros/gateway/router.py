@@ -123,6 +123,7 @@ def collect_routes(
         api_local_model_stop,
         api_local_model_test,
         api_model_catalog,
+        api_model_catalog_refresh,
         api_openai_compatible_models,
         api_provider_test,
     )
@@ -265,6 +266,7 @@ def collect_routes(
         Route("/api/owner/safety-model", endpoint=api_owner_safety_model, methods=["POST"]),
         Route("/api/owner/capability-ack", endpoint=api_acknowledge_capability, methods=["POST"]),
         Route("/api/model-catalog", endpoint=api_model_catalog),
+        Route("/api/model-catalog/refresh", endpoint=api_model_catalog_refresh, methods=["POST"]),
         Route("/api/projects", endpoint=api_projects_list, methods=["GET"]),
         Route("/api/projects/catalog", endpoint=api_projects_catalog, methods=["GET"]),
         Route("/api/projects/{project_id}/detail", endpoint=api_project_detail, methods=["GET"]),

@@ -1,6 +1,8 @@
 /** One saved room primary, shared by the composer and Project details. No model is inferred from a catalog. */
 import { apiClient, fetchJson } from './api_client.js';
-import { createModelRolesEditor, MODEL_ACCOUNTS_KEY } from './model_roles.js';
+import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelCapabilitiesLine } from './model_roles.js';
+import { MODEL_CATALOG_REFRESH_TIMEOUT_MS, formatCatalogRefreshStatus, mergeModelCatalog } from './settings_catalog.js';
+import { setInlineStatus } from './ui_helpers.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 
@@ -9,29 +11,66 @@ const same = (a, b) => !!a && !!b && ['model', 'use_local', 'credential_profile_
 const node = (doc, tag, cls = '', text = '') => { const el = doc.createElement(tag); el.className = cls; el.textContent = text; return el; };
 export const primaryModelLabel = value => value ? `${parseModelSource(value.model).model || value.model}${value.use_local ? ' · Local' : ''}` : 'Model not read';
 
-export function createRoomModel({ projectId = '', doc = document, onSaved = () => {}, onRead = () => {}, onCancel = () => {} } = {}) {
+export function createRoomModel({ projectId = '', doc = document, onSaved = () => {}, onRead = () => {}, onCancel = () => {}, onCatalogRefreshed = () => {} } = {}) {
     const root = node(doc, 'section', 'room-model-editor');
     const saved = node(doc, 'p', 'ui-field-help'), status = node(doc, 'p', 'ui-field-help'); status.setAttribute('role', 'status');
+    const capsLine = node(doc, 'p', 'ui-field-help room-model-capabilities'); capsLine.dataset.roomModelCapabilities = ''; capsLine.hidden = true;
     const host = node(doc, 'div', 'model-role-editor'); host.id = `room-model-${++sequence}`;
     const actions = node(doc, 'div', 'pm-content-actions');
     const make = (text, run) => { const b = node(doc, 'button', 'btn btn-default', text); b.type = 'button'; b.addEventListener('click', run); return b; };
     let stored = null, base = null, editor = null, dirty = false, dead = false, pending = null, blocked = false;
-    let loadSequence = 0, editorSettings = null, editorCatalog = null;
+    let loadSequence = 0, editorSettings = null, editorCatalog = null, primaryCapabilities = null, updatingCatalog = false;
     const abort = new AbortController();
-    const read = url => fetchJson(url, { cache: 'no-store', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]) });
+    const read = (url, init = {}, timeoutMs = 30000) => fetchJson(url, {
+        cache: 'no-store', ...init, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)]),
+    });
     const draft = () => {
         const values = editor?.collect() || {};
         return { model: values.OUROBOROS_MODEL || '', use_local: !!values.USE_LOCAL_MAIN,
             credential_profile_id: values.USE_LOCAL_MAIN ? '' : values[MODEL_ACCOUNTS_KEY]?.main || '' };
     };
+    function findCatalogItem(modelStr, accountId = '') {
+        const items = Array.isArray(editorCatalog?.items) ? editorCatalog.items : [];
+        if (!modelStr || !items.length) return null;
+        const parsed = parseModelSource(modelStr);
+        return items.find((item) => {
+            const matchModel = item.value === modelStr
+                || (parseModelSource(item.value || item.id).source === parsed.source && (item.id === parsed.model || parseModelSource(item.value || item.id).model === parsed.model));
+            return matchModel && (!accountId || item.credential_profile_id === accountId);
+        }) || null;
+    }
+    function paintCapabilities() {
+        const current = editor ? draft() : stored;
+        const modelStr = String(current?.model || '').trim();
+        if (!modelStr || current?.use_local) { capsLine.textContent = ''; capsLine.hidden = true; return; }
+        const item = findCatalogItem(modelStr, current?.credential_profile_id || '');
+        const caps = item || (stored && modelStr === stored.model ? primaryCapabilities : null);
+        let summary = modelCapabilitiesLine(caps);
+        const src = String(caps?.capability_source || '');
+        const isFoundry = src.includes('foundry') || /(?:^|@)azure/i.test(modelStr) || /foundry/i.test(String(item?.provider_label || item?.source || ''));
+        if (isFoundry && caps && !Array.isArray(caps.reasoning_efforts)) {
+            summary = summary ? `${summary} · Thinking: Not probed yet` : 'Not probed yet';
+        } else if (isFoundry && !caps) {
+            summary = 'Not probed yet';
+        }
+        capsLine.textContent = summary;
+        capsLine.hidden = !summary;
+    }
     function paint() {
         saved.textContent = `Saved primary: ${primaryModelLabel(stored)}`;
         host.inert = !!pending;
         apply.disabled = !editor || !stored || !!pending || blocked || !dirty || !draft().model;
-        check.disabled = !!pending; apply.textContent = pending ? 'Applying…' : 'Apply';
+        check.disabled = !!pending || updatingCatalog; apply.textContent = pending ? 'Applying…' : 'Apply';
+        updateCatalog.disabled = !!pending || updatingCatalog;
+        updateCatalog.textContent = updatingCatalog ? 'Updating catalog…' : 'Update catalog';
+        paintCapabilities();
     }
-    function sync(value) {
-        if (!value || dead) return;
+    function sync(value, capabilities) {
+        if (dead) return;
+        if (capabilities !== undefined) {
+            primaryCapabilities = capabilities && typeof capabilities === 'object' ? capabilities : null;
+        }
+        if (!value) { paint(); return; }
         stored = { ...value };
         if (!dirty && !pending) {
             base = { ...value };
@@ -72,7 +111,7 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
             // keyboard gesture or reset its Search toggle while reads finish.
             if (!dirty && (!editor || settingsChanged)) renderEditor();
             status.textContent = dirty ? 'Your draft is kept.' : ''; paint();
-            try { const catalog = await read('/api/model-catalog'); if (!dead && request === loadSequence) { editorCatalog = catalog; editor.adoptCatalog(catalog); } }
+            try { const catalog = await read('/api/model-catalog'); if (!dead && request === loadSequence) { editorCatalog = catalog; editor.adoptCatalog(catalog); paintCapabilities(); } }
             catch (error) { if (!dead) status.textContent = `Suggestions unavailable: ${error.message}. Your saved selection is kept.`; }
         } catch (error) { if (!dead && request === loadSequence) { status.textContent = `Could not read the room model: ${error.message}`; paint(); } }
     }
@@ -100,10 +139,38 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
     });
     apply.className = 'btn btn-primary'; apply.dataset.roomModelApply = '';
     const check = make('Check current model', () => void load()); check.dataset.roomModelCheck = '';
+    async function refreshCatalogOnDemand() {
+        if (updatingCatalog || pending || dead) return;
+        updatingCatalog = true;
+        setInlineStatus(status, 'Updating model catalog & probing thinking levels…', 'muted');
+        paint();
+        try {
+            const data = await read('/api/model-catalog/refresh', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ probe_thinking: true }),
+            }, MODEL_CATALOG_REFRESH_TIMEOUT_MS);
+            if (dead) return;
+            editorCatalog = mergeModelCatalog(editorCatalog || {}, data);
+            editor?.adoptCatalog(data);
+            const matched = stored?.model ? findCatalogItem(stored.model, stored.credential_profile_id || '') : null;
+            if (matched) primaryCapabilities = matched;
+            const { text, tone } = formatCatalogRefreshStatus(data, { probe: true });
+            setInlineStatus(status, text, tone);
+            onCatalogRefreshed(data);
+        } catch (error) {
+            if (!dead) setInlineStatus(status, `Catalog update failed: ${error.message}`, 'warn');
+        } finally {
+            updatingCatalog = false;
+            if (!dead) paint();
+        }
+    }
+    const updateCatalog = make('Update catalog', () => void refreshCatalogOnDemand());
+    updateCatalog.dataset.roomModelUpdateCatalog = '';
     function cancelDraft() { if (!pending && !blocked) { dirty = false; base = stored && { ...stored }; if (editorSettings && editor) renderEditor(); status.textContent = ''; paint(); } }
     const cancel = make('Cancel', () => { if (!pending) { cancelDraft(); onCancel(); } });
-    actions.append(apply, check, cancel);
-    root.append(saved, host, node(doc, 'p', 'ui-field-help', projectId
+    actions.append(apply, check, updateCatalog, cancel);
+    root.append(saved, host, capsLine, node(doc, 'p', 'ui-field-help', projectId
         ? 'This project’s following primary changes between calls; in-flight calls finish unchanged. Helpers, reviewers and Safety keep their own routes. Availability is checked when a call starts.'
         : 'Main’s global primary and its inherited defaults. Project selections stay independent. Changes apply between calls; dispatched calls finish unchanged.'), actions, status);
     paint();
@@ -120,11 +187,11 @@ export function createComposerModel({ el, row, projectId, onSaved, doc = documen
     head.append(value); el.append(head);
     let opened = false, position = null, last = null, dead = false;
     const panel = node(doc, 'div', 'ui-popup room-model-popup'); panel.hidden = true;
-    const model = createRoomModel({ projectId, doc, onRead: sync, onCancel() { close(false); head.focus({ preventScroll: true }); }, onSaved(next) { sync(next); onSaved?.(); } }); panel.append(model.root);
+    const model = createRoomModel({ projectId, doc, onRead: sync, onCancel() { close(false); head.focus({ preventScroll: true }); }, onSaved(next) { sync(next); onSaved?.(); }, onCatalogRefreshed() { onSaved?.(); } }); panel.append(model.root);
     const capsule = { el, kind: 'model', peers: [], isOpen: () => opened, isSettled: () => true,
         snapClosed: close, measureName() {}, relayout() { position?.reposition(); }, sayHint() {} };
     function close(discard = true) { if (opened && discard && !model.hasPendingSave()) model.cancelDraft(); opened = false; el.dataset.open = 'false'; panel.hidden = true; position?.destroy(); position = null; head.setAttribute('aria-expanded', 'false'); }
-    function sync(next) { if (!next || dead) return; last = next; value.textContent = parseModelSource(next.model).model || next.model; head.setAttribute('aria-label', `Primary model: ${value.textContent}. Change model`); el.dataset.known = 'true'; model.sync(next); }
+    function sync(next, caps) { if (!next || dead) return; last = next; value.textContent = parseModelSource(next.model).model || next.model; head.setAttribute('aria-label', `Primary model: ${value.textContent}. Change model`); el.dataset.known = 'true'; model.sync(next, caps); }
     async function open() {
         capsule.peers.forEach(peer => peer.snapClosed()); opened = true; el.dataset.open = 'true';
         if (!panel.isConnected) doc.body.append(panel);
@@ -137,6 +204,9 @@ export function createComposerModel({ el, row, projectId, onSaved, doc = documen
     head.addEventListener('click', click); doc.addEventListener('pointerdown', outside); doc.addEventListener('keydown', key);
     // Initial read is scoped, independent of bounded sidebar presence.
     void model.load({ editorRequired: false });
-    return { capsule, syncState(data) { sync(data?.primary_model || last); }, hasPendingSave: model.hasPendingSave, pendingSave: model.pendingSave,
+    return { capsule, syncState(data) {
+            const caps = data && 'primary_model_capabilities' in data ? data.primary_model_capabilities : (data?.primary_model ? null : undefined);
+            sync(data?.primary_model || last, caps);
+        }, hasPendingSave: model.hasPendingSave, pendingSave: model.pendingSave,
         destroy() { dead = true; close(false); model.destroy(); panel.remove(); head.removeEventListener('click', click); doc.removeEventListener('pointerdown', outside); doc.removeEventListener('keydown', key); } };
 }

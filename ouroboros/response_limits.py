@@ -52,7 +52,12 @@ def _response_fingerprint(*, provider, model, base_url="", options=None):
             port = settings.get("LOCAL_MODEL_PORT") or 8766
         base_url = f"http://127.0.0.1:{int(port)}/v1"
     if provider in SINGLE_ENDPOINT_PROVIDERS:
-        base_url = ""  # Never reaches a send; Claudexor's account options bind its route.
+        if provider == "anthropic":
+            from ouroboros.provider_models import ANTHROPIC_BASE_URL
+            if str(base_url or "").strip().rstrip("/") == ANTHROPIC_BASE_URL:
+                base_url = ""
+        else:
+            base_url = ""  # Never reaches a send; Claudexor's account options bind its route.
     # Route spellings (``kind[@name]::`` selection, ``kind/`` usage label) identify the same
     # endpoint/model: a connection's key changes no maximum, its endpoint stays in base_url.
     # Never fold a vendor/model OpenRouter id into a direct route.
@@ -161,6 +166,14 @@ def resolve_response_limit(drive_root, *, provider, model, base_url="", options=
     ack = data.get("response_acks", {}).get(fp)
     if ack:
         return ResponseLimit(**ack)
+    if provider in {"openai-compatible", "anthropic"} and base_url:
+        from ouroboros.foundry_model_catalog import foundry_response_limit
+        foundry_limit = foundry_response_limit(
+            drive_root, provider=provider, model=model, base_url=base_url,
+            fp=fp, allow_fetch=allow_fetch, api_key=api_key,
+        )
+        if foundry_limit is not None:
+            return foundry_limit
     from ouroboros.copilot_responses import copilot_endpoint
     copilot = provider == "openai-compatible" and copilot_endpoint(base_url)
     scope = ""
@@ -269,7 +282,7 @@ def _dispatch_route(route: dict) -> tuple:
         target = dispatch_target(route["model"])
     except (ValueError, ConnectionUnavailable):
         target = {}  # A malformed identity or a refused connection reaches no send; the route keeps its own facts.
-    if not base_url or provider in SINGLE_ENDPOINT_PROVIDERS:
+    if not base_url or (provider in SINGLE_ENDPOINT_PROVIDERS and provider != "anthropic"):
         base_url = str(target.get("base_url") or "")
     return provider, base_url, key if key is not None else target.get("api_key")
 

@@ -38,6 +38,7 @@
  * @property {string} context_mode
  * @property {"off"|"auto"|"swarm"} subagents_mode
  * @property {PrimaryModel} primary_model
+ * @property {import('./client_contract_types.js').PrimaryModelCapabilities=} primary_model_capabilities
  * @property {"available"|"disabled"|"unsaved"} subagents_availability
  * @property {boolean} context_mode_auto_low  // frozen compatibility field; always false
  * @property {EffortRange} effort_range  // the owner's effort range (POST /api/owner/effort-range), the tolerant read
@@ -949,6 +950,7 @@
  * @property {string} context_mode
  * @property {EffortRange} effort_range
  * @property {PrimaryModel} primary_model
+ * @property {import('./client_contract_types.js').PrimaryModelCapabilities=} primary_model_capabilities
  */
 
 /**
