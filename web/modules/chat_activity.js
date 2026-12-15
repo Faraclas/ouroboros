@@ -14,6 +14,7 @@ import { ownLiveDetail, paintLiveDetail } from './task_phase_chip.js';
 import { fmt, tr, tx } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 import { hostRowDisplayText } from './host_notice_text.js';
+import { clearFallbackNotice } from './chat_fallback_notice.js';
 export { bootPhase, startingStatus, supervisorReady } from './host_starting_status.js';
 import {
     projectMarkdownLines, MARKDOWN_FENCED_CODE, accountedUpperBound,
@@ -821,6 +822,7 @@ export function clearStickyCardState(record) {
     record.collapsedActivityLead = '';
     record.causeHeld = false;  // an outcome's cause owns the line from then on; equal narration words never take it
     record.costMeta = null;
+    clearFallbackNotice(record);
     // The executor chip is cycle state like the cost projection: a recycled
     // slot must not claim the previous cycle's delegated route as its own.
     record.executorChip = null;

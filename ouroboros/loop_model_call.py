@@ -202,7 +202,7 @@ def _run_cross_model_fallback_chain(
     from ouroboros.route_choice import acting_binding as route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_llm_call import _COOLDOWN_ERROR_KINDS as _cooldown_kinds
-    from ouroboros.primary_route_observation import failure_facts, route_facts_text
+    from ouroboros.primary_route_observation import failure_facts, fallback_notice_text, route_facts_text
     from ouroboros.provider_models import provider_for_model
 
     def _cooled(model: str, use_local: bool, role: str) -> None:
@@ -233,7 +233,7 @@ def _run_cross_model_fallback_chain(
     deferred_candidate = None  # The route that actually refused; never replay an unrelated primary.
     rows = _route_candidates(tools._ctx, active_model, active_use_local,
                              str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
-    tried = []
+    tried, earlier_failures = [], []
     recovering_output = output_recovery.ready_for_fallback(accumulated_usage)
     if recovering_output:
         rows = [row for row in rows if list(route_binding(row[0], row[2], row[1],
@@ -273,7 +273,13 @@ def _run_cross_model_fallback_chain(
         # Cross-FAMILY fallback must not replay the primary's
         # provider-private reasoning to a different family (the GLM->Claude
         # 400 "Invalid signature" death); the SSOT sanitizer no-ops same-family.
-        fallback_messages = LLMClient.sanitize_reasoning_on_model_switch(messages, active_model, fallback_model)
+        fallback_messages = [
+            *LLMClient.sanitize_reasoning_on_model_switch(messages, active_model, fallback_model),
+            {"role": "user", "content": fallback_notice_text(
+                tools._ctx, model=fallback_model, use_local=fallback_use_local, role=fallback_role,
+                failed_model=entry_model, failure=entry_failure, waiter=waiter, is_primary=is_primary,
+                earlier_failures=earlier_failures)},
+        ]
         # Bind exact route evidence and choose its deterministic projection
         # BEFORE physical dispatch: the fallback's first request must not
         # inherit the failed primary route's Max projection/fingerprint. It
@@ -368,22 +374,18 @@ def _run_cross_model_fallback_chain(
         tools._ctx.context_fit_plan = context_fit_plan
         tools._ctx.messages = messages
         tools._ctx.active_context_mode = active_context_mode
-        if context_fit_plan is not None:  # a failed candidate's view leaves with it (the primary row's resumed one too)
-            if fallback_messages is messages:  # a same-family candidate rebound the shared transcript
-                messages[:] = context_fit_plan.reproject_transcript(messages, active_context_mode)
-                invalidate_task_cache_splits(task_id)
+        if context_fit_plan is not None:  # a failed candidate's view leaves with its isolated copy
             _adopt_view_facts(tools._ctx, context_fit_plan, active_context_mode)
         _restore_context_fit_usage(accumulated_usage, primary_context_usage)
-        if (resident[0] is not None and resident[0] != tool_schemas and fallback_messages is not messages
-                and deferred_candidate is not candidate_call):
-            # Its ceiling fit left with its transcript copy, notice included; the next route gets the list it had.
-            # (A same-family candidate wrote its notice into the shared transcript, so its fit stays with it.)
+        if resident[0] is not None and resident[0] != tool_schemas and deferred_candidate is not candidate_call:
+            # Its ceiling fit left with its transcript copy, notices included; the next route gets the list it had.
             tool_schemas[:], tools._ctx._route_left_out_tool_names = resident
             invalidate_task_cache_splits(task_id)
         if _walk_fenced(tools._ctx, accumulated_usage) or (not recovering_output and str(
                 accumulated_usage.get("_last_llm_error_kind") or "") == "llm_output_exhausted"):
             break  # an exhausted candidate answered: its outcome is the round's, no further route is dialed
         _cooled(fallback_model, fallback_use_local, fallback_role)
+        earlier_failures.append((fallback_model, failure_facts(accumulated_usage)))
         previous_model, previous_tag = fallback_model, ftag
     fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage)
     if msg is None and tried and not fenced and str(accumulated_usage.get("_last_llm_error_kind") or "") != "llm_output_exhausted":
