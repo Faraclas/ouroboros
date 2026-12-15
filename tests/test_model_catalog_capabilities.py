@@ -619,6 +619,8 @@ def test_primary_model_capabilities_pure_disk_helper(monkeypatch, tmp_path):
 
 
 def test_model_catalog_capability_contracts_and_js_mirrors_match():
+    assert "GET /api/model-catalog" in HTTP_ENDPOINTS
+    assert "GET /api/model-catalog" in HTTP_SHAPES
     assert "POST /api/model-catalog/refresh" in HTTP_ENDPOINTS
     assert "POST /api/model-catalog/refresh" in HTTP_SHAPES
     assert "403" in HTTP_SHAPES["POST /api/model-catalog/refresh"].responses
