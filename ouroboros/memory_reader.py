@@ -528,11 +528,16 @@ def _story(root: pathlib.Path, params: Dict[str, Any]) -> Dict[str, Any]:
         return {"state": "absent" if store is None else "not_activated", **_empty()}
     from ouroboros.chronicle_store import capture
     from ouroboros.memory_view import capture_story, room_labeler
+    from ouroboros.projects_registry import RegistryUnavailableError
     from ouroboros.store import StoreError
 
     try:
         with capture(root, tail="terminal"):  # the one state of the chronicle the view's story reads
-            story, status, refusals = capture_story(store, root, room_labeler(root))
+            try:
+                story, status, refusals = capture_story(store, root, room_labeler(root))
+            except RegistryUnavailableError:
+                story, status, refusals = capture_story(
+                    store, root, room_labeler(root, projects=[]), registry_available=False)
     except StoreError as exc:  # dialogue history still importing or unimportable: coverage unknown, never imported here
         raise MemoryReadError("unavailable", f"{type(exc).__name__}: {exc}") from None
     # The whole captured story binds a cursor (words, selections, stamps, periods, status), not a summary of it.

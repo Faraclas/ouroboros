@@ -141,6 +141,9 @@ def test_the_import_frontier_is_disclosed_and_never_read_past(tmp_path, monkeypa
     def row(minute, text):
         return {"ts": ts(minute), "chat_id": 1, "direction": "in", "text": text, "client_message_id": text}
 
+    from tests._registry_fixture import establish_empty_registry
+
+    establish_empty_registry(tmp_path)
     seed(tmp_path, archives={"chat_20260901T000000.jsonl": [row(0, "archived 0"), row(1, "archived 1")]},
          live={"chat": [row(2, "live 2"), row(3, "live 3")]})
     di.cutover(tmp_path)
@@ -170,6 +173,27 @@ def test_the_import_frontier_is_disclosed_and_never_read_past(tmp_path, monkeypa
     status, complete = history(tmp_path)
     assert status == 200 and complete["window"] == {"complete": True, "truncated_by": []}
     assert [m["text"] for m in complete["messages"]] == ["archived 0", "archived 1", "live 2", "live 3"]
+
+
+@pytest.mark.parametrize("registry_lost", [False, True])
+def test_main_does_not_infer_room_partition_from_partial_import(tmp_path, registry_lost):
+    from tests._registry_fixture import establish_empty_registry
+
+    if registry_lost:
+        establish_empty_registry(tmp_path).unlink()  # the prior-existence witness survives
+    seed(tmp_path, archives={"chat_20260901T000000.jsonl": [
+        {"ts": ts(0), "chat_id": 777, "direction": "in", "text": "other room", "source": "web"}]},
+        live={"chat": [{"ts": ts(1), "chat_id": 1, "direction": "in", "text": "already imported Main"}]})
+    di.cutover(tmp_path)
+    status, page = history(tmp_path, n_human="1")
+    assert status == 503
+    assert page["reason_code"] == ("project_registry_unavailable" if registry_lost else "migrating")
+    assert page["messages"] == []
+
+    assert di.run_dialogue_import(tmp_path)["state"] == "done"
+    status, page = history(tmp_path, n_human="1")
+    assert status == 503 and page["reason_code"] == "project_registry_unavailable"
+    assert page["messages"] == []
 
 
 def test_an_older_cursor_minted_before_the_import_reads_on_after_it(tmp_path):

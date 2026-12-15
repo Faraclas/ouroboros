@@ -270,6 +270,23 @@ def prepare_terminal_send_event(
     )
 
 
+def record_awaiting_reply(drive_root: Any, task: Dict[str, Any], usage: Dict[str, Any]) -> None:
+    """Persist a room-level awaiting_reply obligation before final answer delivery."""
+    if usage.get("awaiting_reply") is not True or task.get("chat_id") is None:
+        return
+    try:
+        from ouroboros import obligations
+        from ouroboros.utils import utc_now_iso
+        obligations.add(drive_root, "awaiting_reply", str(task["chat_id"]), {
+            "task_id": str(task.get("id") or ""),
+            "chat_id": int(task["chat_id"]),
+            "at": utc_now_iso(),
+            "project_id": str(task.get("project_id") or ""),
+        })
+    except Exception:
+        log.warning("Failed to record awaiting_reply obligation for chat %s", task.get("chat_id"), exc_info=True)
+
+
 def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | None = None,
                            title: str | None = "") -> Dict[str, Any]:
     """Carry current custody and origin facts without minting empty custody envelopes."""

@@ -11,7 +11,7 @@ import pathlib
 def root_present_fields(root, task_id, task, stored, *, settled=False):
     """Enrich the roster using the task document it has already read."""
     from ouroboros.project_admission import project_hold_fact
-    from ouroboros.projects_registry import get_project, project_binding_for_task
+    from ouroboros.projects_registry import RegistryUnavailableError, get_project, project_binding_for_task
 
     from ouroboros.store import StoreError
 
@@ -23,7 +23,7 @@ def root_present_fields(root, task_id, task, stored, *, settled=False):
                 fields.update(project_id=binding["project_id"], chat_id=binding.get("project_chat_id"))
             project = get_project(root, fields.get("project_id") or task.get("project_id") or "") or {}
             fields["project_name"] = str(project.get("name") or "")
-        except StoreError as exc:
+        except (StoreError, RegistryUnavailableError) as exc:
             fields["unavailable"] = {"project": type(exc).__name__}
     if settled:
         fields["recorded_status"] = stored["status"]

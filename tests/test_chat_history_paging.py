@@ -236,8 +236,8 @@ def test_required_source_failure_retries_the_same_page(tmp_path, monkeypatch):
 def test_membership_drift_and_foreign_room_cursor_are_explicit(tmp_path):
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
-    write(tmp_path / "logs" / "chat.jsonl", [row(index) for index in range(200)])
     project = create_project(tmp_path, "new-room", name="Room")
+    write(tmp_path / "logs" / "chat.jsonl", [row(index) for index in range(200)])
     first = request(tmp_path)[1]
     status, foreign = request(tmp_path, chat_id=str(project["chat_id"]), cursor=first["next_cursor"])
     assert status == 409 and foreign["reason_code"] == "history_view_changed"

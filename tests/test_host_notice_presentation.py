@@ -391,7 +391,6 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
 
     from ouroboros import fallback_cooldown, loop
     from ouroboros.agent import OuroborosAgent
-    from ouroboros.dialogue_import import export_for_older_body
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.tools.registry import ToolRegistry
     from supervisor import events_chat_delivery, message_bus
@@ -472,9 +471,9 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
         events_chat_delivery._handle_send_message(frame, delivery)
     assert [(row["task_incident"], row["toast_once"]) for row in live] == [
         ("model_lane_switch", f"task-1:model_lane_switch:1:{name}") for name in ("alt/a", "alt/b", "alt/c")]
-    export_for_older_body(room)
     response = asyncio.run(make_chat_history_endpoint(room)(SimpleNamespace(query_params={"limit": "10"})))
     replay = [row for row in json.loads(response.body)["messages"] if row.get("is_progress")]
+    assert [row.get("task_incident") for row in replay] == ["model_lane_switch"] * 3
     assert secret not in json.dumps([live, replay])
 
     shown = tmp_path / "rows.json"
@@ -533,10 +532,33 @@ def test_the_gateway_contract_names_the_pointer_in_both_mirrors():
     from typing import get_type_hints
 
     from ouroboros.gateway.contracts import ChatOutbound
+    from ouroboros.gateway.history_contracts import ChatHistoryMessage
 
     assert "late_evidence" in get_type_hints(ChatOutbound, include_extras=True)
     text = (pathlib.Path(__file__).resolve().parents[1] / "web" / "modules" / "api_types.js").read_text(encoding="utf-8")
     assert "@property {Object=} late_evidence" in text
+    assert "task_incident" in get_type_hints(ChatHistoryMessage, include_extras=True)
+    client_types = (pathlib.Path(__file__).resolve().parents[1] / "web" / "modules" / "client_contract_types.js").read_text(encoding="utf-8")
+    assert "@property {string=} task_incident" in client_types
+
+
+def test_history_replays_task_incident_only_on_progress_rows_that_carry_it(tmp_path):
+    """Progress rows stored with task_incident replay that typed field; ordinary progress rows omit it."""
+    from ouroboros import dialogue_store
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    dialogue_store.append(tmp_path, "progress", {
+        "ts": "2026-12-15T00:00:01+00:00", "chat_id": 1, "task_id": "t-inc", "role": "assistant",
+        "text": "💬 ⚡ Fallback: primary → alt/a.", "task_incident": "model_lane_switch",
+    })
+    dialogue_store.append(tmp_path, "progress", {
+        "ts": "2026-12-15T00:00:02+00:00", "chat_id": 1, "task_id": "t-inc", "role": "assistant",
+        "text": "💬 Ordinary progress note.",
+    })
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    rows = {row["text"]: row for row in json.loads(response.body)["messages"] if row.get("is_progress")}
+    assert rows["💬 ⚡ Fallback: primary → alt/a."]["task_incident"] == "model_lane_switch"
+    assert "task_incident" not in rows["💬 Ordinary progress note."]
 
 
 @pytest.mark.serial

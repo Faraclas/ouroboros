@@ -12,9 +12,9 @@ from typing import Any, Dict, List, Optional
 from ouroboros.gateway.attachment_contracts import ChatAttachmentView
 
 try:
-    from typing import Literal, Required, TypedDict
+    from typing import Literal, NotRequired, Required, TypedDict
 except ImportError:  # pragma: no cover - Python 3.10 compatibility.
-    from typing_extensions import Literal, Required, TypedDict
+    from typing_extensions import Literal, NotRequired, Required, TypedDict
 
 
 class ChatHistoryPosition(TypedDict):
@@ -196,6 +196,7 @@ class ChatHistoryMessage(TypedDict, total=False):
     episode_id: str
     phase: str
     elapsed_sec: Any
+    task_incident: str
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
     cancel_origin: Dict[str, Any]
     continuation_offer: Dict[str, Any]  # ContinuationOffer of an interrupted root
@@ -254,8 +255,9 @@ class ChatHistoryAnchor(TypedDict, total=False):
 class ChatHistoryResponse(TypedDict, total=False):
     """``GET /api/chat/history``: conversation rows oldest first; replay evidence may follow them
     regardless of timestamp and recur across pages. An error answer (400 history_cursor_invalid or
-    history_around_invalid, 409 history_view_changed or history_delta_reset, 503 history_source_unavailable
-    or migrating) keeps this shape with no rows, ``has_more`` true and the cursor that was sent as ``next_cursor``."""
+    history_around_invalid, 409 history_view_changed or history_delta_reset, 503 history_source_unavailable,
+    project_registry_unavailable or migrating) keeps this shape with no rows, ``has_more`` true and the
+    cursor that was sent as ``next_cursor``."""
 
     messages: Required[List[ChatHistoryMessage]]
     has_more: Required[bool]
@@ -270,8 +272,38 @@ class ChatHistoryResponse(TypedDict, total=False):
     reason_code: str
 
 
+class ChatArchiveMessage(TypedDict):
+    """Plain stored words with no executable or navigable references."""
+
+    text: str
+    ts: str
+    role: NotRequired[Literal["user", "assistant", "system"]]
+
+
+class ChatArchiveRoom(TypedDict):
+    """Read coordinates backed by historical evidence, not a Project record."""
+
+    room: str
+    chat_id: int
+    name: str
+
+
+class ChatArchiveResponse(TypedDict, total=False):
+    """``GET /api/chat/archive``: normal history can read again, or an incomplete evidence page."""
+
+    state: Required[Literal["available", "not_needed"]]
+    complete: Literal[False]
+    room: str
+    rooms: List[ChatArchiveRoom]
+    messages: List[ChatArchiveMessage]
+    has_more: bool
+    next_cursor: Optional[str]
+    limits: List[str]
+
+
 __all__ = [
     "ChatHistoryPosition", "PresenceContact", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryFacts",
     "ChatHistoryQuiz", "ChatHistoryCard", "ChatHistoryMessage",
     "ChatHistoryCoverage", "ChatHistoryWindow", "ChatHistoryAnchor", "ChatHistoryResponse",
+    "ChatArchiveMessage", "ChatArchiveRoom", "ChatArchiveResponse",
 ]

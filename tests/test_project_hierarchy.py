@@ -9,6 +9,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros import project_management as management, projects_registry as registry
+from tests._registry_fixture import write_legacy_registry
 
 
 def close(root, pid):
@@ -26,7 +27,7 @@ def test_legacy_read_and_create_repeat_never_migrate_or_reparent(tmp_path):
     path = registry._registry_path(tmp_path)
     data = json.loads(path.read_text())
     data['projects'][0].pop('parent_id')
-    path.write_text(json.dumps(data))
+    write_legacy_registry(tmp_path, data)
     before = path.read_bytes()
     assert management.project_detail(tmp_path, 'parent')['parent_id'] == ''
     assert registry.projects_summary(tmp_path)[0]['parent_id'] in {'', 'parent'}
@@ -168,7 +169,7 @@ def test_unrelated_writers_preserve_relationship_and_unknown_neighbours(tmp_path
     for row in data['projects']:
         row['future_metadata'] = {'retained': row['id']}
     data['projects'][1].pop('cognition')
-    path.write_text(json.dumps(data))
+    write_legacy_registry(tmp_path, data)
     ensure_project_cognition(tmp_path)
     registry.update_project(tmp_path, 'child', name='Renamed', pinned=True,
                             provenance='attached', clone_url='historical', trusted_at='then')
@@ -178,10 +179,10 @@ def test_unrelated_writers_preserve_relationship_and_unknown_neighbours(tmp_path
     resource = management.add_project_resource(tmp_path, 'child', '/missing/context')['resources'][0]
     management.detach_project_resource(tmp_path, 'child', resource['id'])
     (tmp_path / 'projects' / 'recovered').mkdir(parents=True)
-    assert registry.reconcile_projects(tmp_path) == 1
+    assert registry.reconcile_projects(tmp_path) == 0
     assert rows(tmp_path)['child']['parent_id'] == 'parent'
     assert rows(tmp_path)['sibling']['parent_id'] == 'parent'
-    assert rows(tmp_path)['recovered']['parent_id'] == ''
+    assert 'recovered' not in rows(tmp_path)
     for pid in ('parent', 'child', 'sibling'):
         assert rows(tmp_path)[pid]['future_metadata'] == {'retained': pid}
 

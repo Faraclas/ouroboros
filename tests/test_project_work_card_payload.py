@@ -178,7 +178,9 @@ def test_project_work_name_survives_real_outbox_bus_live_and_history(tmp_path, m
 ])
 def test_legacy_work_name_uses_cached_structured_result_and_preserves_recorded_name(tmp_path, activity_queue, monkeypatch, fields, expected):
     from ouroboros import task_status
+    from ouroboros.projects_registry import create_project
 
+    create_project(tmp_path, "project", name="Project")
     write_task_result(tmp_path, "root", "completed", **fields)
     rows = [
         {"ts": f"2026-10-08T10:00:0{index}Z", "direction": "system", "chat_id": 1,

@@ -677,9 +677,11 @@ def build(root: Any, k: int) -> Dict[str, Any]:
     facts["import"] = step("import", lambda: prepare_startup_state(root)["status"])
     facts.update(step("settled", lambda: _settled(root, k)))
     facts["custody_runs"] = step("custody", lambda: _custody(root, k))
+    # Projects are created first, as an install creates them: their registry exists before any
+    # history a later boot could hold, so first creation is never blocked by unconfirmed history.
+    facts.update(step("projects", lambda: _projects(root, k)))
     facts["segments"] = step("segments", lambda: _segments(root, k))
     facts.update(step("rooms", lambda: _rooms(root)))
-    facts.update(step("projects", lambda: _projects(root, k)))
     facts.update(step("current", lambda: _current(root, k)))
     step("main_rows", lambda: _main_rows(root))
     facts.update(step("delegated", lambda: _delegated(root, k)))

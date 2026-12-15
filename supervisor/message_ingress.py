@@ -345,7 +345,20 @@ def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: boo
         return None
     from ouroboros.notice_receipts import record as record_notice_receipt
     record_notice_receipt(root, record)  # idempotent: a duplicate also repairs a receipt its first write lost
+    if direction == "in" and fields.get("source") != "presence":
+        _clear_awaiting_reply(root, chat_id)
     return receipt.row
+
+
+def _clear_awaiting_reply(root: Path, chat_id: int) -> None:
+    from ouroboros import obligations, store
+    if not (root / store.STORE_REL).exists():
+        return
+    try:
+        if str(chat_id) in obligations.members(root, "awaiting_reply"):
+            obligations.remove(root, "awaiting_reply", str(chat_id))
+    except Exception:
+        log.warning("Could not clear awaiting_reply for chat %s", chat_id, exc_info=True)
 
 
 def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dict[str, Any]] = None,
@@ -361,6 +374,7 @@ def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dic
     if not receipt.duplicate:
         from ouroboros.notice_receipts import record as record_notice_receipt
         record_notice_receipt(root, record)
+        _clear_awaiting_reply(root, chat_id)
     return receipt
 
 

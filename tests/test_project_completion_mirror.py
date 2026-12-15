@@ -158,6 +158,9 @@ def test_the_answer_survives_live_frame_durable_row_and_history_replay(monkeypat
 
 
 def test_a_row_without_the_key_replays_without_it(monkeypatch, tmp_path):
+    from ouroboros.projects_registry import create_project
+
+    create_project(tmp_path, "launch", name="Launch")
     logs = tmp_path / "logs"
     logs.mkdir(parents=True)
     (logs / "chat.jsonl").write_text(json.dumps({

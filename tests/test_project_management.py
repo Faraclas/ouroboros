@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import project_management as management
 from ouroboros import projects_registry as registry
+from tests._registry_fixture import write_legacy_registry
 
 
 def close(root, pid):
@@ -54,7 +55,7 @@ def test_reopen_preserves_identity_data_and_fences_old_frozen_work(tmp_path, leg
     if legacy:
         data = json.loads(registry._registry_path(root).read_text())
         data['projects'][0].pop('routing_incarnation')
-        registry._registry_path(root).write_text(json.dumps(data))
+        write_legacy_registry(root, data)
     basis = registry.project_admission_view(root, 'alpha', frozen=True)
     memory = root / 'projects' / 'alpha'
     memory.mkdir(parents=True)

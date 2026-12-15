@@ -20,6 +20,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ouroboros import chat_uploads
 from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.config import DATA_DIR
+from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
 from ouroboros.utils import json_dumps, utc_now_iso
 
@@ -166,13 +167,60 @@ async def _send_one(ws: WebSocket, data: str, msg_type: str, stats: _ConnStats |
         stats.sent_kind = "heartbeat" if msg_type == "heartbeat" else "other"
 
 
+_ROOM_FRAMES = frozenset({
+    "chat", "typing", "log", "message_annotation", "photo", "video", "document", "links",
+    "quiz", "quiz_state", "card", "card_state",
+})
+
+
+def _classify_room_frame(msg: dict, chat_id: int, unaddressed_task_log: bool) -> dict | None:
+    """BLOCKING (registry/state reads): run off the loop. Withhold unless the room is decided."""
+    from ouroboros.projects_registry import main_lane_chat, project_thread_partition
+
+    partition = project_thread_partition(DATA_DIR)
+    if partition is None:
+        # A non-Main id could belong to a reserved Project, including one the
+        # browser has never learned. Only the host's positive owner binding proves
+        # otherwise (the same attribution execution routing uses); anything else
+        # is withheld rather than sent to the shared socket as Main.
+        return msg if not unaddressed_task_log and main_lane_chat(chat_id) else None
+    return {**msg, "project_thread": True} if chat_id in partition else msg
+
+
+async def _partition_frame(msg: dict) -> dict | None:
+    # Mirror the browser log router: an explicit inner id wins; outer zero with
+    # no inner id is the older Main envelope. Leave control/heartbeat alone.
+    if msg.get("type") not in _ROOM_FRAMES:
+        return msg
+    data = msg.get("data") if msg.get("type") == "log" else None
+    inner = data if isinstance(data, dict) else {}
+    raw_id = inner.get("chat_id", msg.get("chat_id"))
+    # Addressless task logs would otherwise use the legacy Main alias. They
+    # do not provide the Main evidence an explicitly addressed log carries.
+    unaddressed_task_log = "chat_id" not in inner and bool(inner.get("task_id")) and raw_id in (None, 0, "0")
+    if raw_id is None:
+        raw_id = WEB_UI_CHAT_ID
+    try:
+        chat_id = int(raw_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not unaddressed_task_log and (chat_id <= 0 or chat_id == WEB_UI_CHAT_ID):
+        return msg
+    return await asyncio.to_thread(_classify_room_frame, msg, chat_id, unaddressed_task_log)
+
+
 async def broadcast_ws(msg: dict) -> None:
     """Send a message to all connected WebSocket clients."""
-    data = json_dumps(msg, ensure_ascii=False, default=str)
     msg_type = str(msg.get("type", "unknown"))
     with _ws_lock:
         pairs = [(ws, _ws_stats.get(id(ws))) for ws in _ws_clients]
         total_clients = len(pairs)
+    if not pairs:
+        return
+    msg = await _partition_frame(msg)
+    if msg is None:
+        return
+    data = json_dumps(msg, ensure_ascii=False, default=str)
     dead = []
     # WS4: send to all clients CONCURRENTLY — one slow / half-open client no longer
     # head-of-lines the broadcast (and the heartbeat) to every other client.

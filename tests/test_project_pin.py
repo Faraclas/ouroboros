@@ -14,6 +14,7 @@ from ouroboros.gateway.contracts import ProjectEntry
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros import projects_registry as registry
+from tests._registry_fixture import write_legacy_registry
 from tests.test_gateway_parity import _js_typedef_fields, _js_typedef_properties
 
 WEB_MODULES = pathlib.Path(__file__).resolve().parents[1] / "web" / "modules"
@@ -93,7 +94,7 @@ def test_pins_do_not_exhaust_recent_slice_or_disappear_at_cap(pin_client):
                         for i in range(55)]
     data["projects"] += [{**template, "id": f"recent-{i}", "chat_id": 20000 + i,
                           "last_active_at": f"2026-10-01T00:{i:02}:00Z"} for i in range(55)]
-    path.write_text(json.dumps(data))
+    registry._save(root, data)
     listed = registry.projects_summary(root, include_pinned=True)
     assert len(listed) == 105
     assert all(row["pinned"] for row in listed[:55])
@@ -114,7 +115,7 @@ def test_legacy_and_concurrent_partial_updates_keep_neighbour_fields(pin_client)
     raw = json.loads(path.read_text())
     for row in raw["projects"]:
         row.pop("pinned")
-    path.write_text(json.dumps(raw))
+    write_legacy_registry(root, raw)
     before = path.read_bytes()
     assert not any(row["pinned"] for row in registry.projects_summary(root))
     assert path.read_bytes() == before  # legacy reads never migrate the file

@@ -7,7 +7,6 @@ occupancy never invalidates admission; each pass parses registry and bindings on
 """
 from __future__ import annotations
 
-import json
 from contextlib import contextmanager
 from typing import Any, Optional
 
@@ -61,27 +60,10 @@ def project_hold_fact(task: dict) -> dict:
 
 
 def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False) -> tuple[dict, bool]:
-    """Read one whole revision. Source failure is never an authoritative empty set."""
-    from ouroboros.projects_registry import _registry_path
+    """Read one verified revision. Source failure is never an authoritative empty set."""
+    from ouroboros import project_registry_recovery
 
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate registry member: {key}")
-            result[key] = value
-        return result
-
-    try:
-        with _registry_path(drive_root).open(encoding="utf-8") as source:
-            data = json.load(source, object_pairs_hook=unique_object)
-    except FileNotFoundError:
-        if allow_missing:
-            return {"projects": []}, False
-        raise
-    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-        raise ValueError("Project registry must contain a projects array")
-    return data, True
+    return project_registry_recovery.read_primary(drive_root, allow_missing=allow_missing)
 
 
 def _routing_row(raw: Any, *, identity_only: bool = False) -> dict:
@@ -108,20 +90,14 @@ def _strict_admission_snapshot(drive_root: Any, *, allow_missing: bool = False,
                                identity_only: bool = False, preserve_raw: bool = False) -> tuple[dict, bool]:
     """Lockless committed authority. Only absent legacy fields receive defaults.
 
-    ``allow_missing`` admits absence only while no commit witness exists: beside
-    it a missing registry is unavailable, so no strict reader or registry writer
-    mistakes that loss for zero rooms. A registry lost before its first witness
-    stamp landed (never committed, or a failed stamp not yet retried) still reads
-    as a first boot. ``identity_only`` checks every row's object, unique id and
-    chat reservation, leaving routing fields to the reader that selects a room
+    ``allow_missing`` admits absence only while ``could_be_first_registry`` holds
+    (no committed carrier, bindings, room shelves, or saved Project dialogue
+    history). ``identity_only`` checks every row's object, unique id and chat
+    reservation, leaving routing fields to the reader that selects a room
     (``_routing_row``): a malformed unrelated room never blocks a healthy one.
     Writers preserve raw neighbours and validate the selected row; the derived
     folder census needs every room's routing. Raw rows are never normalized.
     """
-    if allow_missing:
-        from ouroboros.projects_registry import _registry_witness_path
-
-        allow_missing = not _registry_witness_path(drive_root).exists()
     data, present = _registry_snapshot(drive_root, allow_missing=allow_missing)
     rows, seen, chats = [], set(), set()
     for raw in data["projects"]:

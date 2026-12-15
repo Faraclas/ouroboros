@@ -194,9 +194,13 @@ def runtime_environ() -> dict[str, str]:
 
 
 def _actor_project(scope: tuple[Path, Mapping]) -> str:
-    """Current room from lineage or admitted facts, never a working directory."""
+    """Current room from lineage or admitted facts, never a working directory.
+
+    Explicit bindings and ``project_id`` stay strict. During a registry outage only a
+    host-attested Main address (``main_lane_chat``) still resolves; anything else raises."""
     from ouroboros.project_admission import reserved_project_for_chat
-    from ouroboros.projects_registry import RoomResolver, get_reserved_project
+    from ouroboros.projects_registry import (RegistryUnavailableError, RoomResolver, get_reserved_project,
+                                             main_lane_chat)
 
     root, actor = scope
     if actor.get("presence"):
@@ -207,7 +211,14 @@ def _actor_project(scope: tuple[Path, Mapping]) -> str:
     project = get_reserved_project(root, actor.get("project_id"), strict=True)
     if project:
         return project["id"]
-    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if actor.get("chat_id") else ""
+    if not actor.get("chat_id"):
+        return ""
+    try:
+        return reserved_project_for_chat(root, actor["chat_id"]).get("id", "")
+    except RegistryUnavailableError:
+        if main_lane_chat(actor["chat_id"]):
+            return ""
+        raise
 
 
 def _with_cognition(snapshot: TaskSettingsSnapshot, cognition: Mapping) -> TaskSettingsSnapshot:

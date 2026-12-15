@@ -2,6 +2,7 @@ from unittest.mock import Mock
 from types import SimpleNamespace
 import json
 import pytest
+from tests._registry_fixture import write_legacy_registry
 from tests.test_project_attention import runtime, ordinary, lap, episode
 from ouroboros import project_attention as attention
 from ouroboros.project_admission import ProjectAdmissionError
@@ -18,7 +19,7 @@ def test_legacy_routing_defaults_keep_attention_available(runtime, monkeypatch):
         if row['id'] == project['id']:
             row.pop('routing_generation', None)
             row.pop('working_dir', None)
-    path.write_text(json.dumps(data), encoding='utf-8')
+    write_legacy_registry(root, data)
     seen = []
     class Actor:
         def handle_task(self, task):

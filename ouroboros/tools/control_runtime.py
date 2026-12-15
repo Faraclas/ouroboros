@@ -985,7 +985,8 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
 def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
                  answer_sha256: str | None = None, rationale: str = "",
                  acceptance_subject: dict | None = None, pending_review: str | None = None,
-                 silent: bool = False, swarm_comparison: str | None = None, summary: str = "") -> str:
+                 silent: bool = False, awaiting_reply: bool = False,
+                 swarm_comparison: str | None = None, summary: str = "") -> str:
     """Stage an author act; a self-started run (clock, place or project attention, a schedule-born root
     without a Presence binding) may choose silence and may leave one sentence for its human."""
     from ouroboros.consciousness_authority import is_self_started_wake
@@ -1004,6 +1005,15 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     if silent and action != "finish":
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="ERROR: COMPLETION_ARGUMENT: silent requires action=finish"))
+    if awaiting_reply and action != "finish":
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text="ERROR: COMPLETION_ARGUMENT: awaiting_reply requires action=finish"))
+    if awaiting_reply and silent:
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text="ERROR: COMPLETION_ARGUMENT: awaiting_reply cannot be combined with silent=true"))
+    if awaiting_reply and not resolve_ctx_lineage(ctx)["is_root_task"]:
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text="ERROR: COMPLETION_ARGUMENT: awaiting_reply is available only on root tasks"))
     if (summary or silent) and not self_started:
         hint = (
             " (pass the complete final response in answer; summary is only a short card/gist, not the answer)"
@@ -1021,6 +1031,7 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
         "action": action, "answer": answer, "answer_sha256": answer_sha256,
         "rationale": rationale, "acceptance_subject": acceptance_subject,
         "pending_review": pending_review, "wake_silent": bool(silent) or None, "wake_summary": summary or None,
+        "awaiting_reply": bool(awaiting_reply) or None,
         "swarm_comparison": swarm_comparison,
     }, allow_empty=allow_empty, had_summary=bool(summary))
 

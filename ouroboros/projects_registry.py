@@ -1,7 +1,7 @@
 """Project registry (data/state/projects.json): id/name/memory/positive chat id, optional folder.
 Only owners archive/delete, never age pruning; tombstones preserve history/data and prevent
-rediscovery. Store-marker recovery creates fresh incarnations, not lost folders/tombstones
-(PERSISTENCE); rooms share one identity (BIBLE P1)."""
+rediscovery. Recovery restores only a verified committed revision, never guessed marker
+metadata (PERSISTENCE); rooms share one identity (BIBLE P1)."""
 
 from __future__ import annotations
 
@@ -27,8 +27,7 @@ from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict, ut
 log = logging.getLogger(__name__)
 
 _REGISTRY_NAME = "projects.json"
-# Empty witness touched after each registry save: beside it, a missing registry
-# is lost authority, not a fresh install that never had a Project room.
+# A legacy empty witness proves prior use; current saves keep the exact revision here.
 _REGISTRY_WITNESS_NAME = "projects.json.committed"
 _BINDINGS_NAME = "project_task_bindings.json"
 # Additive schema: unstamped rows are version 0; reconstructed rows may lack
@@ -54,7 +53,9 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = 4.0) -> 
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target_path.with_name(target_path.name + ".lock")
-    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec)
+    # Boot recovery may follow a dead writer immediately, before an age-only
+    # lock would expire. The shared lock primitive verifies ownership on reclaim.
+    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec, owner_aware_stale=True)
     if fd is None:
         raise TimeoutError(f"projects_registry: could not lock {lock_path} in time")
     try:
@@ -76,15 +77,6 @@ def _registry_witness_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / _REGISTRY_WITNESS_NAME
 
 
-def _mark_registry_committed(drive_root: Any) -> None:
-    """Touch the witness after a commit; a failure only defers it to the next save/reconcile,
-    and a registry lost inside that window reads as never committed (disclosed gap)."""
-    try:
-        _registry_witness_path(drive_root).touch()
-    except OSError:
-        log.warning("Project registry commit witness was not written", exc_info=True)
-
-
 def _bindings_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / _BINDINGS_NAME
 
@@ -96,6 +88,7 @@ from ouroboros.project_admission import (  # noqa: E402, F401
     project_admission_basis, project_admission_guard, project_admission_view,
     project_scope_admission, task_project_membership, validate_project_admission,
 )
+from ouroboros.project_registry_recovery import RegistryUnavailableError  # noqa: E402, F401
 
 
 def _load(drive_root: Any, *, strict: bool = False,
@@ -128,12 +121,14 @@ def _validated_name(value: Any, fallback: str = "") -> str:
 
 
 def _save(drive_root: Any, data: Dict[str, Any]) -> None:
-    path = _registry_path(drive_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from ouroboros import project_registry_recovery
+
     # Stamp the current schema version on every write (idempotent; old files that
     # never had it are treated as version 0 by read_schema_version).
-    atomic_write_json(path, with_schema_version(dict(data), _REGISTRY_SCHEMA_VERSION))
-    _mark_registry_committed(drive_root)  # after the commit it attests
+    project_registry_recovery.save(
+        drive_root,
+        with_schema_version(dict(data), _REGISTRY_SCHEMA_VERSION),
+    )
 
 
 _NO_BINDINGS: Dict[str, Any] = {"bindings": {}}  # what a reader of an absent or unreadable store shares
@@ -712,13 +707,25 @@ class RoomResolver:
             root = str(root_task_id or "").strip() or own.get("root_task_id", "")
             chat = self._bound(root) if root and root not in chain else 0
             if not chat and own.get("chat_id"):
-                if self._projects is None:
-                    self._projects = (frozenset(reserved_project_chat_ids(self.root, strict=True)) if self.strict
-                                      else project_thread_chat_ids(self.root))
-                chat = own["chat_id"] if own["chat_id"] in self._projects else 0
+                chat = self._own_project_chat(own["chat_id"])
         if (chat or own) and None not in reads:  # an incomplete ancestry read is never memoized
             self.answers[tid] = chat
         return chat
+
+    def _own_project_chat(self, chat_id: int) -> int:
+        """CHAT_ID when it is a registered Project room, else 0.
+
+        A registry outage leaves only a host-attested Main address (``main_lane_chat``)
+        answerable; any other address stays unknown and the outage propagates."""
+        if self._projects is None:
+            try:
+                self._projects = (frozenset(reserved_project_chat_ids(self.root, strict=True)) if self.strict
+                                  else project_thread_chat_ids(self.root))
+            except RegistryUnavailableError:
+                if main_lane_chat(chat_id):
+                    return 0
+                raise
+        return chat_id if chat_id in self._projects else 0
 
     def warm(self, task_ids: Any) -> bool:
         """Read, ONE transaction per generation, the lineage the rule then walks one id at a time (a page
@@ -782,10 +789,10 @@ def list_projects(drive_root: Any, *, strict: bool = False) -> List[Dict[str, An
                   key=lambda project: project["last_active_at"], reverse=True)
 
 
-def list_sidebar_projects(drive_root: Any) -> List[Dict[str, Any]]:
+def list_sidebar_projects(drive_root: Any, *, strict: bool = False) -> List[Dict[str, Any]]:
     """Projects visible while active or while deletion is quiescing."""
     return [
-        project for project in list_reserved_projects(drive_root)
+        project for project in list_reserved_projects(drive_root, strict=strict)
         if project.get("lifecycle") in {PROJECT_ACTIVE, PROJECT_DELETING}
     ]
 
@@ -818,27 +825,65 @@ def reserved_project_chat_ids(drive_root: Any, *, strict: bool = False) -> set:
 _THREAD_LENS_CACHE: Dict[str, tuple] = {}
 
 
+def project_thread_partition(drive_root: Any) -> Optional[frozenset]:
+    """Strict partition of reserved Project chat IDs, or ``None`` when unavailable.
+
+    Returns a verified finite ``frozenset[int]`` ONLY when the registry is
+    genuinely fresh or passes full certified strict validation. Returns ``None``
+    when the registry is missing with evidence, corrupt, stale, unproven,
+    ambiguous, revoked, or blocked by a pending dialogue import. Cached strictly
+    against all authority carrier identities so state changes invalidate immediately.
+    """
+    from ouroboros import project_registry_recovery
+
+    key = str(_registry_path(drive_root))
+    stamp = project_registry_recovery.authority_carrier_stamp(drive_root)
+    cached = _THREAD_LENS_CACHE.get(key)
+    if stamp is not None and cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        ids = frozenset(reserved_project_chat_ids(drive_root, strict=True))
+    except Exception:
+        log.debug("project_thread_partition unavailable", exc_info=True)
+        return None
+    if stamp is not None:
+        _THREAD_LENS_CACHE[key] = (stamp, ids)
+    return ids
+
+
+def main_lane_chat(chat_id: int) -> bool:
+    """Host-attested absence of a Project room, answered without the registry.
+
+    Ids below the Project floor are Main, hidden or A2A. A transport id shares
+    the numeric range, so only the positively bound external owner slot (written
+    by that transport's own slash command) proves its chat is the owner's Main;
+    any other id at or above the floor still needs the strict registry read.
+    Reads the supervisor state file: blocking I/O for an id at or above the floor.
+    """
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
+
+    cid = int(chat_id or 0)
+    if not is_project_chat_id(cid):
+        return True
+    try:
+        from supervisor.state import control_value, load_state
+
+        known, bound = control_value(load_state(), "owner_external_chat_id")
+    except Exception:
+        return False  # an unreadable binding proves nothing
+    return known and type(bound) is int and bound == cid
+
+
 def project_thread_chat_ids(drive_root: Any) -> frozenset:
-    """Per-frame lens over :func:`reserved_project_chat_ids` for the live bus.
+    """Per-frame lens over :func:`project_thread_partition` for the live bus.
 
     The broadcast choke (``supervisor.message_bus``) stamps every outbound
     frame whose final ``chat_id`` is a reserved Project thread, so the browser
-    can keep a project it has not learned yet out of Main. One ``stat`` per
-    frame; the set is rebuilt only when the registry file changes.
+    can keep a project it has not learned yet out of Main. Returns an empty
+    frozenset when strict authority is unavailable (never serves stale/unproven rows).
     """
-    path = _registry_path(drive_root)
-    try:
-        st = path.stat()
-        stamp: Any = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = None
-    key = str(path)
-    cached = _THREAD_LENS_CACHE.get(key)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-    ids = frozenset(reserved_project_chat_ids(drive_root))
-    _THREAD_LENS_CACHE[key] = (stamp, ids)
-    return ids
+    partition = project_thread_partition(drive_root)
+    return partition if partition is not None else frozenset()
 
 
 def stamp_project_thread(drive_root: Any, payload: Dict[str, Any]) -> None:
@@ -1241,132 +1286,59 @@ def _read_store_marker(store_dir: pathlib.Path) -> Dict[str, Any]:
 
 
 def reconcile_projects(drive_root: Any) -> int:
-    """Register projects whose memory store exists but whose registry row is
-    missing (e.g. created before the registry shipped). Runs at boot AND on the
-    periodic supervisor reconcile tick. A workspace-derived ``proj_<hash>``
-    store registers only when a durable task binding OR the store's own
-    registry-authored ``.project.json`` marker proves a real room. NEVER
-    prunes — durable project dirs outlive any registry accident.
+    """Reconcile ``projects.json`` against its exact certified revision and
+    maintain ``.project.json`` provenance echoes on KNOWN rows.
+
+    Never synthesizes or imports rows from ``projects/`` shelves, markers, or
+    task bindings (eliminates deleted-room resurrection). Always returns ``0``.
     """
-    added = 0
     try:
+        from ouroboros import project_registry_recovery
+
+        with _file_write_lock(_registry_path(drive_root)):
+            outcome = project_registry_recovery.reconcile(drive_root, _locked=True)
+        if outcome.get("status") not in {"ok", "restored", "upgraded", "settled_staged"}:
+            return 0
         ensure_project_cognition(drive_root)
-        cognition = main_cognition()
-        if _registry_path(drive_root).is_file():
-            _mark_registry_committed(drive_root)  # a registry saved before its witness existed
         projects_root = pathlib.Path(drive_root) / "projects"
-        if projects_root.is_dir():
-            with _file_write_lock(_registry_path(drive_root)):
+        if not projects_root.is_dir():
+            return 0
+        with _file_write_lock(_registry_path(drive_root)):
+            data, present = project_registry_recovery.read_primary(drive_root, allow_missing=True)
+            if not present:
+                return 0
+            for raw in data["projects"]:
                 try:
-                    data = _load(drive_root, strict=True, project_id="")
-                except FileNotFoundError:
-                    # Reconstruction owns absence, unlike admission. Recovered
-                    # rooms receive NEW incarnations and never authorize old work.
-                    data = {"projects": []}
-                known = {p.get("id") for p in data["projects"]}
-                # Keep the store-side marker current for every ACTIVE owner-originated
-                # row whose store already exists. Maintained HERE — by the same organ
-                # that consumes it — so there is no second producer seam and no mkdir:
-                # a file-less room gets its marker on the first tick after its store
-                # materializes, and reconcile-originated rows are deliberately
-                # excluded so a pre-guard ghost row can never mint recovery evidence
-                # for itself.
-                for raw in data["projects"]:
+                    row = _routing_row(raw)
+                except ValueError:
+                    continue  # retain unknown routing; do not maintain its marker
+                store = projects_root / str(row.get("id") or "")
+                if row.get("lifecycle") == PROJECT_TOMBSTONED:
                     try:
-                        row = _routing_row(raw)
-                    except ValueError:
-                        continue  # retain unknown routing; do not maintain its marker
-                    store = projects_root / str(row.get("id") or "")
-                    if row.get("lifecycle") == PROJECT_TOMBSTONED:
-                        # Convergence for deletion: a marker whose unlink failed at
-                        # tombstone time (or predates this line) is retried every
-                        # tick, so a stale marker can never outlive its tombstone
-                        # into a later registry-loss recovery.
-                        try:
-                            (store / _PROJECT_MARKER_NAME).unlink(missing_ok=True)
-                        except OSError:
-                            log.warning("stale marker removal failed for %s", row.get("id"))
-                        continue
-                    if row.get("lifecycle") != PROJECT_ACTIVE or row.get("origin") == "reconcile":
-                        continue
-                    if not store.is_dir():
-                        continue
-                    marker = _read_store_marker(store)
-                    if any(marker.get(key) != row.get(key) for key in ("id", "name", "cognition")):
-                        try:
-                            atomic_write_json(store / _PROJECT_MARKER_NAME, {
-                                "id": row.get("id"),
-                                "name": row.get("name"),
-                                "origin": row.get("origin"),
-                                "created_at": row.get("created_at"),
-                                "cognition": row.get("cognition"),
-                            })
-                        except OSError:
-                            # One unwritable store must not abort the whole reconcile:
-                            # the marker retries next tick, registrations still run.
-                            log.warning("project marker write failed for %s", row.get("id"),
-                                        exc_info=True)
-                # A workspace-derived ``proj_<hash>`` store is minted by
-                # project_facts for ANY task carrying a workspace path; the
-                # directory alone is not evidence that the owner ever created a
-                # project room. A durable task binding proves it, and so does the
-                # marker above (written only for rows that once really existed).
-                # Read the bindings through the shared parse ONCE here — this
-                # function also runs on the 300s supervisor reconcile tick, not
-                # just at boot. An unreadable bindings file fail-closes to an
-                # empty set (every unbound proj_ dir is skipped this pass,
-                # idempotently retried on the next tick), and a malformed legacy
-                # row — including a non-string ``project_id``, whose str() form
-                # could otherwise sanitize into a valid-looking id — is skipped
-                # per row rather than coerced or aborting the whole reconcile.
-                bound = {
-                    sanitize_project_id(row["project_id"])
-                    for row in _load_bindings(drive_root)["bindings"].values()
-                    if isinstance(row, dict) and isinstance(row.get("project_id"), str)
-                }
-                for entry in sorted(projects_root.iterdir()):
-                    if not entry.is_dir() or entry.name.startswith("."):
-                        continue
-                    pid = sanitize_project_id(entry.name)
-                    if not pid or pid in known:
-                        continue
-                    # Named stores register as before. A legitimately created
-                    # proj_*-named project passed through create_project and is
-                    # already in ``known``, so it never reaches this guard.
-                    row_name, row_origin, row_created = pid, "reconcile", ""
-                    marker = _read_store_marker(entry)
-                    if pid.startswith("proj_") and pid not in bound:
-                        if marker.get("id") != pid:
-                            continue  # unbound, unmarked: a workspace facts store
-                        # Recovery with the room's REAL identity: the pre-guard
-                        # behavior resurrected it under the machine name; the
-                        # marker restores display name, origin and created_at.
-                        row_name = str(marker.get("name") or pid)[:80] or pid
-                        row_origin = str(marker.get("origin") or "reconcile") or "reconcile"
-                        row_created = str(marker.get("created_at") or "")
-                    data["projects"].append({
-                        "id": pid,
-                        "name": row_name,
-                        "chat_id": project_chat_id(pid),
-                        "working_dir": "",
-                        "cognition": project_cognition(marker, cognition),
-                        "origin": row_origin,
-                        "created_at": row_created or utc_now_iso(),
-                        "last_active_at": utc_now_iso(),
-                        "lifecycle": PROJECT_ACTIVE,
-                        "routing_generation": 0,
-                        "routing_incarnation": uuid.uuid4().hex,
-                        "visible_revision": 0,
-                        "delete_error": "",
-                    })
-                    known.add(pid)
-                    added += 1
-                if added:
-                    _save(drive_root, data)
-                    log.info("Project registry reconcile: %d store(s) registered", added)
+                        (store / _PROJECT_MARKER_NAME).unlink(missing_ok=True)
+                    except OSError:
+                        log.warning("stale marker removal failed for %s", row.get("id"))
+                    continue
+                if row.get("lifecycle") != PROJECT_ACTIVE or row.get("origin") == "reconcile":
+                    continue
+                if not store.is_dir():
+                    continue
+                marker = _read_store_marker(store)
+                if any(marker.get(key) != row.get(key) for key in ("id", "name", "cognition")):
+                    try:
+                        atomic_write_json(store / _PROJECT_MARKER_NAME, {
+                            "id": row.get("id"),
+                            "name": row.get("name"),
+                            "origin": row.get("origin"),
+                            "created_at": row.get("created_at"),
+                            "cognition": row.get("cognition"),
+                        })
+                    except OSError:
+                        log.warning("project marker write failed for %s", row.get("id"),
+                                    exc_info=True)
     except Exception:
         log.warning("Project registry reconcile failed", exc_info=True)
-    return added
+    return 0
 
 
 def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
@@ -1496,6 +1468,7 @@ __all__ = [
     "PROJECT_DELETING",
     "PROJECT_NAME_MAX",
     "PROJECT_TOMBSTONED",
+    "RegistryUnavailableError",
     "all_task_bindings",
     "begin_project_deletion",
     "bind_task_to_project",
@@ -1516,8 +1489,10 @@ __all__ = [
     "project_thread_note_for_task",
     "project_chat_for_task_tree",
     "RoomResolver",
+    "main_lane_chat",
     "project_id_for_origin",
     "project_task_bindings",
+    "project_thread_partition",
     "task_presentation_snapshot",
     "task_presentation_name",
     "reserved_project_chat_ids",

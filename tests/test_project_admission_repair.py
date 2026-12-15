@@ -9,6 +9,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._registry_fixture import write_legacy_registry
 from tests._store_shared import unreadable_result
 from tests.test_project_semantic_admission import room, task  # noqa: F401
 from tests.test_schedule_occurrence import q  # noqa: F401
@@ -209,7 +210,7 @@ def test_selected_writers_preserve_invalid_neighbor_without_laundering_it(room, 
     path = registry._registry_path(room.root)
     data = json.loads(path.read_text(encoding="utf-8"))
     data["projects"][0][field] = value
-    path.write_text(json.dumps(data), encoding="utf-8")
+    path = write_legacy_registry(room.root, data)
     before = path.read_bytes()
     with pytest.raises(ValueError):  # the malformed selected target always refuses
         registry.update_project(room.root, "target", name="rename")
@@ -254,7 +255,7 @@ def test_legacy_omitted_routing_fields_survive_writer_and_new_preparation(room, 
     for row in data["projects"]:
         for field in ("lifecycle", "routing_generation", "chat_id", "working_dir", "routing_incarnation", "created_at"):
             row.pop(field, None)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(room.root, data)
     registry.touch_project(room.root, "other")
     basis = registry.project_admission_view(room.root, "target")
     assert basis["project"]["lifecycle"] == "active" and basis["project"]["routing_generation"] == 0

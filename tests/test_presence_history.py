@@ -577,9 +577,12 @@ def test_a_time_ordered_page_costs_its_own_rows_newest_and_deep(tmp_path, monkey
     import math
 
     from ouroboros.gateway import history
+    from tests._registry_fixture import establish_empty_registry
+
     measured = {}
     for size in (2_000, 20_000):
         root = tmp_path / f"rows{size}" / "data"
+        establish_empty_registry(root)
         _bulk_room(root, size, shared=lambda _n: shared)
 
         def read(cursor=None, around=None):
@@ -960,9 +963,12 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
 
     from ouroboros.gateway import history
     from ouroboros.place_arrivals import _dialogue_indexes
+    from tests._registry_fixture import establish_empty_registry
+
     measured = {}
     for size in (2_000, 11_000):
         root = tmp_path / f"main{size}" / "data"
+        establish_empty_registry(root)
         main = [{"ts": f"2026-10-25T09:{n:02d}:00+00:00", "direction": "in", "chat_id": 1, "text": f"main {n}",
                  "client_message_id": f"owner-{n}"} for n in range(30)]
         elsewhere = [{"ts": "2026-10-25T08:00:00+00:00", "direction": "in", "text": "legacy without a room"},

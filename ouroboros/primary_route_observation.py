@@ -16,6 +16,47 @@ OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
 #: The primary's own last accepted call (``_last_round_cache_usage`` shape) and the ``binding`` it answered on.
 PRIMARY_CALL_KEY = "_primary_accepted_call"
+_ERROR_TEXT_MAX_CHARS = 600
+_FAILURE_MEANINGS = {
+    "provider_outcome_unknown": " That attempt's outcome and cost stay unknown.",
+    "transport_unavailable": " The complete request did not reach the provider; generation did not start.",
+}
+
+
+def _binding_label(binding, route_role: str) -> str:
+    from ouroboros.provider_models import provider_for_model
+
+    name, local, account = binding
+    if local:
+        return f"{name} (local) (role {route_role})"
+    provider = provider_for_model(name)  # the configured transport, never a payment basis
+    account_text = f"; account {account or 'Auto'}" if provider == "claudexor" else ""
+    return f"{name} (role {route_role}{account_text}) via {provider}"
+
+
+def _sanitize_error_text(raw: object, *, limit: int = _ERROR_TEXT_MAX_CHARS) -> str:
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    clean = sanitize_tool_result_for_log(str(raw or ""))
+    if len(clean) > limit:
+        suffix = f"… (shortened; {len(clean)} chars total)"
+        if len(clean) - limit > len(suffix):
+            clean = clean[:limit].rstrip() + suffix
+    return clean
+
+
+def _format_failure_summary(failed_model: str, failure: dict, *, limit: int = _ERROR_TEXT_MAX_CHARS) -> str:
+    failure = failure if isinstance(failure, dict) else {}
+    code, reset = str(failure.get("failure_code") or "an error"), str(failure.get("reset_at") or "")
+    detail = ", ".join(template.format(failure[key]) for key, template in (  # the recorded code may be a type name
+        ("status_code", "HTTP {}"), ("provider_code", "code {}"), ("resource_refusal", "resource refusal {}"))
+        if failure.get(key))
+    meaning = _FAILURE_MEANINGS.get(code, "")
+    error = (f" Recorded error text: {json.dumps(_sanitize_error_text(failure['error'], limit=limit), ensure_ascii=False)}."
+             if failure.get("error") else "")
+    return (f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} "
+            f"at {failure.get('ts') or 'an unrecorded time'}"
+            f"{f' (its engine dated a reset at {reset})' if reset else ''}.{meaning}{error}")
 
 
 def failure_facts(usage: dict) -> dict:
@@ -72,14 +113,6 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     overrides = waiter.overrides if waiter else None
     target = route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)
 
-    def label(binding, route_role: str) -> str:
-        name, local, account = binding
-        if local:
-            return f"{name} (local) (role {route_role})"
-        provider = provider_for_model(name)  # the configured transport, never a payment basis
-        account_text = f"; account {account or 'Auto'}" if provider == "claudexor" else ""
-        return f"{name} (role {route_role}{account_text}) via {provider}"
-
     usage = usage or {}
     call = accepted_call(usage, round_idx)
     reported = event_token_counts(call) if isinstance(call.get(REPORTED_TOKENS_KEY), dict) else {}
@@ -105,25 +138,61 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
         before = f"The primary's own last accepted call in this task {where}: {_call_money(prior)}" + current
     else:  # another binding's call, or one recorded without its binding, is no evidence about this one
         before = ("The one retained primary call does not establish an accepted call on its current binding" + current
-                  + (f" Its last accepted call was on the earlier binding {label(answered_on, primary['role'])} {where}"
+                  + (f" Its last accepted call was on the earlier binding {_binding_label(answered_on, primary['role'])} {where}"
                      if isinstance(answered_on, list) else f" Its last accepted call {where} has no recorded binding")
                   + f": {_call_money(prior)}.")
-    code, reset = str(failure.get("failure_code") or "an error"), str(failure.get("reset_at") or "")
-    detail = ", ".join(template.format(failure[key]) for key, template in (  # the recorded code may be a type name
-        ("status_code", "HTTP {}"), ("provider_code", "code {}"), ("resource_refusal", "resource refusal {}"))
-        if failure.get(key))
-    meaning = {"provider_outcome_unknown": " That attempt's outcome and cost stay unknown.",
-               "transport_unavailable": " The complete request did not reach the provider; generation did not start."}.get(code, "")
-    error = (f" Recorded error text: {json.dumps(str(failure['error']), ensure_ascii=False)}."
-             if failure.get("error") else "")
-    return (f"[ROUTE FACTS] This task's primary route is {label(target, primary['role'])}; "
-            f"{label(route_binding(model, use_local, role, overrides=overrides), role)} answered this round after "
-            f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} at {failure.get('ts') or 'an unrecorded time'}"
-            f"{f' (its engine dated a reset at {reset})' if reset else ''}.{meaning}{error} {answer} {before} "
+    return (f"[ROUTE FACTS] This task's primary route is {_binding_label(target, primary['role'])}; "
+            f"{_binding_label(route_binding(model, use_local, role, overrides=overrides), role)} answered this round after "
+            f"{_format_failure_summary(failed_model, failure)} {answer} {before} "
             "Facts, not an instruction: stay on this route, return with switch_model(primary=\"return\") (the next real "
             "request tests the primary; a refusal there moves on to configured routes again), or return and wait for it "
             "with switch_model(primary=\"wait\"). No timer returns this task; a primary-route observation, when shown, "
             "is non-generating metadata and never proves that the primary generates.")
+
+
+def fallback_notice_text(
+    tool_ctx,
+    *,
+    model: str,
+    use_local: bool,
+    role: str,
+    failed_model: str,
+    failure: dict,
+    waiter,
+    is_primary: bool = False,
+    earlier_failures=(),
+) -> str:
+    """Pre-send Round-1 fallback fact for a configured fallback candidate.
+
+    Tells the candidate model before it generates why the primary/preceding route
+    did not answer, using only recorded facts (never instructions). Uses the
+    ``[FALLBACK NOTICE]`` header so Round-2 ``[ROUTE FACTS]`` keeps its exact
+    post-answer usage/money/switch_model contract.
+    """
+    from ouroboros.route_choice import acting_binding as route_binding
+
+    overrides = waiter.overrides if waiter else None
+    candidate = _binding_label(route_binding(model, use_local, role, overrides=overrides), role)
+    primary = getattr(tool_ctx, "primary_route", None)
+    if isinstance(primary, dict) and primary.get("model"):
+        target = route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)
+        primary_part = f"This task's primary route is {_binding_label(target, primary['role'])}; "
+    else:
+        primary_part = ""
+    primary_tag = " (primary)" if is_primary else ""
+    prior = ""
+    if earlier_failures:
+        parts = [
+            _format_failure_summary(str(prior_model or ""), prior_failure if isinstance(prior_failure, dict) else {})
+            for prior_model, prior_failure in earlier_failures
+        ]
+        prior = " Earlier fallback candidate(s) also failed in this round: " + " ".join(parts)
+    return (
+        "[SYSTEM NOTICE]\n"
+        f"[FALLBACK NOTICE] {primary_part}{candidate}{primary_tag} is now answering this round after "
+        f"{_format_failure_summary(failed_model, failure)}{prior} "
+        "Facts, not an instruction: answer the request normally and be truthful if asked why the primary route did not answer."
+    )
 
 
 def _settled(facts: dict) -> dict:

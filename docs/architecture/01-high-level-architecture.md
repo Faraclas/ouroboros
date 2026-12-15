@@ -15,7 +15,7 @@ web/ — Web UI, a SPA of ES modules; chapter 3 owns the pages and the modules n
     i18n.js, settings_language.js, ui_i18n_types.js — interface language: a DOM overlay over rendered chrome from the translation memory, translated at the producer; chat prose, logs, code and owner names are never walked (§3 Settings)
     page_header.js, ui_interactions.js, scroll_fade.js — header/tab strip and the segmented-choice generator; dialog, menu and popup binders; scroll-edge fade (§3 Navigation)
     chat_decision.js, question_presentation.js, main_waiting.js, chat_render_batch.js, task_phase_chip.js, task_activity_types.js — chat helpers: decision cards, the Project-question form and its Main mirror, keyed timeline patches, status/motion and census schema (§3 Chat and Projects)
-    chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js — bounded pages, landing, replay, reading intent, batched reads, row sleep, child words vs notices (§3 Timeline ownership)
+    chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js, chat_fallback_notice.js, room_archive.js — bounded pages, landing, replay, reading intent, batched reads, row sleep, child words, fallback tray, read-only archive reader (§3)
     delegated_activity.js — executor activity with preview gaps (§3); verification_presentation.js — recorded failed-check rows, live and replayed (§6 Tool capability and execution)
     welcome_preference.js, host_notice_text.js — Main's empty state from the hidden `welcome` preference; known host sentences without the leading pictograph (DESIGN "Chat authorship and System rows")
     project_answer.js — Main's Project lifecycle rows and folded mirrored answers (§3 Main rows)
@@ -225,6 +225,8 @@ ouroboros/ — agent core and shared runtime (§6)
   project_facts.py — project_id resolution and per-project knowledge under `projects/<id>/knowledge`, isolated from `memory/knowledge`
   task_tree_ledger.py — append-only `data/task_trees/<root>/blackboard.jsonl`: ephemeral swarm coordination (`tree_note`/`tree_read`), mirrored into the project journal at root completion
   projects_registry.py, project_admission.py, project_management.py, project_closure.py — Registry/admission; hierarchy, catalog, content, reopen/resources; structured `closure_brief.md` generation on close & tombstoned backfill (§6)
+  project_registry_recovery.py, dialogue_history_evidence.py — exact local registry recovery under the registry lock; read-only evidence distinguishes first use from unknown Project history (§6 Project registry and lease)
+  room_archive.py, room_archive_evidence.py, ouroboros/gateway/chat_archive.py — read-only fallback for positively evidenced saved dialogue, not Project authority (§3 History reads and the SSE v2 transport)
   project_footprint.py, repository_risk.py — Origins, outputs, local Git risks (§6)
   project_cleanup.py, project_cleanup_context.py — Recorded cleanup, custody (§6)
   project_handoff.py — the Main transfer receipt owed through the terminal outbox after a durable bind (§3 Project handoff receipts)
@@ -692,7 +694,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── subagent_last_delegation.json ← dated helper observations, not dispatch authority
 │   │   ├── update_letter.json     ← update letter with `last_good`
 │   │   ├── projects.json          ← Project registry; tombstones are durable
-│   │   ├── projects.json.committed ← commit witness: with it a missing registry is unavailable, not empty
+│   │   ├── projects.json.committed ← local recovery evidence (legacy empty = existence only)
 │   │   ├── project_task_bindings.json ← root↔Project bindings with typed origin
 │   │   ├── ui_preferences.json    ← owner-local layout prefs and seen-revision ACKs
 │   │   ├── i18n/<tag>.json        ← translation memory per language, beside `<tag>.pending.json`

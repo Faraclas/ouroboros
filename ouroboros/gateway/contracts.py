@@ -23,7 +23,9 @@ from ouroboros.gateway.work_contracts import WorkStateFields
 from ouroboros.gateway.activity_contracts import (  # noqa: F401 -- public re-exports
     ActivityAssessment, ActivityEntry, ActivityTask, ActivityCoverage, ActivityPageResponse,
 )
-from ouroboros.gateway.history_contracts import ChatHistoryResponse, PresenceContact  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import (  # noqa: F401 -- public re-exports
+    ChatArchiveMessage, ChatArchiveResponse, ChatArchiveRoom, ChatHistoryResponse, PresenceContact,
+)
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView,
@@ -1562,6 +1564,9 @@ __all__ = [
     "ModelCatalogResponse", "OpenAICompatibleModelsResponse",
     "ProviderTestRequest", "ProviderTestResponse",
     "FileBrowserListResponse",
+    "ChatArchiveMessage",
+    "ChatArchiveResponse",
+    "ChatArchiveRoom",
     "ChatHistoryResponse",
     "AttachmentManifestEntry",
     "ChatAttachmentInbound",

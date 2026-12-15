@@ -515,7 +515,15 @@ def _span(span: Any) -> str:
 def _periods(store: ChronicleStore, root: Path, records: List[Dict[str, Any]]) -> Dict[str, memory_inventory.Period]:
     """Each listed part's or account's period as read from its members' rooms (``memory_inventory.record_period``)."""
     parts = [record for record in records if record.get("kind") in ("part", "account")]
-    units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)} if parts else {}
+    if not parts:
+        return {}
+    from ouroboros.projects_registry import RegistryUnavailableError
+
+    try:
+        raw_units = memory_inventory.legacy_units(store, root)
+    except RegistryUnavailableError:
+        raw_units = memory_inventory.legacy_units(store, root, registry_available=False)
+    units = {unit.record_id: unit for unit in raw_units}
     return {record["id"]: memory_inventory.record_period(store, record, units) for record in parts}
 
 
@@ -913,7 +921,12 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
         raise ValueError(f"memory node {node_id} not found")
     shown, document = _node_document(store, record, revision)
     from ouroboros.memory_sealing import terminal_links
-    links = terminal_links(root, shown)
+    from ouroboros.projects_registry import RegistryUnavailableError
+
+    try:
+        links = terminal_links(root, shown)
+    except RegistryUnavailableError:
+        links = []
     if links:
         document += "\n\nHost-linked terminal facts (outside page coverage):\n" + "\n".join(links)
     header = _record_header(shown, _periods(store, root, [shown]).get(shown["id"]))

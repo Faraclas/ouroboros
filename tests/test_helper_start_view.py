@@ -175,6 +175,27 @@ def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp
     assert "  Alpha began." in section(healthy_b, "## My story") and "not activated yet" not in healthy_c
 
 
+def test_a_child_keeps_its_assignment_when_the_chronicle_and_room_registry_are_unavailable(
+        tmp_path, monkeypatch, no_model_client):
+    from ouroboros import project_registry_recovery as recovery
+
+    env, memory, _rooms = world(tmp_path)
+    child = _schedule(_root(env, memory, "bound", 1, ASKED), "Count shelf one", expanded=True)
+    primary = recovery.primary_path(memory.drive_root)
+    primary.write_text("{")
+    recovery.committed_path(memory.drive_root).write_bytes(b"")
+    monkeypatch.setattr(ChronicleStore, "ensure_activated", lambda self: {
+        "kind": "import_pending", "reason": "legacy_memory_lock_busy"})
+
+    _a, b, changing, cap = _start(env, child)
+    assert "## My story — unavailable now (legacy_memory_lock_busy)" in b
+    assert "\n  Count the alpha inventory\n  and name what is missing" in section(changing, WORDS)
+    assert "## This room" not in changing and "## Live rooms" not in changing
+    assert "Alpha began." not in b + changing and "## Marks I keep in view" not in changing
+    assert cap["memory_view"]["store_status"]["state"] == "import_pending"
+    assert primary.read_text() == "{"
+
+
 # --- a forked child reads its story and its room page from the canonical root -------------------------
 
 def test_a_forked_child_reads_its_story_and_room_page_canonically_not_from_its_own_drive(tmp_path):

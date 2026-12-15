@@ -547,6 +547,28 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     for work in works:
         by_room.setdefault(str(work.get("room") or 0), []).append(work)
     extra_turns = _questions_by_room(current_questions or ())
+    try:
+        from ouroboros import obligations, store
+        root_path = pathlib.Path(drive_root)
+        if (root_path / store.STORE_REL).exists():
+            from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+            from ouroboros.projects_registry import RegistryUnavailableError, list_sidebar_projects
+            pending = obligations.members(drive_root, "awaiting_reply")
+            active_chats = {str(WEB_UI_CHAT_ID)}
+            if any(str(key) not in active_chats for key in pending):
+                try:
+                    # A saved question alone does not prove its room is still active.
+                    active_chats.update(str(p["chat_id"]) for p in list_sidebar_projects(drive_root, strict=True))
+                except RegistryUnavailableError:
+                    complete = False
+                    obs.gaps.append({"reason": "awaiting_reply_registry_unavailable"})
+            for chat_key, facts in pending.items():
+                task_id = str((facts or {}).get("task_id") or "")
+                if task_id and str(chat_key) in active_chats:
+                    extra_turns.setdefault(str(chat_key), []).append({"kind": "question", "task_id": task_id})
+    except Exception:
+        complete = False
+        obs.gaps.append({"reason": "awaiting_reply_unavailable"})
     all_chats = list(dict.fromkeys([*by_room.keys(), *extra_turns.keys()]))
     rooms = {chat: ws.roll_up_room(by_room.get(chat, []), complete=complete, extra_turn=extra_turns.get(chat, ()))
              for chat in all_chats}

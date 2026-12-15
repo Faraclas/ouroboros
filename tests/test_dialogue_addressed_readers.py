@@ -279,7 +279,9 @@ def test_quiz_last_inbound_only_needs_coverage_after_the_known_owner_row(tmp_pat
 def test_routing_recent_text_rows_report_only_missing_parts_of_the_window(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from ouroboros import server_routing_context as routing
+    from tests._registry_fixture import establish_empty_registry
 
+    establish_empty_registry(tmp_path)
     monkeypatch.setattr(routing, "addressable_roots", lambda *args: routing.RootSnapshot())
     monkeypatch.setattr(routing, "_recent_root_results", lambda *args: ([], {}))
     seed(tmp_path, archives={"chat_20261016T000000.jsonl": [owner("archive")]})
@@ -440,7 +442,9 @@ def test_memory_readers_disclose_pending_failed_and_invalid_import(tmp_path):
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.dialogue_evidence import read_room_source
     from ouroboros.memory import Memory
+    from tests._registry_fixture import establish_empty_registry
 
+    establish_empty_registry(tmp_path)
     seed(tmp_path, archives={"chat_20261016T000000.jsonl": [owner(chat_id=777), "{broken\n"]})
     ds.ensure(tmp_path)
     assert "history_importing" in Memory(tmp_path).chat_history()
@@ -453,6 +457,7 @@ def test_memory_readers_disclose_pending_failed_and_invalid_import(tmp_path):
     assert receipt["kind"] == "activation" and receipt["metadata"]["dialogue_gaps"]
     assert "completeness unknown" in Memory(tmp_path).chat_history()
     missing = tmp_path / "mismatch"
+    establish_empty_registry(missing)
     seed(missing, archives={"chat_20261016T000000.jsonl": [owner(chat_id=777)]})
     ds.ensure(missing)
     (missing / "archive/chat_20261016T000000.jsonl").write_text("changed\n")

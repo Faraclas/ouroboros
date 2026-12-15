@@ -315,6 +315,7 @@
  * @property {number} revision
  */
 
+
 /**
  * One `GET /api/chat/history` row (live frames call `text` `content`). A row may also carry the
  * task-progress and outcome fields of a live `chat` frame (`ChatOutbound`). Replay-evidence rows
@@ -395,6 +396,7 @@
  * @property {string=} episode_id
  * @property {string=} phase
  * @property {*=} elapsed_sec
+ * @property {string=} task_incident
  * @property {Object=} tool_evidence
  * @property {Object=} cancel_origin
  * @property {Object=} continuation_offer
@@ -472,6 +474,35 @@
  * @property {string=} row_address
  * @property {number=} chat_id
  * @property {string=} history_id
+ */
+
+/**
+ * Plain stored words with no executable or navigable references.
+ * @typedef {Object} ChatArchiveMessage
+ * @property {string} text
+ * @property {string} ts
+ * @property {('user'|'assistant'|'system')=} role
+ */
+
+/**
+ * Read coordinates backed by historical evidence, not a Project record.
+ * @typedef {Object} ChatArchiveRoom
+ * @property {string} room
+ * @property {number} chat_id
+ * @property {string} name
+ */
+
+/**
+ * `GET /api/chat/archive`: normal history can read again, or an incomplete evidence page.
+ * @typedef {Object} ChatArchiveResponse
+ * @property {('available'|'not_needed')} state
+ * @property {false=} complete
+ * @property {string=} room
+ * @property {ChatArchiveRoom[]=} rooms
+ * @property {ChatArchiveMessage[]=} messages
+ * @property {boolean=} has_more
+ * @property {?string=} next_cursor
+ * @property {string[]=} limits
  */
 
 /**

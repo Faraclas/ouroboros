@@ -1191,7 +1191,9 @@ def _capture_context_core(
     project_id = resolve_project_id(task)
     from ouroboros.memory_view import MAIN_ROOM
 
-    project_integrator = view_spec.role == "integrator" and view_spec.room_id != MAIN_ROOM
+    project_integrator = view_spec.role == "integrator" and (
+        view_spec.room_id != MAIN_ROOM if view_spec.room_id is not None else bool(project_id)
+    )
     head_parts = (build_knowledge_sections(
         context_env, project_id=project_id, compact_overview=is_child,
         compact_project_overview=project_integrator,

@@ -916,6 +916,9 @@ def emit_task_results(
     # lane. After a crash, boot replays the owed row without scanning
     # task_results; reversing these writes could strand a terminal result with
     # no delivery. Registration and deduplication share ouroboros/task_finalization.py.
+    if not _presence and not quiet and not failed_or_forced:
+        from ouroboros.task_finalization import record_awaiting_reply
+        record_awaiting_reply(custody_root, task, usage)
     if _root_outbox and not _presence and not quiet:
         # The answer-time debt rides beside the cause it never replaces (#1583); replay
         # overlays the row's current list (gateway.history terminal truth).

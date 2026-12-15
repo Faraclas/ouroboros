@@ -379,7 +379,10 @@ def test_main_dialogue_reaches_every_imported_archive_row(tmp_path):
     """The file tail stopped at two archives; the store answers the newest rows of the whole
     stream once the archive is imported (and says "still importing" before)."""
     from ouroboros.server_routing_context import _main_routing_manifest
+    from tests._registry_fixture import establish_empty_registry
+
     root = seed(tmp_path / 'data')
+    establish_empty_registry(root)
     (root / 'archive').mkdir()
     for index in [1, 2, 3]:
         (root / 'archive' / f'chat_20260101T00000{index}.jsonl').write_text(

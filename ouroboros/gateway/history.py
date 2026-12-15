@@ -38,6 +38,7 @@ from ouroboros.outcomes import normalize_outcome_axes
 from ouroboros.history_retention import retention_summary
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, ROUTING_RECEIPT_FIELDS, historical_terminal_projection
+from ouroboros.room_archive import PROJECT_REGISTRY_UNAVAILABLE, ProjectRegistryUnavailable, registry_reservations
 from ouroboros.store import StoreError, StoreMigrating
 from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, initiator_meta, subagent_message_meta
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
@@ -115,7 +116,7 @@ _PROGRESS_META_FIELDS = (
     # The frame's voice: a replayed host note must stay a host note, or a reload
     # would hand the card title back to the very line live rendering refused it.
     "narration",
-    "card_row", "card_row_id", "card_row_revision",
+    "card_row", "card_row_id", "card_row_revision", "task_incident",
     "checkpoint_kind", "episode_id", "phase", "elapsed_sec",
 )
 
@@ -152,14 +153,12 @@ def _project_history_context(
     once per request; no per-row registry reads, no extra event-loop thread hops.
     ``strict`` (an exact row's destination) raises unreadable authority as StoreError.
     """
-    from ouroboros.projects_registry import reserved_project_chat_ids, RoomResolver, all_task_bindings
+    from ouroboros.projects_registry import RoomResolver, all_task_bindings
 
-    try:
-        project_chat_ids, classified = reserved_project_chat_ids(data_dir, strict=True), True
-    except Exception:  # the rooms its readable rows name are still Projects; any other is unknown
-        if strict:
-            raise StoreError("Project registry unavailable") from None
-        project_chat_ids, classified = reserved_project_chat_ids(data_dir), False
+    ds.prepare_history_read(data_dir)
+    project_chat_ids = registry_reservations(data_dir)
+    if project_chat_ids is None:
+        raise ProjectRegistryUnavailable("Project registry unavailable")
     try:
         rooms = RoomResolver(data_dir, strict=strict)
     except ValueError:
@@ -180,7 +179,7 @@ def _project_history_context(
         annotations = latest_chat_annotations(data_dir)
     except Exception:
         annotations = {}
-    return project_chat_ids, source_refs, annotations, all_task_bindings(data_dir), rooms, classified
+    return project_chat_ids, source_refs, annotations, all_task_bindings(data_dir), rooms, True
 
 
 def _user_annotation(
@@ -1583,7 +1582,9 @@ def make_chat_history_endpoint(data_dir: pathlib.Path):
                                            cursor, around)
         except (HistoryCursorError, OSError, StoreError) as exc:
             reason = (exc.reason if isinstance(exc, HistoryCursorError) else
-                      "migrating" if isinstance(exc, StoreMigrating) else "history_source_unavailable")
+                      "migrating" if isinstance(exc, StoreMigrating) else
+                      PROJECT_REGISTRY_UNAVAILABLE if isinstance(exc, ProjectRegistryUnavailable) else
+                      "history_source_unavailable")
             return Response(content=json.dumps({"messages": [], "error": reason, "reason_code": reason,
                                                 "next_cursor": cursor, "has_more": True,
                                                 "window": {"complete": False, "truncated_by": [reason]}}),

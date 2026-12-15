@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._registry_fixture import write_legacy_registry
 from tests.test_schedule_occurrence import q, _row, _rows  # noqa: F401
 
 pytestmark = pytest.mark.serial
@@ -81,7 +82,7 @@ def test_registry_lock_occupancy_does_not_delay_nested_queue_admission(room, wri
     assert not thread.is_alive() and not caller.is_alive()
 
 
-@pytest.mark.parametrize("change", ["rebind", "aba", "delete", "missing", "reconstruct"])
+@pytest.mark.parametrize("change", ["rebind", "aba", "delete", "missing", "orphan_shelf"])
 def test_original_preparation_basis_rejects_semantic_changes(room, change):
     basis = registry.project_admission_view(room.root, "target")
     if change in {"rebind", "aba"}:
@@ -97,9 +98,9 @@ def test_original_preparation_basis_rejects_semantic_changes(room, change):
         data = json.loads(registry._registry_path(room.root).read_text(encoding="utf-8"))
         data["projects"] = [row for row in data["projects"] if row["id"] != "target"]
         registry._save(room.root, data)
-        if change == "reconstruct":
+        if change == "orphan_shelf":
             registry.reconcile_projects(room.root)
-            assert registry.get_reserved_project(room.root, "target")["routing_incarnation"] != basis["project"]["routing_incarnation"]
+            assert registry.get_reserved_project(room.root, "target") is None
     assert room.queue.reserve_task_admission("attempt", "ours", drive_root=room.root)["status"] == "reserved"
     refused = room.queue.enqueue_task(task(_admission_token="ours"), project_admission=basis)
     assert refused["_admission_blocked"] == ("project_routing_fence" if change == "delete" else "project_routing_fence_changed")
@@ -130,7 +131,7 @@ def test_raw_unavailable_authority_is_typed_and_never_normalized_active(room, mo
         else:
             first[{"lifecycle": "lifecycle", "generation": "routing_generation", "folder": "working_dir"}[corruption]] = {
                 "lifecycle": "banana", "generation": -1, "folder": {"bad": "path"}}[corruption]
-        path.write_text(json.dumps(data), encoding="utf-8")
+        write_legacy_registry(room.root, data)
     refused = room.queue.enqueue_task(task(), project_admission=basis)
     assert refused["_admission_blocked"] == "project_routing_fence_lookup_failed"
     assert refused["_project_lifecycle"] == "" and refused["_admission_detail"]
@@ -538,7 +539,7 @@ def corrupt_neighbor(root, **fields):
     row.update(fields)
     if "working_dir" not in fields:
         row.pop("working_dir", None)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(root, data)
     return row
 
 
@@ -584,7 +585,10 @@ def test_selected_writer_refuses_invalid_authority_without_changing_bytes(room, 
         data["projects"].append(dict(data["projects"][0]))
     elif corruption == "duplicate_chat":
         data["projects"][1]["chat_id"] = data["projects"][0]["chat_id"]
-    path.write_text("{torn" if corruption == "json" else json.dumps(data), encoding="utf-8")
+    if corruption == "json":
+        path.write_text("{torn", encoding="utf-8")
+    else:
+        write_legacy_registry(room.root, data)
     before = path.read_bytes()
     with pytest.raises(ValueError):
         registry.update_project(room.root, "target", name="Must not land")
@@ -651,7 +655,10 @@ def test_named_strict_readers_preserve_refusal_for_relevant_unknown_authority(ro
         rows["projects"][0]["routing_generation"] = "broken"
     elif corruption == "identity":
         rows["projects"][1]["chat_id"] = rows["projects"][0]["chat_id"]
-    path.write_text("{torn" if corruption == "json" else json.dumps(rows), encoding="utf-8")
+    if corruption == "json":
+        path.write_text("{torn", encoding="utf-8")
+    else:
+        write_legacy_registry(room.root, rows)
     before = path.read_bytes()
     for read in (lambda: registry.get_project(room.root, "target", strict=True),
                  lambda: registry.get_reserved_project(room.root, "target", strict=True),

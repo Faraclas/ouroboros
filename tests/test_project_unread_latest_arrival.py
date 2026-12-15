@@ -243,34 +243,63 @@ def test_main_names_nothing(room):
 
 
 def test_a_room_read_while_the_project_registry_is_unreadable_names_no_arrival_and_main_reads_on(room):
-    """Unclassified, the room is read through Main's lens: its arrival is unknown, never absent
-    (which the bottom would decide). Main is known without the registry and reads as before."""
+    """When the project registry is truncated, the room partition is unknown so ordinary
+    history views (both Project and Main) fail closed with 503 rather than guessing an
+    arrival; restoring the intact registry restores normal reads."""
     room.deliver("root answer", 5)
     registry = room.root / "state" / "projects.json"
     intact = registry.read_bytes()
     registry.write_bytes(intact[: len(intact) // 2])
+    endpoint = history.make_chat_history_endpoint(room.root)
     try:
-        assert room.read()["window"]["latest_message"] is None
-        main = asyncio.run(history.make_chat_history_endpoint(room.root)(SimpleNamespace(query_params={})))
-        assert main.status_code == 200 and "latest_message" not in json.loads(main.body)["window"]
+        room_resp = asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": str(room.chat_id)})))
+        main_resp = asyncio.run(endpoint(SimpleNamespace(query_params={})))
+        for resp in (room_resp, main_resp):
+            assert resp.status_code == 503
+            body = json.loads(resp.body)
+            assert body["reason_code"] == "project_registry_unavailable"
+            assert body["messages"] == []
+            assert "latest_message" not in body["window"]
     finally:
         registry.write_bytes(intact)
     assert room.read()["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": False}
+    main_ok = asyncio.run(endpoint(SimpleNamespace(query_params={})))
+    assert main_ok.status_code == 200 and "latest_message" not in json.loads(main_ok.body)["window"]
 
 
 def test_one_malformed_registry_row_leaves_only_the_room_it_may_hold_unknown(room):
-    """A row the strict read refuses cannot unclassify the rooms the readable rows name."""
+    """An unrelated neighbor with valid identity and a malformed routing field does not
+    unclassify healthy rooms; an id-less row leaves the partition unknown and fails closed
+    with 503 until the healthy complete registry is restored."""
+    from ouroboros import projects_registry
+    from tests._registry_fixture import write_legacy_registry
+
     room.deliver("root answer", 5)
     registry = room.root / "state" / "projects.json"
     data = json.loads(registry.read_text(encoding="utf-8"))
-    registry.write_text(json.dumps({**data, "projects": [*data["projects"], {"chat_id": room.chat_id + 1}]}),
-                        encoding="utf-8")
-    recent = room.read()
-    assert "root answer" in texts(recent)
-    assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": False}
-    other = asyncio.run(history.make_chat_history_endpoint(room.root)(
-        SimpleNamespace(query_params={"chat_id": str(room.chat_id + 1)})))
-    assert json.loads(other.body)["window"]["latest_message"] is None, "the malformed row's room is unknown"
+    endpoint = history.make_chat_history_endpoint(room.root)
+    try:
+        write_legacy_registry(
+            room.root,
+            {**data, "projects": [*data["projects"], {"id": "malformed-neighbor", "chat_id": room.chat_id + 1, "working_dir": []}]},
+        )
+        recent = room.read()
+        assert "root answer" in texts(recent)
+        assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": False}
+
+        write_legacy_registry(room.root, {**data, "projects": [*data["projects"], {"chat_id": room.chat_id + 1}]})
+        for query in ({"chat_id": str(room.chat_id)}, {"chat_id": str(room.chat_id + 1)}, {}):
+            resp = asyncio.run(endpoint(SimpleNamespace(query_params=query)))
+            assert resp.status_code == 503
+            body = json.loads(resp.body)
+            assert body["reason_code"] == "project_registry_unavailable"
+            assert "latest_message" not in body["window"]
+    finally:
+        write_legacy_registry(room.root, data)
+        projects_registry.reconcile_projects(room.root)
+    restored = room.read()
+    assert "root answer" in texts(restored)
+    assert restored["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": False}
 
 
 @pytest.fixture

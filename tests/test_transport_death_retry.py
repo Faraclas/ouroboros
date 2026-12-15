@@ -984,7 +984,8 @@ def test_rejected_stream_settles_and_walks_the_fallback_chain_without_a_wait_epi
     ledger and the real round gate: the usage frame settles the primary attempt
     (``reserved, dispatched, settled``), the classifier files it as ``provider_error``
     with no same-model repeat, the configured cross-model fallback is dialed and answers,
-    and neither a ``network_wait`` episode nor a ``[SYSTEM NOTICE]`` continuation exists."""
+    and neither a ``network_wait`` episode nor a retry / unknown-outcome ``[SYSTEM NOTICE]`` continuation
+    exists (only the fallback route's own ``[FALLBACK NOTICE]`` fact is in the adopted transcript)."""
     from ouroboros import fallback_cooldown
     from ouroboros.llm_stream import RejectedProviderStream
 
@@ -1054,8 +1055,14 @@ def test_rejected_stream_settles_and_walks_the_fallback_chain_without_a_wait_epi
     assert _events(tmp_path, "network_wait") == []
     assert "transport_recovery" not in usage and "_pending_transport_outcome" not in usage
     assert TRANSPORT_DEATHS_KEY not in usage and usage.get("reason_code") is None
+    # The adopted fallback transcript carries exactly the fallback fact (a pre-send, facts-only
+    # ``[FALLBACK NOTICE]``); no retry / unknown-outcome ``[Transport recovery]`` or other host
+    # continuation notice may exist, because this was a settled local verdict, not an unknown outcome.
     for transcript in (messages, kwargs["tools"]._ctx.messages):
-        assert not any("[SYSTEM NOTICE]" in str(m.get("content") or "") for m in transcript)
+        notices = [str(m.get("content") or "") for m in transcript if "[SYSTEM NOTICE]" in str(m.get("content") or "")]
+        assert len(notices) == 1 and notices[0].startswith("[SYSTEM NOTICE]\n[FALLBACK NOTICE] ")
+        assert "Transport recovery" not in notices[0] and "outcome and cost stay unknown" not in notices[0]
+        assert "test-model failed with provider_error" in notices[0]  # the fallback fact names the recorded class
     # The host's own verdict on the stream is no provider sentence: the class alone is named.
     assert "⚡ Fallback: test-model → other/model. Trying the next model after a provider error." in notes
 

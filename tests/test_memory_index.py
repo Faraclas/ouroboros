@@ -81,6 +81,7 @@ def test_indexes_global_and_project_knowledge_excluding_index_full(tmp_path):
         encoding="utf-8",
     )
 
+    _write_projects_registry(tmp_path, [{"id": "alpha", "lifecycle": "active"}])
     p_dir = tmp_path / "projects" / "alpha" / "knowledge"
     p_dir.mkdir(parents=True)
     (p_dir / "index-full.md").write_text("# Proj Index\nindex_only_sentinel_token\n", encoding="utf-8")
@@ -279,6 +280,7 @@ def test_journal_entries_sharing_one_address_never_crowd_out_the_brief(tmp_path)
 
 
 def test_closure_brief_indexing_and_memory_read_direct_access(tmp_path):
+    _write_projects_registry(tmp_path, [{"id": "habitat-memory", "lifecycle": "tombstoned"}])
     pdir = tmp_path / "projects" / "habitat-memory"
     pdir.mkdir(parents=True)
     brief_text = (
@@ -385,6 +387,7 @@ def test_composite_ranking_prefers_active_and_closure_over_folded_and_archived_a
         encoding="utf-8",
     )
 
+    _write_projects_registry(tmp_path, [{"id": "closed-p", "lifecycle": "tombstoned"}])
     pdir = tmp_path / "projects" / "closed-p"
     pdir.mkdir(parents=True)
     (pdir / "closure_brief.md").write_text(
