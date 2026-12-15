@@ -291,8 +291,13 @@ def _live_tail(root: pathlib.Path, stream: str, rotated: Optional[pathlib.Path])
 def _inherit_revisions(root: pathlib.Path, conn: Any) -> Dict[int, int]:
     """Each project room's ``revision`` continues from the registry's ``visible_revision`` (never
     below it): the unread counter a client's read marker compares against keeps its meaning."""
+    from ouroboros.project_registry_recovery import primary_path
     from ouroboros.projects_registry import list_reserved_projects
 
+    # Only an existing registry has revisions to inherit. Never request a
+    # dialogue-backed first-use proof from inside the dialogue cutover.
+    if not primary_path(root).exists():
+        return {}
     try:
         projects = list_reserved_projects(root)
     except Exception:

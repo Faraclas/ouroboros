@@ -75,6 +75,7 @@ warning | web/ui.css | :is(.ui-status, .settings-inline-status, .wizard-runtime-
 warning | web/style.css | .chat-composer-chip[data-tone="warn"] .chat-chip-dot | background
 warning | web/style.css | .chat-delegated-final | color
 warning | web/style.css | .chat-delegated-problem | color
+warning | web/style.css | .chat-live-fallback-notice | color
 warning | web/style.css | .chat-live-line.warn .chat-live-line-title | color
 warning | web/style.css | .chat-quiz-storage-note | color
 warning | web/style.css | .document-reader-notice | background, border-bottom, color

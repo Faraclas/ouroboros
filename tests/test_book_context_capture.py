@@ -9,6 +9,7 @@ import pytest
 from ouroboros import context
 from ouroboros.context_fit import MinimumViewUnfit, build_context_fit_plan
 from ouroboros.memory import Memory
+from tests._dialogue import import_all
 
 
 def _capture(tmp_path, task=None, *, system_prompt="I am Ouroboros."):
@@ -32,6 +33,9 @@ def _capture(tmp_path, task=None, *, system_prompt="I am Ouroboros."):
     (drive / "logs").mkdir(exist_ok=True)
     (drive / "logs" / "chat.jsonl").write_text(json.dumps({"direction": "in", "chat_id": 1,
                                                           "text": "Unselected raw parent conversation."}) + "\n")
+    # Book captures here exercise healthy, already prepared dialogue, not cutover
+    # timing. No registry is seeded: first use still needs real absence proof.
+    import_all(drive)
     env = SimpleNamespace(repo_dir=repo, drive_root=drive, repo_path=lambda p: repo / p,
                           drive_path=lambda p: drive / p)
     task = {"id": "book-test", "type": "task", "text": "Read my body", **(task or {})}
@@ -73,6 +77,118 @@ def test_main_max_and_nano_use_the_same_captured_book_bytes(tmp_path):
     (env.repo_dir / "docs/architecture/runtime.md").write_text("changed source")
     assert json.dumps(plan.messages_for("max"), sort_keys=True) == before
     assert _text(plan, "nano") == nano
+
+
+def test_registry_loss_withholds_room_rows_without_breaking_context(tmp_path):
+    from ouroboros import chat_chain, dialogue_store, memory_reader, project_registry_recovery, projects_registry
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_view import snapshot_from_json, working_sources_line
+    from ouroboros.tools.chronicle import _read_node, host_stamp, page_covers
+
+    drive = tmp_path / "data"
+    (drive / "memory").mkdir(parents=True, exist_ok=True)
+    (drive / "memory" / "dialogue_summary.md").write_text("My whole earlier biography.", encoding="utf-8")
+    project = projects_registry.create_project(drive, "before-loss", name="Before loss")
+    project_chat = project["chat_id"]
+    dialogue_store.append(drive, "chat", {
+        "direction": "in", "chat_id": 1, "source": "web", "text": "Sealed Main dialogue.",
+    })
+    dialogue_store.append(drive, "chat", {
+        "direction": "in", "chat_id": project_chat, "source": "web", "text": "Sealed Project dialogue.",
+    })
+    dialogue_store.append(drive, "chat", {
+        "direction": "in", "chat_id": project_chat, "source": "web", "text": "Only in the Project.",
+    })
+    addresses = {row.get("text"): addr for addr, row, _pos in chat_chain.iter_rows(drive)}
+    author = {"kind": "mind", "focus": {"role": "integrator"}, "task_id": "seed-task"}
+    store = ChronicleStore(drive)
+    assert store.ensure_activated()["kind"] == "activation"
+    main_read = page_covers(drive, "1", from_addr=addresses["Sealed Main dialogue."],
+                            to_addr=addresses["Sealed Main dialogue."])
+    proj_read = page_covers(drive, str(project_chat), from_addr=addresses["Sealed Project dialogue."],
+                            to_addr=addresses["Sealed Project dialogue."])
+    main_page = store.publish_page(
+        room_id="1", text="Authoritative Main sealed page.", covers=main_read["covers"], author=author,
+        host_stamp=host_stamp(drive, main_read["covers"]["task_ids"], rows=main_read["rows"]),
+    )
+    proj_page = store.publish_page(
+        room_id=str(project_chat), text="Authoritative Project sealed page.", covers=proj_read["covers"],
+        author=author, host_stamp=host_stamp(drive, proj_read["covers"]["task_ids"], rows=proj_read["rows"]),
+    )
+    assert main_page.ok and proj_page.ok, (main_page, proj_page)
+    main_page_id, proj_page_id = main_page.record["id"], proj_page.record["id"]
+    main_part = store.publish_part(
+        room_id="1", text="Authoritative Main sealed part.", member_ids=[main_page_id],
+        author=author, expected_sequence=store.room_head("1"),
+    )
+    assert main_part.ok, main_part
+    main_part_id = main_part.record["id"]
+    global_mark = store.mark(
+        {"kind": "record", "id": main_part_id}, "Authoritative global mark.",
+        author, room_id="1", scope="global",
+    )
+    proj_mark = store.mark(
+        {"kind": "record", "id": proj_page_id}, "Project room mark.",
+        author, room_id=str(project_chat), scope="room",
+    )
+    assert global_mark.ok and proj_mark.ok, (global_mark, proj_mark)
+
+    project_registry_recovery.primary_path(drive).write_text("{")
+    project_registry_recovery.committed_path(drive).write_bytes(b"")
+
+    env, core, task = _capture(tmp_path, {"type": "chat", "chat_id": 1})
+    snapshot = snapshot_from_json(core.memory_view_json)
+    assert snapshot.active and snapshot.store_status["state"] == "active"
+    assert snapshot.registry_unavailable
+    assert snapshot.store_status["room_placement"] == "project_registry_unavailable"
+    assert snapshot.spec.room_id is None and snapshot.room is None and not snapshot.live_rooms
+
+    neutral_label = f"Unknown room [chat_id={project_chat}]"
+    plan = _plan(env, core, task, "max")
+    assert "Parent's unselected current working note." in _text(plan, "max")
+    for mode in ("max", "low", "nano"):
+        rendered = _text(plan, mode)
+        assert "The complete constitution." in rendered and "My complete identity." in rendered
+        assert "docs/architecture/runtime.md" in rendered
+        assert "## My story" in rendered and "## My story — unavailable now" not in rendered
+        assert "My whole earlier biography." in rendered
+        assert "Authoritative Main sealed part." in rendered
+        assert "Authoritative Project sealed page." in rendered
+        assert "## Marks I keep in view" in rendered
+        assert "Authoritative global mark." in rendered
+        assert "Project room mark." in rendered
+        assert neutral_label in rendered
+        assert "Project Before loss" not in rendered
+        assert "Project placement cannot be confirmed" in rendered
+        assert "Only in the Project." not in rendered
+        assert "Unselected raw parent conversation." not in rendered
+        assert "## This room (" not in rendered and "## Live rooms" not in rendered
+        assert "## Other rooms (on demand)" not in rendered
+
+    # Immediate coupling: story reader, chronicle node reader (page + part) and working sources stay honest.
+    story_read = memory_reader.read_memory(drive, "catalog", {"area": "story"})
+    assert story_read["state"] == "active"
+    by_id = {entry["id"]: entry for entry in story_read["entries"]}
+    assert by_id[main_part_id]["label"] == "Main"
+    assert by_id[proj_page_id]["label"] == neutral_label
+    assert "Authoritative Main sealed page." in _read_node(drive, main_page_id, 0, 4000)
+    assert "Authoritative Main sealed part." in _read_node(drive, main_part_id, 0, 4000)
+    sources_text = working_sources_line(snapshot.spec, snapshot)
+    assert "the top level of your story" in sources_text and "all memory marks" in sources_text
+    assert "one line per other live room" not in sources_text and "other rooms' pages" in sources_text
+
+    # Known non-Main Project integrator stays scoped (no Main story or unproved room marks/dialogue).
+    _env_p, core_p, task_p = _capture(tmp_path, {"type": "chat", "chat_id": project_chat, "project_id": project["id"]})
+    snap_p = snapshot_from_json(core_p.memory_view_json)
+    assert snap_p.active and snap_p.registry_unavailable and snap_p.spec.room_id is None
+    assert not snap_p.spec.story and snap_p.spec.marks == "room_and_global"
+    rendered_p = _text(_plan(_env_p, core_p, task_p, "max"), "max")
+    assert "Authoritative global mark." in rendered_p
+    assert "Project placement cannot be confirmed" in rendered_p
+    assert "Authoritative Main sealed part." not in rendered_p
+    assert "Project room mark." not in rendered_p
+    assert "Only in the Project." not in rendered_p
+    assert project_registry_recovery.primary_path(drive).read_text() == "{"
 
 
 def test_child_keeps_identity_and_book_orientation_but_not_biography_by_default(tmp_path):

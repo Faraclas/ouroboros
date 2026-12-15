@@ -100,7 +100,7 @@ def test_registry_create_idempotent_and_summary(tmp_path):
     assert get_project(tmp_path, "missing") is None
 
 
-def test_registry_reconcile_registers_existing_stores_never_prunes(tmp_path):
+def test_registry_reconcile_preserves_existing_stores_without_registering_them(tmp_path):
     from ouroboros.projects_registry import create_project, list_projects, reconcile_projects
 
     create_project(tmp_path, "kept")
@@ -108,9 +108,10 @@ def test_registry_reconcile_registers_existing_stores_never_prunes(tmp_path):
 
     added = reconcile_projects(tmp_path)
 
-    assert added == 1
+    assert added == 0
     ids = {p["id"] for p in list_projects(tmp_path)}
-    assert ids == {"kept", "legacy-store"}
+    assert ids == {"kept"}
+    assert (tmp_path / 'projects' / 'legacy-store' / 'knowledge').is_dir()
     # Second run is a no-op (idempotent) and nothing is pruned.
     assert reconcile_projects(tmp_path) == 0
     assert {p["id"] for p in list_projects(tmp_path)} == ids
@@ -123,6 +124,17 @@ _TOMB_ID = "proj_deadtomb0001"
 def _store(drive_root, project_id):
     """Materialize the on-disk shape project_facts creates for a project store."""
     (drive_root / "projects" / project_id / "knowledge").mkdir(parents=True)
+
+
+def _empty_legacy_registry(drive_root):
+    """Seed a pre-certificate (legacy) valid primary with no rows.
+
+    Store/binding admission needs an existing authoritative snapshot; with no
+    primary at all, shelves and bindings are evidence of loss, never rows.
+    """
+    from ouroboros.utils import atomic_write_json
+
+    atomic_write_json(drive_root / "state" / "projects.json", {"projects": []})
 
 
 def _write_bindings(drive_root, rows):
@@ -164,6 +176,7 @@ def test_reconcile_skips_workspace_derived_store_without_a_binding(tmp_path):
     project room: with no durable binding it must never become a sidebar row."""
     from ouroboros.projects_registry import list_projects, reconcile_projects
 
+    _empty_legacy_registry(tmp_path)
     _store(tmp_path, _GHOST_ID)
 
     assert reconcile_projects(tmp_path) == 0
@@ -173,33 +186,52 @@ def test_reconcile_skips_workspace_derived_store_without_a_binding(tmp_path):
     assert (tmp_path / "projects" / _GHOST_ID / "knowledge").is_dir()
 
 
-def test_reconcile_registers_workspace_derived_store_with_a_binding(tmp_path):
-    """A durable task binding is the proof of user ownership that admits the
-    store — the registry-row-lost recovery case."""
+def test_bindings_do_not_authorize_registration(tmp_path):
+    """A binding proves history, not membership in an authoritative empty registry."""
     from ouroboros.projects_registry import list_projects, reconcile_projects
 
+    _empty_legacy_registry(tmp_path)
     _store(tmp_path, _GHOST_ID)
     _write_bindings(tmp_path, {"t-1": _binding(_GHOST_ID)})
 
-    assert reconcile_projects(tmp_path) == 1
-    assert {p["id"] for p in list_projects(tmp_path)} == {_GHOST_ID}
+    assert reconcile_projects(tmp_path) == 0
+    assert list_projects(tmp_path) == []
+    assert _read_bindings(tmp_path)["t-1"] == _binding(_GHOST_ID)
 
 
-def test_reconcile_still_registers_named_store_beside_a_skipped_ghost(tmp_path):
-    """The guard is prefix-scoped: an ordinary named store registers exactly as
-    before, even while an unbound proj_ store in the same scan is skipped."""
+def test_bound_and_named_stores_do_not_recreate_a_lost_registry(tmp_path):
+    """Under registry loss (no primary, no certified copy) shelves and bindings are
+    evidence the registry existed, never a source of rows: reconcile neither
+    reconstructs nor creates a primary, and leaves the evidence untouched."""
+    from ouroboros.projects_registry import _registry_path, list_projects, reconcile_projects
+
+    _store(tmp_path, _GHOST_ID)
+    _store(tmp_path, "legacy-store")
+    _write_bindings(tmp_path, {"t-1": _binding(_GHOST_ID)})
+
+    assert reconcile_projects(tmp_path) == 0
+    assert not _registry_path(tmp_path).exists()
+    from ouroboros.projects_registry import RegistryUnavailableError, list_reserved_projects
+    with pytest.raises(RegistryUnavailableError):
+        list_reserved_projects(tmp_path, strict=True)
+    assert _read_bindings(tmp_path)["t-1"] == _binding(_GHOST_ID)
+    assert (tmp_path / "projects" / "legacy-store" / "knowledge").is_dir()
+
+
+def test_neither_named_nor_hash_store_changes_the_authoritative_list(tmp_path):
     from ouroboros.projects_registry import list_projects, reconcile_projects
 
+    _empty_legacy_registry(tmp_path)
     _store(tmp_path, "legacy-store")
     _store(tmp_path, _GHOST_ID)
 
-    assert reconcile_projects(tmp_path) == 1
-    assert {p["id"] for p in list_projects(tmp_path)} == {"legacy-store"}
+    assert reconcile_projects(tmp_path) == 0
+    assert list_projects(tmp_path) == []
+    assert (tmp_path / 'projects' / 'legacy-store' / 'knowledge').is_dir()
 
 
 def test_reconcile_never_prunes_existing_rows_while_skipping_a_ghost(tmp_path):
-    """Function contract: reconcile only ever ADDS. A pass that skips a ghost
-    must leave every pre-existing row untouched."""
+    """A pass that skips an orphan shelf leaves every authorized row untouched."""
     from ouroboros.projects_registry import create_project, list_projects, reconcile_projects
 
     create_project(tmp_path, "kept", name="Kept Project")
@@ -212,10 +244,10 @@ def test_reconcile_never_prunes_existing_rows_while_skipping_a_ghost(tmp_path):
 
 
 def test_reconcile_survives_malformed_binding_rows(tmp_path):
-    """A malformed legacy binding row must fail closed for ITSELF only: the
-    reconcile completes, named stores still register, unbound ghosts stay out."""
+    """Malformed and valid historical bindings alike cannot add rooms."""
     from ouroboros.projects_registry import list_projects, reconcile_projects
 
+    _empty_legacy_registry(tmp_path)
     _store(tmp_path, "legacy-store")
     _store(tmp_path, _GHOST_ID)
     _store(tmp_path, "proj_00000000cafe")
@@ -230,17 +262,13 @@ def test_reconcile_survives_malformed_binding_rows(tmp_path):
         "t-ok": _binding(_GHOST_ID, task_id="t-ok"),
     })
 
-    # legacy-store (named) + the ONE ghost a valid row vouches for; the
-    # list-vouched ghost stays out.
-    assert reconcile_projects(tmp_path) == 2
-    assert {p["id"] for p in list_projects(tmp_path)} == {"legacy-store", _GHOST_ID}
+    assert reconcile_projects(tmp_path) == 0
+    assert list_projects(tmp_path) == []
+    assert _read_bindings(tmp_path)['t-ok']['project_id'] == _GHOST_ID
 
 
 def test_reconcile_leaves_a_tombstoned_workspace_store_tombstoned(tmp_path):
-    """Deletion PRESERVES bindings, so a tombstoned proj_ store still carries
-    the very binding this guard accepts as ownership proof — the guard alone
-    would re-admit it. The pre-existing `known` check runs FIRST and is what
-    keeps it dead: a tombstoned id is never resurrected as active."""
+    """Deletion preserves bindings, but neither binding nor shelf revokes a tombstone."""
     from ouroboros.projects_registry import (
         PROJECT_TOMBSTONED,
         begin_project_deletion,
@@ -266,15 +294,12 @@ def test_reconcile_leaves_a_tombstoned_workspace_store_tombstoned(tmp_path):
     assert reserved == {_TOMB_ID: PROJECT_TOMBSTONED}
 
 
-@pytest.mark.parametrize("witnessed", [False, True])
-def test_reconcile_recovers_a_marked_real_room_with_its_name(tmp_path, witnessed):
-    """The recovery case the binding gate alone cannot cover: a REAL room named in
-    Cyrillic hashes into the same proj_<hash> namespace as workspace stores (its id
-    carries no binding when the owner created it by name). Once a reconcile tick has
-    stamped the store's `.project.json`, losing the registry row is recoverable WITH
-    the room's display name — better than the pre-guard behavior, which resurrected
-    it under the machine name. Reconstruction creates a new execution incarnation;
-    neither a store marker nor the commit witness certifies the old assignment."""
+@pytest.mark.parametrize("source", ["healthy_without_row", "exact_copy", "missing_copy"])
+def test_reconcile_recovers_a_marked_real_room_with_its_name(tmp_path, source):
+    """A REAL room named in Cyrillic hashes into the proj_<hash> namespace with no
+    binding. A healthy primary without the row remains authoritative. A whole-registry loss restores the latest certified copy
+    exactly (same incarnation). With no certified copy the marker is evidence of
+    loss, never a source of rows: the registry stays unavailable."""
     from ouroboros import projects_registry as registry
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import (
@@ -289,22 +314,28 @@ def test_reconcile_recovers_a_marked_real_room_with_its_name(tmp_path, witnessed
     assert reconcile_projects(tmp_path) == 0
     assert (tmp_path / "projects" / pid / ".project.json").is_file()
 
-    # Registry catastrophe: the rows are lost wholesale.
     prior = registry.project_admission_view(tmp_path, pid, frozen=True)
-    (tmp_path / "state" / "projects.json").unlink()
-    if not witnessed:
-        _registry_witness_path(tmp_path).unlink()  # a loss before any witness stamp
-
-    assert reconcile_projects(tmp_path) == 1
+    if source == "healthy_without_row":
+        registry._save(tmp_path, {"projects": []})
+        assert reconcile_projects(tmp_path) == 0
+        assert list_projects(tmp_path) == []
+        return
+    else:
+        registry._registry_path(tmp_path).unlink()  # registry catastrophe
+        if source == "missing_copy":
+            _registry_witness_path(tmp_path).unlink()  # no certified copy survives
+        assert reconcile_projects(tmp_path) == 0
+        if source == "missing_copy":
+            assert not registry._registry_path(tmp_path).exists()
+            with pytest.raises(registry.RegistryUnavailableError):
+                registry.project_admission_view(tmp_path, pid)
+            return
     rows = list_projects(tmp_path)
     assert [p["id"] for p in rows] == [pid]
     assert rows[0]["name"] == "динозавры"
     assert rows[0]["origin"] == "owner"
     assert rows[0]["created_at"] == born, "recovery restores provenance, not a fresh mint"
-    assert rows[0]["routing_incarnation"] != prior["project"]["routing_incarnation"]
-    with pytest.raises(registry.ProjectAdmissionError, match="changed"):
-        with registry.project_admission_guard(tmp_path, prior):
-            pytest.fail("Reconstruction must not authorize the old prepared work")
+    assert rows[0]["routing_incarnation"] == prior["project"]["routing_incarnation"]
 
 
 def test_marker_maintenance_never_mkdirs_and_skips_reconcile_origin(tmp_path):
@@ -317,7 +348,7 @@ def test_marker_maintenance_never_mkdirs_and_skips_reconcile_origin(tmp_path):
     create_project(tmp_path, "fileless", name="File-less room")
     _store(tmp_path, "legacy-store")
 
-    assert reconcile_projects(tmp_path) == 1  # legacy-store, origin=reconcile
+    assert reconcile_projects(tmp_path) == 0  # shelves grant no authority
 
     assert not (tmp_path / "projects" / "fileless").exists()
     assert not (tmp_path / "projects" / "legacy-store" / ".project.json").exists()
@@ -352,6 +383,7 @@ def test_deleted_room_stays_dead_even_after_registry_file_loss(tmp_path):
         complete_project_deletion,
         create_project,
         list_projects,
+        list_reserved_projects,
         reconcile_projects,
     )
 
@@ -366,8 +398,10 @@ def test_deleted_room_stays_dead_even_after_registry_file_loss(tmp_path):
     assert (tmp_path / "projects" / _TOMB_ID / "knowledge").is_dir()  # memory preserved
 
     (tmp_path / "state" / "projects.json").unlink()  # registry catastrophe
+    # The certified copy restores the SAME registry, tombstone included.
     assert reconcile_projects(tmp_path) == 0
     assert list_projects(tmp_path) == []
+    assert [p["lifecycle"] for p in list_reserved_projects(tmp_path)] == ["tombstoned"]
 
 
 def test_one_unwritable_store_does_not_abort_the_reconcile(tmp_path):
@@ -382,8 +416,8 @@ def test_one_unwritable_store_does_not_abort_the_reconcile(tmp_path):
     _store(tmp_path, "legacy-store")
     os.chmod(tmp_path / "projects" / "sealed", 0o555)
     try:
-        assert reconcile_projects(tmp_path) == 1  # legacy-store still registers
-        assert {p["id"] for p in list_projects(tmp_path)} == {"sealed", "legacy-store"}
+        assert reconcile_projects(tmp_path) == 0
+        assert {p["id"] for p in list_projects(tmp_path)} == {"sealed"}
     finally:
         os.chmod(tmp_path / "projects" / "sealed", 0o755)
 

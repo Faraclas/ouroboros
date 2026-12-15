@@ -184,7 +184,9 @@ def test_real_authority_loss_never_redirects_and_failed_terminal_write_retains(h
     if change == "delete":
         registry.begin_project_deletion(host.root, "target")
     else:
-        path.write_text('{"projects": []}', encoding="utf-8")
+        # A real committed removal, not an unverified replacement of the list.
+        with registry._file_write_lock(path):
+            registry._save(host.root, {"projects": []})
         if change == "incarnation":
             registry.create_project(host.root, "target", working_dir=str(tmp_path / "prepared"))
     sent = worker(host, monkeypatch)
@@ -245,7 +247,8 @@ def test_held_row_recovers_beside_a_room_with_malformed_routing(host, tmp_path, 
     path, original = restore_unreadable(host)
     data = json.loads(original)
     next(row for row in data["projects"] if row["id"] == "other")["routing_generation"] = "0"
-    path.write_text(json.dumps(data), encoding="utf-8")
+    from tests._registry_fixture import write_legacy_registry
+    write_legacy_registry(host.root, data)
     sent = worker(host, monkeypatch)
     resume_after_app_stop(host, "held")
     workers.assign_tasks()

@@ -264,17 +264,25 @@ def _parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
     return {}, raw_text
 
 
-def _load_projects_meta(root: pathlib.Path) -> Tuple[Dict[str, Dict[str, Any]], Optional[Tuple[int, int]]]:
+class ProjectIndexUnavailable(OSError):
+    """Project lifecycle labels cannot be verified; keep the existing index intact."""
+
+
+def _project_rows(root: pathlib.Path) -> list:
     from ouroboros import projects_registry  # D15->D17 is lazy-only
 
-    sig = _stat_sig(root / "state" / "projects.json")
     try:
-        rows = projects_registry.list_reserved_projects(root, strict=False)
-    except Exception:
-        return {}, sig
+        return projects_registry.list_reserved_projects(root, strict=True)
+    except (OSError, ValueError) as exc:
+        raise ProjectIndexUnavailable("Project registry unavailable; memory index was not refreshed") from exc
+
+
+def _load_projects_meta(root: pathlib.Path) -> Tuple[Dict[str, Dict[str, Any]], Optional[Tuple[int, int]]]:
+    sig = _stat_sig(root / "state" / "projects.json")
+    rows = _project_rows(root)
     return {
         str(row["id"]).strip(): {
-            "lifecycle": str(row.get("lifecycle") or projects_registry.PROJECT_ACTIVE),
+            "lifecycle": row["lifecycle"],
             "name": str(row.get("name") or str(row["id"]).strip()),
         }
         for row in rows if isinstance(row, dict) and str(row.get("id") or "").strip()
@@ -967,6 +975,9 @@ def search_readonly(drive_root: Any, query: str, *, scope: str = "", include_arc
     db_path = index_path(root)
     if not db_path.is_file():
         return None
+    # An old FTS projection cannot supply the authority a damaged registry lacks.
+    if norm_scope != "global":
+        _project_rows(root)
     fts_expr = _tokenize_fts_query(raw_query)
     if not fts_expr:
         return SearchResult(raw_query, norm_scope, bool(include_archived), limit, (), 0,

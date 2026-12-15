@@ -243,7 +243,9 @@ def test_task_detail_and_history_read_it_the_same_way_and_the_published_main_row
     from ouroboros.gateway.tasks import api_task_get
     from ouroboros.task_results import load_task_result, write_task_result
 
-    record = _record()
+    from ouroboros.projects_registry import create_project
+    project = create_project(tmp_path, "skills-page", name="Skills page")
+    record = {**_record(), "chat_id": project["chat_id"]}
     fields = {key: value for key, value in record.items() if key not in ("task_id", "status")}
     write_task_result(tmp_path, "legacy-review", "completed", **fields)
     stored_before = json.dumps(load_task_result(tmp_path, "legacy-review"), sort_keys=True)
@@ -262,12 +264,12 @@ def test_task_detail_and_history_read_it_the_same_way_and_the_published_main_row
     main_row = {"ts": "2026-09-20T00:43:23Z", "direction": "system", "chat_id": 1, "type": "project_completion_summary",
                 "task_id": "legacy-review", "project_id": "skills-page", "project_name": "Skills page",
                 "target_label": "Skills page", "status": "completed", "text": "Skills page · Failed\nOpen the Project for details."}
-    room_final = {"ts": "2026-09-20T00:41:01Z", "direction": "out", "chat_id": 7, "task_id": "legacy-review",
+    room_final = {"ts": "2026-09-20T00:41:01Z", "direction": "out", "chat_id": project["chat_id"], "task_id": "legacy-review",
                   "format": "markdown", "text": record["result"], "task_terminal_status": "completed"}
     (logs / "chat.jsonl").write_text("\n".join(json.dumps(row) for row in (room_final, main_row)) + "\n", encoding="utf-8")
     (logs / "progress.jsonl").write_text("", encoding="utf-8")
     endpoint = make_chat_history_endpoint(tmp_path)
-    room = json.loads(asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": "7"}))).body)["messages"]
+    room = json.loads(asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": str(project["chat_id"])}))).body)["messages"]
     final = next(row for row in room if row.get("task_id") == "legacy-review")
     assert final["outcome_phase"] == "warn"
     assert final["outcome_axes"]["objective"]["status"] == "best_effort"

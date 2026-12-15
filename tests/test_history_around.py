@@ -209,6 +209,9 @@ def test_the_page_after_a_task_reads_on_across_archives(tmp_path):
 def test_an_unfound_task_is_still_importing_never_absent_until_the_archive_is_in(tmp_path):
     """A task whose rows lie in an archive segment the import has not reached is not known absent:
     the read answers 503 migrating; once imported, the same read lands on it."""
+    from tests._registry_fixture import establish_empty_registry
+
+    establish_empty_registry(tmp_path)
     dialogue_test.seed(tmp_path, archives={"chat_20261013T110000.jsonl": [_said("t-x", 1)]},
                        live={"chat": [_said("t-c", 2)]})
     from ouroboros import dialogue_import

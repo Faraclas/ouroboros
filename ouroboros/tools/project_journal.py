@@ -107,6 +107,13 @@ def _authorized_project_id(ctx: ToolContext, explicit: Any) -> str:
     return _resolve_project_id(ctx, explicit, write=False)[0]
 
 
+def _prepare_project_shelf(path: pathlib.Path, project_id: str) -> None:
+    from ouroboros.project_registry_recovery import ensure_empty_registry_for_shelf
+
+    ensure_empty_registry_for_shelf(path.parents[2], project_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+
 def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "") -> str:
     pid, scope_error = _resolve_project_id(ctx, project_id, write=True)
     if scope_error:
@@ -128,7 +135,11 @@ def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "")
                 f"({len(body)}) — a journal entry is a milestone note; keep it short and "
                 "move long detail to workpad_write or knowledge_write.")
     path = project_journal_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from ouroboros.projects_registry import RegistryUnavailableError
+    try:
+        _prepare_project_shelf(path, pid)
+    except (OSError, RegistryUnavailableError) as exc:
+        return f"⚠️ TOOL_ERROR (journal_write): {exc}"
     row = {
         "ts": utc_now_iso(),
         "kind": kind_norm,
@@ -182,7 +193,7 @@ def append_journal_milestone(
         keep = _MAX_TEXT_CHARS - 80
         body = body[:keep] + f"… [+{len(body) - keep} chars; full text in this task's task_results]"
     path = project_journal_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_project_shelf(path, pid)
     append_jsonl(path, {
         "ts": utc_now_iso(),
         "kind": kind_norm,
@@ -509,11 +520,12 @@ def _workpad_write(ctx: ToolContext, content: str, project_id: str = "") -> str:
         return ("⚠️ TOOL_ARG_ERROR (workpad_write): workpad exceeds 256KB — keep it a "
                 "working page; move durable facts to knowledge_write and history to journal_write.")
     path = project_workpad_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from ouroboros.projects_registry import RegistryUnavailableError
     try:
+        _prepare_project_shelf(path, pid)
         # Replace, never truncate in place: a failed write leaves the previous page whole.
         write_text_atomic(path, body)
-    except OSError as exc:
+    except (OSError, RegistryUnavailableError) as exc:
         return f"⚠️ TOOL_ERROR (workpad_write): {exc}"
     return f"OK: workpad[{pid}] written ({len(body)} chars)."
 

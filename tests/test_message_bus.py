@@ -20,15 +20,6 @@ def test_configure_from_settings_without_legacy_field(monkeypatch):
     assert bridge.get_updates(offset=0, timeout=0) == []
 
 
-def _readable_by_the_chain_reader(root):
-    """Transition (unit Q1b migrates the history reader onto the dialogue store): the reader still
-    reads the chain files, so the rows the store holds are exported to them first -- the exact
-    bytes an older body reads. Drop this call when the reader reads the store."""
-    from ouroboros.dialogue_import import export_for_older_body
-
-    export_for_older_body(root)
-
-
 def test_ui_send_enqueues_structured_message_and_broadcasts(monkeypatch, tmp_path):
     bridge = _make_bridge(monkeypatch)
     broadcasts = []
@@ -84,7 +75,6 @@ def test_saved_web_ingress_replays_from_canonical_history(monkeypatch, tmp_path)
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "load_state", lambda: {})
     bridge.ui_send("queued text", sender_session_id="session-1", client_message_id="saved-1")
-    _readable_by_the_chain_reader(tmp_path)
     response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "10"})))
     rows = json.loads(response.body)["messages"]
     saved = next(row for row in rows if row.get("client_message_id") == "saved-1")
@@ -93,7 +83,6 @@ def test_saved_web_ingress_replays_from_canonical_history(monkeypatch, tmp_path)
     assert saved["sender_session_id"] == "session-1"
     # A legacy row lacking the typed proof must not acquire it by being readable.
     message_bus.log_chat("in", 1, 1, "legacy", source="web", client_message_id="legacy-1")
-    _readable_by_the_chain_reader(tmp_path)
     rows = json.loads(asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(
         query_params={"limit": "10"}))).body)["messages"]
     assert "ingress_accepted" not in next(row for row in rows if row.get("client_message_id") == "legacy-1")
@@ -213,6 +202,9 @@ def test_project_completion_summary_keeps_event_time_label_live_and_on_reload(
     )
     monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
 
+    from ouroboros.projects_registry import create_project
+
+    create_project(tmp_path, "Launch")  # the completion summary is Project history: the registry must exist
     message_bus.send_with_budget(
         1,
         "Launch 🚀 › Ship release · Completed",
@@ -234,7 +226,6 @@ def test_project_completion_summary_keeps_event_time_label_live_and_on_reload(
 
     from ouroboros.gateway.history import make_chat_history_endpoint
 
-    _readable_by_the_chain_reader(tmp_path)
     endpoint = make_chat_history_endpoint(tmp_path)
     response = asyncio.run(endpoint(SimpleNamespace(
         query_params={"chat_id": "1", "limit": "20"},
@@ -289,7 +280,6 @@ def test_terminal_incident_persists_and_replays_as_system_without_raw_salvage(
     assert durable["type"] == "terminal_incident"
     assert raw not in durable["text"]
 
-    _readable_by_the_chain_reader(tmp_path)
     response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(
         query_params={"chat_id": "1", "limit": "20"},
     )))

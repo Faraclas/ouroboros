@@ -457,6 +457,40 @@ def test_published_focus_survives_a_lost_event_and_stays_dated_through_an_owner_
     _queue_snapshot(tmp_path, [{"id": "root", "attempt": 2, "started_at": 1790416800.0,
                                 "task": {"id": "root", "title": "Migration", "project_id": "alpha", "_attempt": 2}}])
     assert "waiting" not in _roster_rows(tmp_path)["root"]
+
+
+def test_unavailable_project_registry_marks_live_works_incomplete_without_guessing_name(tmp_path):
+    """Registry unavailability surfaces as a typed project failure on the row, never crashing
+    roster assembly or fabricating an empty project name."""
+    from ouroboros.live_works import live_works_present
+    from ouroboros.peer_roster import independent_roots, render_roster_note
+    from ouroboros.projects_registry import create_project
+
+    create_project(tmp_path, "alpha", name="Alpha")
+    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha", started_at="2026-09-26T10:00:00+00:00")
+    write_queue_document(tmp_path / "state" / "direct_roots.json", {"ts": utc_now_iso(), "roots": [], "incomplete": False})
+    _queue_snapshot(tmp_path, [{"id": "root", "attempt": 1, "started_at": 1790416800.0,
+                                "task": {"id": "root", "title": "Migration", "project_id": "alpha", "_attempt": 1}}])
+
+    healthy = live_works_present(tmp_path)
+    assert healthy["incomplete"] is False
+    assert healthy["works"][0]["room"]["project_name"] == "Alpha"
+    assert "unavailable" not in healthy["works"][0]
+
+    (tmp_path / "state" / "projects.json").write_bytes(b"{truncated")
+    (tmp_path / "state" / "projects.json.committed").write_bytes(b"")
+
+    roster = independent_roots(tmp_path)
+    row = next(item for item in roster["roots"] if item["task_id"] == "root")
+    assert roster["incomplete"] is True
+    assert row["unavailable"] == {"project": "RegistryUnavailableError"}
+    assert "project_name" not in row
+    assert "project=RegistryUnavailableError (its project binding is unknown)" in render_roster_note(roster)
+
+    present = live_works_present(tmp_path)
+    assert present["incomplete"] is True
+    assert present["works"][0]["unavailable"] == {"project": "RegistryUnavailableError"}
+    assert present["works"][0]["room"]["project_name"] is None
     # Settled: no live focus and no live wait, whatever the lagging snapshot says.
     _queue_snapshot(tmp_path, [{"id": "root", "attempt": 1, "started_at": 1790416800.0,
                                 "task": {"id": "root", "title": "Migration", "project_id": "alpha", "_attempt": 1}}])

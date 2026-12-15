@@ -312,6 +312,7 @@ def _finalize_pending_review(
         pre_review_fingerprint=pre_value,
         post_review_fingerprint=post_value,
         fingerprint_status=fingerprint_status,
+        staged_tree_sha=str((pre_fingerprint.get("binding") or {}).get("tree_sha") or ""),
         triad_models=getattr(ctx, "_last_triad_models", []),
         scope_model=getattr(ctx, "_last_scope_model", ""),
         triad_raw_results=getattr(ctx, "_last_triad_raw_results", []),
@@ -361,6 +362,7 @@ def _finalize_blocked_review(
         pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""),
         post_review_fingerprint=post_fingerprint.get("fingerprint", ""),
         fingerprint_status="matched",
+        staged_tree_sha=str((pre_fingerprint.get("binding") or {}).get("tree_sha") or ""),
         triad_models=getattr(ctx, "_last_triad_models", []),
         scope_model=getattr(ctx, "_last_scope_model", ""),
         triad_raw_results=getattr(ctx, "_last_triad_raw_results", []),
@@ -399,34 +401,25 @@ def _stage_candidate_for_review(
 
     if not bool(getattr(ctx, "_review_resume_pending", False)):
         from ouroboros.commit_admission import auto_sync_release_metadata_if_needed
+        from ouroboros.tools import git_plumbing as _gp
 
+        merge_heads = _merge_heads(pathlib.Path(ctx.repo_dir))
+        try:
+            unmerged_paths = _gp.unmerged_paths_in(pathlib.Path(ctx.repo_dir), merge_heads)
+        except Exception as exc:
+            return git_failure("unmerged-index", exc, preserve_index=True)
+        reviewed_tree = str(getattr(getattr(ctx, "_author_commit_source", None), "staged_tree_sha", "") or "")
         if paths is not None:
             try:
                 safe_paths = [_git().safe_relpath(path) for path in paths if str(path).strip()]
-                required = set()
-                for parent in _merge_heads(pathlib.Path(ctx.repo_dir)):
-                    required.update(_git().run_cmd(
-                        ["git", "diff", "--no-renames", "--name-only", "-z", f"HEAD...{parent}"], cwd=ctx.repo_dir,
-                    ).split("\0"))
-                missing = required - {""} - set(safe_paths)
-                if missing:
-                    from ouroboros.mutation_attribution import _git_status_paths
-                    missing.intersection_update(_git_status_paths(pathlib.Path(ctx.repo_dir), pathspec=sorted(missing), include_ignored=True))
-                if missing:
-                    return [], None, {**_git()._review_cycle_infra_failure(
-                        ctx, commit_message, commit_start,
-                        "⚠️ GIT_PARTIAL_MERGE_BLOCKED: include all merged paths in paths before committing: " + ", ".join(sorted(missing)),
-                    ), "preserve_index": True}
+                if partial_msg := _gp.check_partial_merge_paths(pathlib.Path(ctx.repo_dir), merge_heads, unmerged_paths, safe_paths, reviewed_tree_sha=reviewed_tree):
+                    return [], None, {**_git()._review_cycle_infra_failure(ctx, commit_message, commit_start, partial_msg), "preserve_index": True}
             except Exception as exc:
-                return [], None, {**_git()._review_cycle_infra_failure(
-                    ctx, commit_message, commit_start, f"⚠️ PATH_ERROR: {_sanitize_git_error(str(exc))}",
-                ), "preserve_index": True}
+                return [], None, {**_git()._review_cycle_infra_failure(ctx, commit_message, commit_start, f"⚠️ PATH_ERROR: {_sanitize_git_error(str(exc))}"), "preserve_index": True}
             # Inspect the live index before staging: refuse unrelated staged entries without resetting them,
             # and keep staged deletions intact without asking Git to add absent paths.
             try:
-                staged_raw = _git().run_cmd(
-                    ["git", "diff", "--cached", "--no-renames", "--name-status", "-z"], cwd=ctx.repo_dir,
-                )
+                staged_raw = _git().run_cmd(["git", "diff", "--cached", "--no-renames", "--name-status", "-z"], cwd=ctx.repo_dir)
             except Exception as exc:
                 return git_failure("staged-index", exc, preserve_index=True)
             fields = staged_raw.split("\0")
@@ -442,24 +435,22 @@ def _stage_candidate_for_review(
                     f"outside selected paths ({', '.join(unrelated)}). Preserve or unstage those "
                     "entries before committing; commit_reviewed will not silently reset or commit them."
                 )
-                _git()._record_commit_attempt(
-                    ctx, commit_message, "blocked", block_reason="mutation_attribution",
-                    block_details=msg, duration_sec=time.time() - commit_start, phase="preflight",
-                )
+                _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason="mutation_attribution", block_details=msg, duration_sec=time.time() - commit_start, phase="preflight")
                 return [], None, {"status": "blocked", "block_reason": "mutation_attribution", "message": msg, "preserve_index": True}
+            if marker_err := _gp.check_unmerged_conflict_markers(ctx, commit_message, commit_start, unmerged_paths):
+                return [], None, marker_err
             synced = auto_sync_release_metadata_if_needed(ctx, pathlib.Path(ctx.repo_dir), pathlib.Path(ctx.drive_root), safe_paths)
             if synced:
                 safe_paths = paths = sorted(set(safe_paths) | {_git().safe_relpath(p) for p in synced if str(p).strip()})
             deleted = {p for st, p in staged_pairs if st == "D"}
-            add_cmd = ["git", "add"] + [path for path in safe_paths if path not in deleted
-                or (pathlib.Path(ctx.repo_dir) / path).exists() or (pathlib.Path(ctx.repo_dir) / path).is_symlink()]
         else:
+            if marker_err := _gp.check_unmerged_conflict_markers(ctx, commit_message, commit_start, unmerged_paths):
+                return [], None, marker_err
             auto_sync_release_metadata_if_needed(ctx, pathlib.Path(ctx.repo_dir), pathlib.Path(ctx.drive_root), None)
             _git()._ensure_gitignore(ctx.repo_dir)
-            add_cmd = ["git", "add", "-A"]
+            safe_paths, deleted = None, set()
         try:
-            if add_cmd != ["git", "add"]:
-                _git().run_cmd(add_cmd, cwd=ctx.repo_dir)
+            _gp.stage_selected_paths(pathlib.Path(ctx.repo_dir), merge_heads, safe_paths if paths is not None else None, deleted, reviewed_tree_sha=reviewed_tree)
         except Exception as exc:
             return git_failure("add", exc)
         if not paths and not _git()._authorized_managed_update_resolver(ctx):
@@ -552,6 +543,7 @@ def _reset_commit_review_state(ctx):
     ctx._commit_preflight = None
     ctx._commit_review_panel = None
     ctx._preflight_execution, ctx._review_since = None, ""
+    ctx._last_staged_marker_scan = None
     ctx._review_detached_operations = []  # what THIS call's author left (``review_pause.watch_left_review``)
 
 

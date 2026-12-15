@@ -225,8 +225,10 @@ def test_chat_annotations_are_compact_and_torn_tail_tolerant(tmp_path):
         "detail", "attachment_manifest",
     }
 
+    from ouroboros import dialogue_store
     from ouroboros.gateway.history import make_chat_history_endpoint
 
+    dialogue_store.ensure(tmp_path)
     endpoint = make_chat_history_endpoint(tmp_path)
     response = asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": "1"})))
     messages = json.loads(response.body.decode("utf-8"))["messages"]

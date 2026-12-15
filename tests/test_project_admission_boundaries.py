@@ -90,7 +90,7 @@ def test_explicit_promotion_still_refuses_identity_loss_during_optional_folder_w
             if change == "deletion":
                 registry.begin_project_deletion(host.root, "target")
             else:
-                registry._registry_path(host.root).write_text('{"projects": []}', encoding="utf-8")
+                registry._save(host.root, {"projects": []})
                 registry.create_project(host.root, "target")
         return update(*args, **kwargs)
 

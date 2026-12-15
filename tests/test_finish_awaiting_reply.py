@@ -205,3 +205,21 @@ def test_awaiting_reply_persists_surfaces_filters_closed_and_clears_on_owner_ing
 
     snap_after = wp.works_snapshot(tmp_path, [], {})
     assert "77" not in snap_after["rooms"]
+
+
+def test_missing_registry_does_not_revive_saved_project_questions(tmp_path):
+    from ouroboros import obligations, projects_registry as pr
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.store_import import ensure_current_store
+
+    ensure_current_store(tmp_path, with_children=False)
+    room = pr.create_project(tmp_path, 'orchard')
+    address = str(room['chat_id'])
+    for key in ('1', address):
+        obligations.add(tmp_path, 'awaiting_reply', key, {'task_id': 'question-' + key})
+    assert address in works_snapshot(tmp_path, [], {})['rooms']
+    (tmp_path / 'state' / 'projects.json').unlink()
+    snap = works_snapshot(tmp_path, [], {})
+    assert address not in snap['rooms'] and snap['rooms']['1']['amber']
+    assert {'reason': 'awaiting_reply_registry_unavailable'} in snap['works_gaps']
+    assert address in obligations.members(tmp_path, 'awaiting_reply')

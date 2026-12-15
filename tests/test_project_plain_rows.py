@@ -182,7 +182,9 @@ def test_history_normalizes_old_project_rows_on_read_without_rewriting_log(tmp_p
     Project lifecycle types are touched (assistant markdown and other system
     types replay verbatim)."""
     from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.projects_registry import create_project
 
+    create_project(tmp_path, "launch", name="Launch")
     logs = tmp_path / "logs"
     logs.mkdir(parents=True)
     old_project_text = "Launch › Ship · Completed\n## Short conclusion\n**bold** `code`"

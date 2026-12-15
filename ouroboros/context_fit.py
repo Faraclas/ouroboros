@@ -698,7 +698,7 @@ def measure_main_fit(
 
 
 def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Resolve the same effective settings and account identity on success or failure."""
+    """Resolve sizing evidence, not execution authority; a lost room pin is not a global pin."""
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.gateway.settings import _active_main_route
@@ -707,8 +707,14 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     settings, _changed, _keys = apply_runtime_provider_defaults(runtime_settings())
     from ouroboros.settings_integrity import live_room_primary
     from ouroboros.model_slots import task_model_binding
-    role, account = task_model_binding(task)
-    room = live_room_primary(task=task) if role == "main" else None
+    from ouroboros.projects_registry import RegistryUnavailableError
+
+    try:
+        role, account = task_model_binding(task)
+        room = live_room_primary(task=task) if role == "main" else None
+    except RegistryUnavailableError as exc:
+        log.debug("Context-fit room route unavailable (%s); capacity remains unknown", exc.kind)
+        return {"model": "", "provider": "", "registry_unavailable": True}, settings
     local_override = task.get("use_local_model", room["use_local"] if room and not task.get("model") else None)
     route = _active_main_route(
         settings, model_override=str(task.get("model") or (room or {}).get("model") or "").strip(),
@@ -774,6 +780,8 @@ def resolve_context_fit_route(
     from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     route, settings = _context_route(task)
+    if route.get("registry_unavailable"):
+        return route, _unbound_room_evidence()
     window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings))
     if route["room_primary"]:
         from ouroboros.composer_cognition import primary_from_settings
@@ -814,10 +822,16 @@ def resolve_context_fit_route(
     return route, with_role_window(evidence, window)
 
 
+def _unbound_room_evidence() -> Any:
+    return SimpleNamespace(route_fp="", status="project_registry_unavailable", stale=True, window_tokens=0)
+
+
 def _failed_route_evidence(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
     from ouroboros.capability_evidence import route_fingerprint
 
     route, _settings = _context_route(task)
+    if route.get("registry_unavailable"):
+        return route, _unbound_room_evidence()
     evidence = SimpleNamespace(
         route_fp=route_fingerprint(
             provider=route["provider"],

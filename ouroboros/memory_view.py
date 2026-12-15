@@ -103,9 +103,9 @@ def _period(span: Any, note: str = "") -> str:
     return (text + " (incomplete)" if span.get("incomplete") else text) + note
 
 
-def _labeler(root: pathlib.Path) -> Callable[..., str]:
+def _labeler(root: pathlib.Path, *, projects=None) -> Callable[..., str]:
     """``label(room, sample=None)``: one registry snapshot per capture (``RoomLabelResolver``)."""
-    resolver = RoomLabelResolver(root)
+    resolver = RoomLabelResolver(root, projects=projects)
 
     def label(room: Any, sample: Optional[Mapping[str, Any]] = None) -> str:
         if str(room) == LEGACY_ROOM_ID:
@@ -266,8 +266,27 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
         spec = dataclasses.replace(spec, room_id=str(spec.room_id))
     else:
         from ouroboros.memory_inventory import membership_facts
+        from ouroboros.projects_registry import RegistryUnavailableError, main_lane_chat
 
-        projects = membership_facts(drive_root).project_chat_ids
+        try:
+            projects = membership_facts(drive_root).project_chat_ids
+        except RegistryUnavailableError:
+            # Keep room_id unset so open dialogue stays withheld, while preserving Main's story/marks
+            # and keeping explicitly non-Main integrators on their scoped defaults.
+            raw_chat = getattr(ctx, "current_chat_id", None) if ctx is not None else None
+            if raw_chat in (None, ""):
+                raw_chat = task.get("chat_id")
+            # Only the host-attested Main lane (Web, hidden, or the bound external owner chat) keeps Main's view.
+            try:
+                proven_main = raw_chat in (None, "") or main_lane_chat(int(raw_chat))
+            except (TypeError, ValueError):
+                proven_main = False
+            non_main = bool(str(task.get("project_id") or _mapping(task.get("metadata")).get("project_id") or "").strip()) or (
+                not proven_main)
+            if spec.role == "integrator" and non_main:
+                spec = dataclasses.replace(spec, **{k: v for k, v in (
+                    ("story", False), ("live_rooms", "none"), ("marks", "room_and_global")) if k not in overrides})
+            return spec
         spec = dataclasses.replace(spec, room_id=view_room_id(
             task, ctx, drive_root, project_chat_ids=projects, presence=spec.role == "presence"))
     # Main integrates across rooms; Project integrators focus on their own room.
@@ -304,6 +323,11 @@ class MemoryViewSnapshot:
     @property
     def active(self) -> bool:
         return self.store_status.get("state") == "active"
+
+    @property
+    def registry_unavailable(self) -> bool:
+        return (self.store_status.get("state") == "project_registry_unavailable"
+                or self.store_status.get("room_placement") == "project_registry_unavailable")
 
 
 _TUPLES = ("story", "live_rooms", "marks", "fallback_refusals", "candidates")
@@ -395,7 +419,7 @@ def _fixes(store: ChronicleStore, record: Mapping[str, Any], fixes: Mapping[str,
 
 
 def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mapping[str, memory_inventory.LegacyUnit],
-                 room_id: Optional[str] = None) -> List[Dict[str, Any]]:
+                 room_id: Optional[str] = None, *, registry_available: bool = True) -> List[Dict[str, Any]]:
     """Every acting page and part not folded into a part (``room_id``'s alone, when named), and every account my
     selection shows, all rooms, by the first row of its own room then sequence; the records a shown account tells in
     its place are marked ``told_by``."""
@@ -408,7 +432,7 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
     records = [record for record in store.room_records(room_id, kinds=("page", "part"))
                if not record.get("folded_into")]
     from ouroboros.memory_sealing import capture_terminal_rows, terminal_links
-    terminal_cache = capture_terminal_rows(store.data_root, records)
+    terminal_cache = capture_terminal_rows(store.data_root, records) if registry_available else {}
     keyed = [((entry.pop("first"), entry["sequence"]), entry) for entry in account_entries(
         store, label, units, fixes, lambda period: _period(period.span, period.note()))]
     for record in records:
@@ -421,13 +445,15 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
             "period": _period(period.span, period.note()), "text": str(record.get("current_text") or ""),
             "status": str(record.get("status") or ""), "signer": draft_signer(record.get("author")),
             "stamp": _stamp_summary(record.get("host_stamp")), "fixes": _fixes(store, record, fixes),
-            "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or []}))
+            "terminal_links": terminal_links(store.data_root, record, terminal_cache) if registry_available else [],
+            "quotes": record.get("quotes") or []}))
     told = told_map([entry for _key, entry in keyed if entry["kind"] == "account"])
     return [{**entry, "told_by": told[entry["id"]]} if entry["id"] in told else entry
             for _key, entry in sorted(keyed, key=lambda pair: pair[0])]
 
 
-def _capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..., str],
+def _capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..., str], *,
+                   registry_available: bool = True,
                    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
     """``(story entries, story status, helper refusals)``; folded or not is ``memory_inventory``'s verdict.
 
@@ -435,7 +461,7 @@ def _capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..
     floor turns its room into one line (F3) or a selected account tells it in its place (``told_by``).
     """
     pointers = {pointer["node_id"]: pointer for pointer in memory_inventory.legacy_pointers(store)}
-    units = memory_inventory.legacy_units(store, root)
+    units = memory_inventory.legacy_units(store, root, registry_available=registry_available)
     open_rooms = {unit.room_id for unit in units if not unit.folded}
     words = {record["id"]: str(record.get("current_text") or "") for room in sorted(open_rooms)
              for record in store.room_records(room, kinds=("legacy",))}
@@ -460,7 +486,8 @@ def _capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..
             read = _mapping(_mapping(_mapping(unit.refusal.get("response_ref")).get("read")).get("arguments"))
             refusals.append({"id": unit.record_id, "label": entry["label"], "period": entry["period"],
                              "kind": str(unit.refusal.get("kind") or "refused"), "path": str(read.get("path") or "")})
-    pages = _story_pages(store, label, {unit.record_id: unit for unit in units})
+    pages = _story_pages(store, label, {unit.record_id: unit for unit in units},
+                         registry_available=registry_available)
     told = told_map([entry for entry in pages if entry["kind"] == "account"])  # a retold record an account tells
     story = [{**entry, "told_by": told[entry["id"]]} if entry["id"] in told else entry for entry in story]
     progress = memory_inventory.legacy_progress(units)
@@ -831,8 +858,11 @@ def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., s
 
 
 def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, label: Callable[..., str],
-                  story: List[Dict[str, Any]] = ()) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+                  story: List[Dict[str, Any]] = (), *, registry_available: bool = True,
+                  ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """``(this room, live rooms, marks)`` of one capture, from one read of the open rows."""
+    if not registry_available:
+        return None, [], _capture_marks(store, spec, label)
     lineage = row_lineage(root)
     notes = _notes_by_room(store, story) if spec.room_id is not None or spec.live_rooms != "none" else {}
     if spec.live_rooms != "none":
@@ -854,15 +884,24 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
 
     Before the import has completed (another importer holds the legacy lock, the
     import was refused, the journal cannot be opened) the snapshot carries only the
-    reason and the room id: no story, lanes or live rooms, and no chain read.
+    reason and any resolved room identity: no story, lanes or live rooms, and no chain read.
     """
+    from ouroboros.projects_registry import RegistryUnavailableError
+
     root = pathlib.Path(drive_root)
     owner_words = _owner_words_block(task) if spec.owner_words else ""
     status = _activation(ChronicleStore(root))
-    label = _labeler(root)
-    bare = {"room_id": spec.room_id, "label": label(spec.room_id)} if spec.room_id is not None else None
+    label = None
+
+    def room_identity():
+        # A chronicle outage does not erase the registry's independent name for an
+        # already resolved room. Only ask its passive label reader, never read room rows.
+        if spec.room_id is not None:
+            return {"room_id": spec.room_id, "label": (label or _labeler(root))(spec.room_id)}
+
     if status["state"] != "active":
-        return MemoryViewSnapshot(spec=spec, store_status=status, frontier={}, room=bare, owner_words=owner_words)
+        return MemoryViewSnapshot(spec=spec, store_status=status, frontier={},
+                                  room=room_identity(), owner_words=owner_words)
     try:
         store = ChronicleStore(root)
         # One state of the chronicle for every reader (activation may publish: before), with the stored tail facts
@@ -870,9 +909,19 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         tail = ("all" if spec.live_rooms != "none" else
                 "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
         with capture(root, tail=tail) as derived:
+            try:
+                projects, registry_available = memory_inventory.captured_projects(root), True
+            except RegistryUnavailableError as exc:
+                projects, registry_available = [], False
+                status = {**status, "room_placement": "project_registry_unavailable",
+                          "room_placement_reason": str(exc)}
+            label = _labeler(root, projects=projects)
             frontier = legacy_frontier(store)
-            story, story_status, refusals = _capture_story(store, root, label) if spec.story else ([], {}, [])
-            room, live, marks = _capture_live(store, root, spec, label, story)
+            story, story_status, refusals = (
+                _capture_story(store, root, label, registry_available=registry_available)
+                if spec.story else ([], {}, []))
+            room, live, marks = _capture_live(
+                store, root, spec, label, story, registry_available=registry_available)
             candidates = tuple({"id": row["id"], "room_id": row["room_id"]} for row in store.pending_candidates()
                                ) if spec.role == "consciousness" else ()
         if room:
@@ -887,11 +936,14 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
                     item["pos"] > last_reply or bool({item.get("ref"), item.get("text_sha256")} & ids))
                 # Open rows have no page coverage. A reply alone is not proof of carried commitments.
                 item["carried"] = False
+    except RegistryUnavailableError as exc:
+        return MemoryViewSnapshot(spec=spec, store_status={"state": "project_registry_unavailable", "reason": str(exc)},
+                                  frontier={}, owner_words=owner_words)
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",
                                                            "reason": f"{type(exc).__name__}: {exc}"},
-                                  frontier={}, room=bare, owner_words=owner_words)
+                                  frontier={}, room=room_identity(), owner_words=owner_words)
     if any(not read.complete for read in ((derived or {}).get(key) for key in ("tail", "terminal_tail")) if read):
         status = {**status, "tail_facts": "filling"}  # its rows were read live: the stored tail is not complete
     return MemoryViewSnapshot(spec=spec, store_status=status,
@@ -1199,7 +1251,10 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
     parts = [snapshot.owner_words]
     room = snapshot.room
     if not snapshot.active:
-        if room:
+        if snapshot.store_status.get("state") == "project_registry_unavailable":
+            parts.append("Room conversation is unavailable because Project placement cannot be confirmed. "
+                         "No room history was included; use Main's read-only archive for surviving evidence.")
+        elif room:
             parts.append(f"## This room ({room.get('label')})\n\nOpen conversation unavailable until my memory is "
                          f"activated ({snapshot.store_status.get('reason')}); read it: chat_history(count=100) — every "
                          f"room, newest first; this room is chat_id {room['room_id']}.")
@@ -1217,6 +1272,9 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
         parts.append(_live_text(snapshot.live_rooms, gone))
     if room:
         parts.append(_room_text(room, gone))
+    elif snapshot.registry_unavailable:
+        parts.append("Room conversation is unavailable because Project placement cannot be confirmed. "
+                     "No room history was included; use Main's read-only archive for surviving evidence.")
     parts.append(floor_note)
     return "\n\n".join(part for part in parts if part)
 
@@ -1247,7 +1305,7 @@ def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] 
     if spec.marks != "none":
         memory.append("the memory marks of that room and global ones" if spec.marks == "room_and_global"
                       else "all memory marks")
-    if spec.live_rooms != "none":
+    if spec.live_rooms != "none" and not (snapshot is not None and snapshot.registry_unavailable):
         memory.append("one line per other live room")
     else:
         missing.append("other rooms' pages")

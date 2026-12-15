@@ -450,6 +450,12 @@ export const apiClient = {
         const query = params.toString();
         return fetchJson(`/api/chat/history${query ? `?${query}` : ''}`, { cache: 'no-store', signal });
     },
+    /** @returns {Promise<import('./client_contract_types.js').ChatArchiveResponse>} */
+    chatArchive: ({ room = 'main', before = null, signal } = {}) => {
+        const query = new URLSearchParams({ room });
+        if (before) query.set('before', before);
+        return fetchJson(`/api/chat/archive?${query}`, { cache: 'no-store', signal });
+    },
     /** @returns {Promise<import('./api_types.js').HealthResponse>} */
     health: () => fetchJson('/api/health', { cache: 'no-store' }),
     /** @returns {Promise<import('./api_types.js').StateResponse>} */

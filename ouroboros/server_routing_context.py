@@ -403,10 +403,17 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None) -> Di
     """Routing identities and exact readers; the memory view owns spoken rows."""
     from ouroboros import dialogue_store as ds
     from ouroboros.chat_chain import row_address, format_address
-    from ouroboros.projects_registry import list_projects
+    from ouroboros.projects_registry import RegistryUnavailableError, list_projects
     from ouroboros.context_runtime_facts import _project_resource_fact
 
-    project_rows = list_projects(ctx.DRIVE_ROOT)
+    ds.prepare_history_read(ctx.DRIVE_ROOT)
+    try:
+        project_rows = list_projects(ctx.DRIVE_ROOT)
+    except RegistryUnavailableError as exc:
+        # No routing targets or unclassified dialogue addresses on registry loss.
+        return {"projects": [], "root_tasks": [], "final_results": [], "recent_canonical_dialogue": [],
+                "project_resource_rule": "", "omissions": {"projects": None, "root_tasks": None,
+                "final_results": None, "dialogue_rows": None, "project_registry_unavailable": exc.kind}}
     projects = [{
         "project_id": str(row.get("id") or ""),
         "name": _clip_marked(row.get("name"), 120),
@@ -498,6 +505,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         main_manifest = _main_routing_manifest(ctx, roots) if is_main_lane else {}
         if main_manifest and not (
             main_manifest.get("projects") or main_manifest.get("root_tasks")
+            or main_manifest.get("omissions", {}).get("project_registry_unavailable")
         ):
             main_manifest = {}
     except Exception:
@@ -664,33 +672,12 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
     return ""
 
 
-def _main_lane_chat(chat_id: int) -> bool:
-    """Host-attested absence of a Project room, answered without the registry.
-
-    Ids below the Project floor are Main, hidden or A2A. A transport id shares
-    the numeric range, so only the positively bound external owner slot (written
-    by that transport's own slash command) proves its chat is the owner's Main;
-    any other id at or above the floor still needs the strict registry read.
-    """
-    from ouroboros.contracts.chat_id_policy import is_project_chat_id
-
-    cid = int(chat_id or 0)
-    if not is_project_chat_id(cid):
-        return True
-    try:
-        from supervisor.state import control_value, load_state
-
-        known, bound = control_value(load_state(), "owner_external_chat_id")
-    except Exception:
-        return False  # an unreadable binding proves nothing
-    return known and type(bound) is int and bound == cid
-
-
 def _reserved_project_for_chat(ctx: Any, chat_id: int) -> Dict[str, Any]:
     """Execution routing requires positive absence, not an unavailable display lens."""
     from ouroboros.project_admission import reserved_project_for_chat
+    from ouroboros.projects_registry import main_lane_chat
 
     cid = int(chat_id or 0)
-    if _main_lane_chat(cid):
+    if main_lane_chat(cid):
         return {}  # Host-attested: this chat cannot belong to a Project room.
     return reserved_project_for_chat(ctx.DRIVE_ROOT, cid)

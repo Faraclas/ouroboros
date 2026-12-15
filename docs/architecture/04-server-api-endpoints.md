@@ -187,6 +187,7 @@ Files routes: `gateway/files.py::file_browser_routes()` (envelopes/parity: §11)
 | POST | `/api/projects/{project_id}/delete` | optional cleanup scope saved before fence; executes after quiescence/tombstone with fresh checks; no cleanup body keeps files; Interface refused |
 | GET | `/api/fs/dirs` | |
 | GET | `/api/chat/history` | |
+| GET | `/api/chat/archive` | explicit read-only saved-dialogue fallback when Project registry authority is unavailable (`room`, opaque `before`); CLIENT_CONTRACT §5 |
 | GET | `/api/logs/{name}` | |
 | GET | `/api/memory/search` | read-only ranked FTS5 search over `state/memory_index.sqlite` (`query`/`q`, `scope`, `include_archived`, `limit`) |
 | POST | `/api/chat/upload` | |

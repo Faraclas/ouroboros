@@ -269,6 +269,7 @@ def _history(tmp_path, chat_id, n_human=None):
 
 
 def _seed_project_with_origin(tmp_path, *, canonical_row: bool):
+    project = create_project(tmp_path, "robot", name="Robot City")
     (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
     (tmp_path / "logs" / "progress.jsonl").write_text("", encoding="utf-8")
     rows = []
@@ -280,7 +281,6 @@ def _seed_project_with_origin(tmp_path, *, canonical_row: bool):
     (tmp_path / "logs" / "chat.jsonl").write_text(
         "\n".join(rows) + ("\n" if rows else ""), encoding="utf-8",
     )
-    project = create_project(tmp_path, "robot", name="Robot City")
     bind_task_to_project(
         tmp_path, "root-task", "robot", origin={"ref": _ref(), "text": OWNER_TEXT},
     )

@@ -646,6 +646,7 @@ def _candidate_merge(ctx: ToolContext, action: str = "stage", source: str = "") 
         if action == "abort":
             if _g(["rev-parse", "-q", "--verify", "MERGE_HEAD"], repo).returncode:
                 return "⚠️ CANDIDATE_MERGE_NOT_STARTED_BLOCKED: no merge is in progress; nothing was reset."
+            _g(["update-index", "-q", "--refresh"], repo)
             result = _g(["-c", "merge.autostash=false", "merge", "--abort"], repo)
             if result.returncode:
                 return "⚠️ CANDIDATE_MERGE_FAILED: abort failed; preserve and inspect the merge state.\n" + _sanitize_git_error(result.stderr + result.stdout)

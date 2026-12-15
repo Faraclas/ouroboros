@@ -85,6 +85,7 @@ def collect_routes(
         file_browser_routes,
     )
     from ouroboros.gateway.history import make_chat_history_endpoint, make_cost_breakdown_endpoint
+    from ouroboros.gateway.chat_archive import make_chat_archive_endpoint
     from ouroboros.gateway.logs import api_logs_tail
     from ouroboros.gateway.activity import api_room_activity
     from ouroboros.gateway.storage import storage_routes
@@ -308,6 +309,7 @@ def collect_routes(
         *storage_routes(data_dir),
         Route("/api/evolution-data", endpoint=api_evolution_data),
         Route("/api/chat/history", endpoint=make_chat_history_endpoint(data_dir)),
+        Route("/api/chat/archive", endpoint=make_chat_archive_endpoint(data_dir)),
         Route("/api/rooms/{chat_id}/activity", endpoint=api_room_activity, methods=["GET"]),
         Route("/api/logs/{name}", endpoint=api_logs_tail, methods=["GET"]),
         Route("/api/memory/search", endpoint=api_memory_search, methods=["GET"]),

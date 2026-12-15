@@ -114,6 +114,9 @@ async def api_memory_search(request: Request) -> JSONResponse:
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400, headers=_NO_STORE)
+    except memory_index.ProjectIndexUnavailable:
+        return JSONResponse({"error": "Project registry unavailable; indexed room status cannot be verified.",
+                             "reason_code": "project_registry_unavailable"}, status_code=503, headers=_NO_STORE)
     except (OSError, sqlite3.Error) as exc:
         log.warning("api_memory_search failed: %s", exc)
         return JSONResponse({"error": "Memory index unavailable"}, status_code=503, headers=_NO_STORE)

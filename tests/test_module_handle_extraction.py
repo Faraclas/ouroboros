@@ -166,8 +166,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "record_bound_commit_success", "run_cmd",
     })),
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
-        "_BINARY_EXTENSIONS", "acquire_exclusive_file_lock", "format_protected_paths",
-        "get_runtime_mode", "run_cmd", "system_repo_dir_for", "unlink_lockfile",
+        "_BINARY_EXTENSIONS", "_record_commit_attempt", "_review_cycle_infra_failure",
+        "acquire_exclusive_file_lock", "format_protected_paths", "get_runtime_mode",
+        "review_enforcement_blocks", "run_cmd", "system_repo_dir_for", "unlink_lockfile",
         "write_text",
     })),
     "ouroboros/tools/git_repo_edit.py": ("ouroboros/tools/git.py", "_git", frozenset({

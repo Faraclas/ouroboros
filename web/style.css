@@ -9556,6 +9556,32 @@ body.keyboard-open .project-panel {
 }
 
 .document-reader-markdown p { margin-block: var(--space-3); }
+
+.room-archive-rooms,
+.room-archive-status,
+.room-archive-actions {
+    max-width: var(--document-reader-measure);
+    margin-inline: auto;
+}
+.room-archive-rooms:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-block-end: var(--space-4);
+}
+.room-archive-picker { max-width: min(100%, 24rem); }
+.room-archive-picker[hidden],
+.room-archive-actions[hidden] { display: none; }
+.room-archive-room-limits { margin: 0; }
+.room-archive-status {
+    margin: 0 auto var(--space-3);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.room-archive-status:empty { display: none; }
+.room-archive-actions { margin-block-start: var(--space-4); }
+.room-archive-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Headings take the chat reading ladder (with the rich-answer rules above). */
 .document-reader-markdown > :first-child { margin-block-start: 0; }
 

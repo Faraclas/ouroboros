@@ -32,9 +32,8 @@ def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> 
 
 
 def reconcile_projects(root: pathlib.Path) -> None:
-    """Register any pre-existing data/projects/<id>/ store whose row is missing, so an inherited
-    project's raw chat is partitioned (reserved_project_chat_ids, the multi-project isolation SSOT)
-    before the supervisor routes a turn. Idempotent and never prunes."""
+    """Reconcile the exact local registry before the supervisor routes a turn.
+    Surviving room shelves do not authorize registration or ordinary chat placement."""
     from ouroboros.projects_registry import reconcile_projects as reconcile
 
     reconcile(root)

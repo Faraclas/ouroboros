@@ -14,6 +14,7 @@ from ouroboros.settings_integrity import (
     actor_settings_snapshot, captured_cognition, live_effort_range, restore_cognition,
     task_settings_scope, task_settings_snapshot,
 )
+from tests._registry_fixture import write_legacy_registry
 from tests.test_task_settings_snapshot import admitted_agent, document, isolated_runtime, save_owner  # noqa: F401
 
 
@@ -187,7 +188,7 @@ def test_unrelated_malformed_project_does_not_block_main_or_a_healthy_actor():
     path = config.DATA_DIR / "state/projects.json"
     rows = json.loads(path.read_text(encoding="utf-8"))
     next(row for row in rows["projects"] if row["id"] == "bad")["working_dir"] = []
-    path.write_text(json.dumps(rows), encoding="utf-8")
+    write_legacy_registry(config.DATA_DIR, rows)
     for pid in ("", "good"):
         with task_settings_scope(snapshot({"id": "actor-" + pid, "project_id": pid})):
             assert config.get_context_mode() == "max"

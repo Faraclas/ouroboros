@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 
+import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -162,6 +163,21 @@ def test_api_memory_search_queries_filters_and_badges(tmp_path: pathlib.Path) ->
     arch_statuses = {hit["status"] for hit in archived.json()["hits"]}
     assert "ARCHIVED" in arch_statuses
     assert "SUPERSEDED" in arch_statuses
+
+
+def test_corrupt_project_registry_does_not_relabel_or_serve_an_old_index(tmp_path: pathlib.Path) -> None:
+    _seed_memory(tmp_path)
+    original_index = memory_index.index_path(tmp_path).read_bytes()
+    (tmp_path / "state" / "projects.json").write_bytes(b"{")
+    response = _client(tmp_path).get("/api/memory/search", params={"q": "viper_search_alpha"})
+    assert (response.status_code, response.json()["reason_code"]) == (503, "project_registry_unavailable")
+    # A global-only GET reads existing knowledge rows, which do not carry room lifecycle.
+    global_only = _client(tmp_path).get('/api/memory/search', params={'q': 'viper_search_alpha', 'scope': 'global'})
+    assert global_only.status_code == 200
+    assert {hit['scope'] for hit in global_only.json()['hits']} == {'global'}
+    with pytest.raises(memory_index.ProjectIndexUnavailable):
+        memory_index.sync_index(tmp_path)
+    assert memory_index.index_path(tmp_path).read_bytes() == original_index
 
 
 def test_api_memory_search_validates_inputs(tmp_path: pathlib.Path) -> None:

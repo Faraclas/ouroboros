@@ -181,9 +181,10 @@ def test_actual_close_reopen_hooks_pause_without_tick_and_restore_new_incarnatio
     if legacy:
         # A registry closed by an older version, no schedule hook ever ran.
         from ouroboros.projects_registry import _registry_path
+        from tests._registry_fixture import write_legacy_registry
         data = json.loads(_registry_path(q.root).read_text())
         data['projects'][0]['lifecycle'] = 'tombstoned'
-        _registry_path(q.root).write_text(json.dumps(data))
+        write_legacy_registry(q.root, data)
     else:
         begin_project_deletion(q.root, project['id'])
         complete_project_deletion(q.root, project['id'])
