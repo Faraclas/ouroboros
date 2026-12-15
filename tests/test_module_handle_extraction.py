@@ -165,6 +165,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_record_commit_attempt", "_release_git_lock", "_verify_reviewed_commit_binding",
         "record_bound_commit_success", "run_cmd",
     })),
+    # 8b53033714ae added active-merge marker preflight and attempt/enforcement reads through _git().
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_BINARY_EXTENSIONS", "_record_commit_attempt", "_review_cycle_infra_failure",
         "acquire_exclusive_file_lock", "format_protected_paths", "get_runtime_mode",
