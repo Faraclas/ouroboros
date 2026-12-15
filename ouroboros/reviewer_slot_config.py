@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import contextlib as _contextlib
 import contextvars as _contextvars
+import hashlib
 import json
+import re
 from ouroboros.settings_integrity import runtime_environ
 from ouroboros.model_slots import resolve_processing_preference
 import pathlib
@@ -227,6 +229,76 @@ def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
     return _catalog_row_slot(row, settings)
 
 
+def unlisted_review_row(snapshot: Any, selector: str) -> Optional[ConfiguredReviewerSlot]:
+    """Resolve ``"main"`` or a credentialed unlisted API model string as an added critic.
+
+    Unlisted models are never pool seats (``subagent_id == ""``, ``additional=True``):
+    they provide independent advice and never satisfy a counted quorum, and carry a
+    path-safe ``slot_id`` distinct from ``target_id`` so slash-bearing model IDs
+    survive single-segment URL routes. Bare bogus identifiers without a provider
+    separator (``::``, ``/`` or `` (local)``) or without configured credentials return
+    ``None`` so typos still fail closed.
+    """
+    from ouroboros.provider_models import model_has_credentials, model_has_credentials_in_settings, parse_model_route
+
+    name = str(selector or "").strip()
+    if not name:
+        return None
+    if name == "main":
+        return main_review_row(snapshot)
+    route = parse_model_route(name)
+    if not route.valid or not route.model.strip() or route.kind in {"claudexor", "local"}:
+        return None
+    if "::" not in name and "/" not in name:
+        return None
+    has_creds = (
+        model_has_credentials(name)
+        if snapshot is None
+        else model_has_credentials_in_settings(name, dict(snapshot))
+    )
+    if not has_creds:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:36] or "model"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    settings = _catalog_settings(snapshot)
+    return ConfiguredReviewerSlot(
+        slot_id=f"critic_{safe}_{digest}",
+        kind=ROUTE_KIND_API,
+        target_id=name,
+        subagent_id="",
+        processing_preference=resolve_processing_preference(
+            settings=dict(settings or {}) if hasattr(settings, "keys") else None
+        ),
+        delivery=DELIVERY_NATIVE,
+    )
+
+
+def resolve_reviewer_selector(snapshot: Any, selector: str, *, allow_unlisted: bool = True) -> ConfiguredReviewerSlot:
+    """Resolve one reviewer selector: enabled catalog row first, falling through to
+    ``unlisted_review_row`` ONLY on a genuine catalog miss (never on disabled,
+    ambiguous, or malformed catalog rows).
+    """
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING, resolve_roster_selector
+
+    settings = _catalog_settings(snapshot)
+    config = _parse_catalog(settings)
+    if config is not None:
+        row, code, detail = resolve_roster_selector(config, str(selector or ""), settings)
+        if row is not None:
+            if not row.enabled:
+                raise ValueError(f"{SUBAGENTS_SETTING}: row {selector!r} is switched off (enabled: false)")
+            return _catalog_row_slot(row, settings)
+        if code not in {"not_found", "unknown", "unknown_subagent_id"}:
+            raise ValueError(f"{SUBAGENTS_SETTING}: {code}: {detail}")
+    if allow_unlisted:
+        unlisted = unlisted_review_row(snapshot, selector)
+        if unlisted is not None:
+            return unlisted
+    if config is None:
+        raise ValueError(f"{SUBAGENTS_SETTING} is not configured; no row or configured API model is named {selector!r}")
+    raise ValueError(f"{SUBAGENTS_SETTING}: unknown: no enabled catalog row or configured API model is named {selector!r}")
+
+
 def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
     """The direct Main row — Main's whole binding under ``snapshot`` (as in
     :func:`review_pool_slots`): ``OUROBOROS_MODEL``, its local flag, Main's pinned
@@ -357,7 +429,7 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
                          strictness: Optional[str] = None, snapshot: Any = None,
                          pool: Optional[Sequence[Any]] = None, reviewer_effort: str = "",
                          coupling_only: Sequence[str] = (), chosen_by: str = "ouroboros",
-                         reason_field: str = "reason") -> ComposedPanel:
+                         reason_field: str = "reason", allow_advice_only: Optional[bool] = None) -> ComposedPanel:
     """Compose one frozen wave. Blocking widens only the counted-floor surfaces.
 
     Those are body, skill, a first body-plan ask, and a Required root result wave.
@@ -388,10 +460,15 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
         try:
             row = catalog_review_row(snapshot, name)
         except ValueError as exc:
-            raise PanelCompositionError(f"REVIEWER_UNKNOWN: reviewer {name!r} is not an enabled catalog row ({exc})") from exc
-        if row.subagent_id in by_id:
+            # If the catalog itself is healthy and the miss wasn't disabled/ambiguous,
+            # resolve_reviewer_selector checks unlisted configured API models / 'main'.
+            try:
+                row = resolve_reviewer_selector(snapshot, name, allow_unlisted=True)
+            except ValueError as resolved_exc:
+                raise PanelCompositionError(f"REVIEWER_UNKNOWN: reviewer {name!r} is not an enabled catalog row or configured API model ({resolved_exc})") from exc
+        if row.subagent_id and row.subagent_id in by_id:
             return by_id[row.subagent_id]
-        own[row.subagent_id] = _delivery_slot(row, role_hint="").effort
+        own[row.slot_id] = _delivery_slot(row, role_hint="").effort
         return _delivery_slot(row, role_hint="", default_effort=reviewer_effort)
 
     named = list({slot.slot_id: slot for slot in map(resolve, reviewers)}.values())
@@ -416,7 +493,8 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
             ignored.append(name)
         else:
             seats.append(PoolSeat(slot, tuple(seat_parts(slot, coupling_only=True)), True))
-    if not any(not seat.additional for seat in seats) and surface not in {"plan", "plan_first"}:
+    advice_only_ok = (surface in {"plan", "plan_first", "change", "result"}) if allow_advice_only is None else allow_advice_only
+    if not seats or (not any(not seat.additional for seat in seats) and not advice_only_ok):
         raise PanelCompositionError(f"REVIEW_PANEL_EMPTY: {counted_hint}; an added critic never satisfies quorum. No review was dispatched ($0).")
     if len(seats) > MAX_CONFIGURED_SUBAGENTS:
         raise PanelCompositionError(f"REVIEW_PANEL_TOO_LARGE: a wave seats at most {MAX_CONFIGURED_SUBAGENTS} reviewers (this call asks {len(seats)}).")

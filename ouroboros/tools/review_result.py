@@ -465,7 +465,9 @@ def settled_result_record(ctx: Any, subject_sha: str, rows: Optional[List[Dict[s
         if (str((row.get("subject") or {}).get("diff_sha") or "") == subject_sha and row.get("state") == "settled"
                 and str((row.get("verdict") or {}).get("aggregate") or "") != "NOT_DISPATCHED"):
             try:
-                return ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
+                record = ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
+                if record is not None and str((record.get("verdict") or {}).get("reason") or "") != "advice_failed":
+                    return record
             except ValueError:
                 return None
     return None

@@ -1160,9 +1160,10 @@ def _reusable_in(drive_root: Any, key: str, path: pathlib.Path, lookup: Dict[str
             record = load_record(drive_root, str(row.get("record_id") or ""))
         except ValueError:
             continue
+        verdict = record.get("verdict") or {} if record is not None else {}
         if (record is not None and record.get("state") == STATE_SETTLED
                 and str((record.get("fingerprints") or {}).get("reuse_key") or "") == key
-                and (record.get("verdict") or {}).get("aggregate") in (VERDICT_PASS, VERDICT_FAIL)):
+                and (verdict.get("aggregate") in (VERDICT_PASS, VERDICT_FAIL) or verdict.get("reason") == "advice_only")):
             return record
     return None
 
@@ -1194,6 +1195,42 @@ def find_reusable(drive_root: Any, reuse_key: str, *, lookup: Optional[Dict[str,
     return record
 
 
+def wave_pending(rows: List[Dict[str, Any]], *, pending: bool = False, lost_is_terminal: bool = False) -> bool:
+    """Whether any governing seat remains open (counted seats when present, else advice-only seats)."""
+    if any(not seat.get("additional") for seat in rows):
+        return counted_pending(rows, pending=pending, lost_is_terminal=lost_is_terminal)
+    return (pending and not lost_is_terminal) or any(seat_open(seat) for seat in rows)
+
+
+def reduce_wave_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, gate_reason: str = "",
+                        dispatch_refusal: Optional[Dict[str, Any]] = None, pending: bool = False,
+                        quorum_required: Optional[int] = None) -> Dict[str, Any]:
+    """Single verdict decision across counted seats and advice-only waves."""
+    assigned_rows = [seat for seat in rows if not seat.get("additional")]
+    if not assigned_rows and rows and dispatch_refusal is None:
+        verdict = reduce_verdict([], quorum_required=0, gate_blocked=gate_blocked, gate_reason=gate_reason,
+                                 dispatch_refusal=dispatch_refusal, pending=pending)
+        verdict["per_row"] = {str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows}
+        if pending:
+            verdict["aggregate"] = VERDICT_NOT_PERFORMED
+            verdict["reason"] = "review_late_result_pending"
+        elif any(bool(seat.get("parts")) and all(_part_verdict(seat, part) in (VERDICT_PASS, VERDICT_FAIL)
+                                                 for part in (seat.get("parts") or [])) for seat in rows):
+            verdict["aggregate"] = VERDICT_NOT_PERFORMED
+            verdict["reason"] = "advice_only"
+        elif any(row_verdict(seat) in (VERDICT_PASS, VERDICT_FAIL) for seat in rows):
+            verdict["aggregate"] = VERDICT_NOT_PERFORMED
+            verdict["reason"] = "advice_partial"
+        elif any(row_verdict(seat) != VERDICT_NOT_DISPATCHED for seat in rows):
+            verdict["aggregate"] = VERDICT_NOT_PERFORMED
+            verdict["reason"] = "advice_failed"
+        return verdict
+    verdict = reduce_verdict(assigned_rows, gate_blocked=gate_blocked, gate_reason=gate_reason,
+                             dispatch_refusal=dispatch_refusal, pending=pending, quorum_required=quorum_required)
+    verdict["per_row"].update({str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows if seat.get("additional")})
+    return verdict
+
+
 def build_wave_record(facts: Dict[str, Any], *, surface: str, record_id: str = "",
                       drive_root: Any = None) -> ReviewLedgerRecord:
     """One review wave of one subject → one record, for every surface.
@@ -1214,11 +1251,9 @@ def build_wave_record(facts: Dict[str, Any], *, surface: str, record_id: str = "
     if drive_root is not None:
         _retain_wave_sources(drive_root, task_id, record_id, rows, structured)
     refusal = facts.get("dispatch_refusal")
-    pending = counted_pending(rows, pending=bool(facts.get("pending")), lost_is_terminal=bool(facts.get("lost_seat_terminal")))
-    assigned_rows = [seat for seat in rows if not seat.get("additional")]
-    verdict = reduce_verdict(assigned_rows, gate_blocked=bool(facts.get("blocked")),
-                             gate_reason=str(facts.get("block_reason") or ""), dispatch_refusal=refusal, pending=pending)
-    verdict["per_row"].update({str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows if seat.get("additional")})
+    pending = wave_pending(rows, pending=bool(facts.get("pending")), lost_is_terminal=bool(facts.get("lost_seat_terminal")))
+    verdict = reduce_wave_verdict(rows, gate_blocked=bool(facts.get("blocked")),
+                                  gate_reason=str(facts.get("block_reason") or ""), dispatch_refusal=refusal, pending=pending)
     degraded = [str(x) for x in (facts.get("degraded_reasons") or []) if str(x).strip()]
     if facts.get("blocked") and facts.get("block_reason") and verdict["aggregate"] != VERDICT_FAIL:
         degraded.append(f"gate_block:{facts.get('block_reason')}")
@@ -1355,10 +1390,10 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
     still_open = any(seat_open(row) for row in rows)
     counted = [row for row in rows if not row.get("additional")]
     gate_reason = str((fresh.get("verdict") or {}).get("reason") or "")
-    verdict = reduce_verdict(counted, gate_blocked=gate_reason.startswith("gate_block"),
-                             gate_reason=gate_reason.removeprefix("gate_block:"), dispatch_refusal=settled.get("dispatch_refusal"),
-                             pending=any(seat_open(row) for row in counted))
-    verdict["per_row"].update({str(row.get("seat_id") or ""): row_verdict(row) for row in rows})
+    pending_seats = any(seat_open(row) for row in counted) if counted else still_open
+    verdict = reduce_wave_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"),
+                                  gate_reason=gate_reason.removeprefix("gate_block:"), dispatch_refusal=settled.get("dispatch_refusal"),
+                                  pending=pending_seats)
     for name in (*HEAVY_VERDICT_FIELDS, "degraded_reasons"):
         values = [*((prior.get("verdict") or {}).get(name) or []), *((fresh.get("verdict") or {}).get(name) or [])]
         verdict[name] = _merge_evidence(values)
@@ -1445,9 +1480,9 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
             seat.pop("raw_text", None)
             rows.append(seat)
         still_open = any(seat_open(seat) for seat in rows)
-        verdict = reduce_verdict([seat for seat in rows if not seat.get("additional")],
-                                 dispatch_refusal=prior.get("dispatch_refusal"), pending=any(seat_open(seat) for seat in rows if not seat.get("additional")))
-        verdict["per_row"].update({str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows if seat.get("additional")})
+        counted_seats = [seat for seat in rows if not seat.get("additional")]
+        pending_seats = any(seat_open(seat) for seat in counted_seats) if counted_seats else still_open
+        verdict = reduce_wave_verdict(rows, dispatch_refusal=prior.get("dispatch_refusal"), pending=pending_seats)
         before = dict(prior.get("verdict") or {})
         found = dict(zip(HEAVY_VERDICT_FIELDS, seat_findings(
             applied, {str(seat.get("seat_id") or "") for seat in rows if seat.get("additional")})))

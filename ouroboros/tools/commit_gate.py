@@ -1004,14 +1004,14 @@ PREFLIGHT_STATUSES = ("performed", "not_performed", "skipped")
 
 
 def preflight_reviewer_error(selector: str) -> str:
-    """``commit_reviewed(preflight_reviewer=…)`` names one ENABLED catalog row, a pool member
-    or not; an unknown or disabled row is the caller's argument error ("" = the row stands)."""
+    """``commit_reviewed(preflight_reviewer=…)`` names one ENABLED catalog row, ``"main"``,
+    or a configured unlisted API model; disabled, ambiguous, or unknown selectors fail."""
     from ouroboros import reviewer_slot_config as slots
 
     try:
-        slots.catalog_review_row(None, selector)
+        slots.resolve_reviewer_selector(None, selector, allow_unlisted=True)
     except ValueError as exc:
-        return f"preflight_reviewer {selector!r} is not an enabled catalog row ({exc})"
+        return f"preflight_reviewer {selector!r} is not an enabled catalog row or configured API model ({exc})"
     return ""
 
 
@@ -1043,7 +1043,8 @@ def compose_commit_panel(ctx: ToolContext, reviewers: Sequence[str], reason: str
 
     request = rc.parse_request({"root": "system_repo", "subject": "index", "reviewers": list(reviewers), "reason": reason})
     return rc.compose_panel(request, body=True,
-                            strictness=review_strictness(get_review_enforcement(), git_mod._current_runtime_mode()))
+                            strictness=review_strictness(get_review_enforcement(), git_mod._current_runtime_mode()),
+                            allow_advice_only=False)
 
 
 def release_diagnostics(ctx: ToolContext, paths: Optional[List[str]], source: str) -> Dict[str, Any]:

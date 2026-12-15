@@ -118,8 +118,8 @@ _SCHEMA = {
                                                         "expensive-to-reverse decisions with their alternatives, risks.")},
             "ask": {
                 "anyOf": [{"type": "string", "enum": ["council"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles). "
-                                "Named recipients only — nothing is sent unless you ask. Before any revision, they read the request."),
+                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles, "
+                                "'main', or configured unlisted API model routes). Named recipients only — nothing is sent unless you ask. Before any revision, they read the request."),
             },
             "reason": {"type": "string", "description": "Why these reviewers: required when an Advisory first ask about your own code names fewer than all ticked reviewers. Blocking adds missing ticked reviewers; later asks name any enabled rows. Advisers are heard, not counted."},
             "message": {"type": "string", "description": "What you want from the asked participants now (what changed, what you decided and why, what to look at)."},
@@ -439,6 +439,14 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
     open_rows = decision.get("open_objections") or []
     if not open_rows:
         lines.append("none")
+    requested_by_seat = {
+        str(p.get("seat_id") or ""): str(p["slot"].get("model") or "")
+        for ask in (record.get("asks") or [])
+        for p in (ask.get("participants") or [])
+        if isinstance(p, Mapping) and isinstance(p.get("slot"), Mapping)
+        and str(p.get("seat_id") or "") != "main"
+        and not p["slot"].get("subagent_id") and p["slot"].get("model")
+    }
     for row in open_rows:
         flags = []
         if row.get("holds"):
@@ -450,7 +458,8 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
             flags.append("NOT ADJUDICATED in its raiser's last reply")
         if row.get("legacy"):
             flags.append("imported from the previous plan review")
-        lines.append(f"- {row['seat_id']} / {row['id']} (ask {row.get('ask_id')}, {plan_record.ask_subject(row.get('revision'))}) "
+        selector = requested_by_seat.get(str(row["seat_id"]), "") or row["seat_id"]
+        lines.append(f"- {selector} / {row['id']} (ask {row.get('ask_id')}, {plan_record.ask_subject(row.get('revision'))}) "
                      f"[{'; '.join(flags)}]: {row.get('text')}")
     lines.append("Only the participant who raised an objection can withdraw it: ask it again (ask=[its id]) after you revise or answer it.")
     withdrawn = view.get("withdrawn") or []

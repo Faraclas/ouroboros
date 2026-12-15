@@ -113,8 +113,9 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # Target merge retains the contributor tool affordances and target review/mail contracts.
     # Mechanical revert names effective mode/task or managed-update authority, without fresh review.
     # commit_message description documents review_reference reuse default.
+    # Project Agent Autonomy: reviewers and preflight_reviewer descriptions note 'main' and configured unlisted API models.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "6f22f1b59e514d2ee707fea5c01306ab3e085a1a6f71afaba5c9cc1778dff021"
+        "4688919e419f101116d356ac0c03f251590645986b9075c826fab829b22d60cd"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
