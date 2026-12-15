@@ -2032,7 +2032,10 @@ eyes: a failed or timed-out step, a wait, a review, a child. Host notes on how
 the turn runs (a checkpoint, a model fallback, a review verdict, a nudge) are
 visible timeline rows that never claim the title or the collapsed line, so a
 turn with only host notes keeps its coined or task name and an empty activity
-line. An unnamed root takes its newest authored headline by that narration's
+line; a typed `model_lane_switch` fallback also renders its own borderless tray
+below the activity line (accumulating one literal line per distinct switch) so a
+collapsed turn never hides a route switch after the toast fades, lasting until
+the card's cycle resets. An unnamed root takes its newest authored headline by that narration's
 own event time (owner 26.10, #1992 A; physical history order breaks equal-time
 ties), even when newer execution or a terminal outcome arrived first, and a
 root's collapsed narration follows the same clock. Once a closed card has

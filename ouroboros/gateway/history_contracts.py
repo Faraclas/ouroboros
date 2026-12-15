@@ -196,6 +196,7 @@ class ChatHistoryMessage(TypedDict, total=False):
     episode_id: str
     phase: str
     elapsed_sec: Any
+    task_incident: str
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
     cancel_origin: Dict[str, Any]
     continuation_offer: Dict[str, Any]  # ContinuationOffer of an interrupted root

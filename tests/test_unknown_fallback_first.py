@@ -169,10 +169,9 @@ def test_fallback_can_recover_during_an_existing_primary_outage(data_root, tmp_p
 ])
 def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, tmp_path, monkeypatch, primary,
                                                                      ceiling_route_answers):
-    """A direct-OpenAI candidate fits the shared resident list and writes its notice into its transcript. A
-    cross-family candidate writes into its own copy: if it answers, both are adopted; if it fails, the copy goes
-    and the fit with it, so the next route sends the whole list and reads no notice. A same-family candidate
-    writes into the shared transcript, so its fit stays with its notice even when it fails."""
+    """A direct-OpenAI candidate fits the shared resident list and writes its notice into its isolated candidate copy:
+    if it answers, both are adopted; if it fails, the copy goes and the fit with it, so the next route sends the whole
+    list and reads no notice — for both cross-family and same-family candidates."""
     from ouroboros import provider_models
     from ouroboros.tool_policy import initial_tool_schemas
 
@@ -198,10 +197,8 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
     left_out = getattr(registry._ctx, "_route_left_out_tool_names", None) or set()
     if ceiling_route_answers:
         assert text == "answer from openai::fb-direct" and not rest and len(left_out) == whole - 100
-    elif primary == PRIMARY:
-        assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
     else:
-        assert text == "answer from fb/two" and rest == [("fb/two", 100, True)] and len(left_out) == whole - 100
+        assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
 
 
 def test_non_unknown_candidate_failure_cannot_buy_a_forced_summary_after_unknown():

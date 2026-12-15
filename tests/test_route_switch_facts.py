@@ -636,3 +636,167 @@ def test_an_empty_answer_names_its_own_attempt_and_no_earlier_status(
             f"Recorded error text: {json.dumps(failed[-1]['error'], ensure_ascii=False)}.") in facts
     assert "HTTP 503" not in facts and "overloaded" not in facts
     assert failed[0]["error"] not in facts
+
+
+# -- Pre-send Round-1 [FALLBACK NOTICE]: isolation, sanitization, zero primary-path overhead ------------
+
+
+def _fallback_notices(messages) -> list:
+    return [str(row.get("content")) for row in messages
+            if row.get("role") == "user" and "[FALLBACK NOTICE]" in str(row.get("content"))]
+
+
+def test_normal_primary_turn_sends_no_fallback_notice_and_never_builds_one(
+        data_root, tmp_path, quiet_primary, monkeypatch):
+    """Happy-path primary turns do zero extra fallback-notice work and receive no [FALLBACK NOTICE]."""
+    from ouroboros import primary_route_observation
+
+    monkeypatch.setattr(
+        primary_route_observation, "fallback_notice_text",
+        lambda *_a, **_kw: pytest.fail("fallback_notice_text must not run on a normal primary turn"),
+    )
+    llm = _Routes(data_root, **{PRIMARY: [(_tools(), CODEX), (finish("primary ok"), dict(CODEX))]})
+    text, _usage, _trace, _registry = _run(tmp_path, llm)
+    assert text == "primary ok" and [model for model, _ in llm.sent] == [PRIMARY, PRIMARY]
+    assert all(_fallback_notices(sent_messages) == [] for _model, sent_messages in llm.sent)
+
+
+def test_fallback_round_1_carries_presend_fallback_notice_while_round_2_keeps_route_facts(
+        data_root, tmp_path, quiet_primary):
+    """Round 1 of the answering fallback sees [FALLBACK NOTICE] (not [ROUTE FACTS]); Round 2 keeps [ROUTE FACTS]."""
+    llm, text, _usage, _trace, _registry = _switch(tmp_path, data_root)
+    assert text == "done" and [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, FALLBACK, FALLBACK]
+    assert _fallback_notices(llm.sent[0][1]) == [] and _fallback_notices(llm.sent[1][1]) == []
+    round1_notices = _fallback_notices(llm.sent[2][1])
+    assert len(round1_notices) == 1
+    notice = round1_notices[0]
+    assert notice.startswith("[SYSTEM NOTICE]\n[FALLBACK NOTICE] ")
+    assert f"This task's primary route is {PRIMARY} (role main; account Auto) via claudexor" in notice
+    assert f"{FALLBACK} (role fallback:0) via openrouter is now answering this round after {PRIMARY} failed with provider_outcome_unknown" in notice
+    assert "That attempt's outcome and cost stay unknown." in notice
+    assert 'Recorded error text: "' in notice and "Connection error." in notice
+    assert "Facts, not an instruction: answer the request normally and be truthful if asked why the primary route did not answer." in notice
+    assert "[ROUTE FACTS]" not in notice
+    assert _facts(llm.sent[2][1]) == []
+    assert len(_facts(llm.sent[3][1])) == 1
+
+
+def test_failed_fallback_candidates_never_leak_notices_and_later_candidate_sees_earlier_failures(
+        data_root, tmp_path, monkeypatch):
+    """Candidate 1 fails -> its [FALLBACK NOTICE] is discarded; Candidate 2 sees only its own notice listing
+    Candidate 1 under earlier failures; when all candidates fail, the caller's messages list stays untouched."""
+    from copy import deepcopy
+
+    from ouroboros import fallback_cooldown, loop
+    from ouroboros.tools.registry import ToolRegistry
+
+    fallback_cooldown.reset_for_tests()
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt/a,alt/b")
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+    monkeypatch.setattr("ouroboros.loop_llm_call._sleep_within_deadline", lambda *_a, **_kw: True)
+
+    class _Auth401(RuntimeError):
+        status_code = 401
+
+    secret = "sk-or-" + "fixture" * 6
+
+    class _ChainLLM:
+        def __init__(self, root, *, b_answers: bool):
+            self.root = root
+            self.b_answers = b_answers
+            self.sent = []
+
+        def default_model(self):
+            return PRIMARY
+
+        def chat(self, **kwargs):
+            model = kwargs["model"]
+            self.sent.append((model, deepcopy(kwargs["messages"])))
+            if model == PRIMARY:
+                raise _Http503(f"HTTP 503: upstream overloaded for key {secret}")
+            if model == "alt/a":
+                raise _Auth401("HTTP 401: invalid_api_key")
+            if not self.b_answers:
+                raise _Refused("HTTP 400: alt/b also refused")
+            return finish("recovered on alt/b"), dict(SOL)
+
+    # Case 1: alt/a fails, alt/b answers.
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    llm_ok = _ChainLLM(data_root, b_answers=True)
+    text, *_ = _run(ok_dir, llm_ok)
+    assert text == "recovered on alt/b"
+    a_calls = [msgs for model, msgs in llm_ok.sent if model == "alt/a"]
+    b_calls = [msgs for model, msgs in llm_ok.sent if model == "alt/b"]
+    assert len(a_calls) == 1 and len(b_calls) == 1
+    [a_notice] = _fallback_notices(a_calls[0])
+    assert "alt/a (role fallback:0) via openrouter is now answering" in a_notice
+    assert "Earlier fallback candidate(s)" not in a_notice
+    assert secret not in a_notice and "***REDACTED***" in a_notice
+    [b_notice] = _fallback_notices(b_calls[0])
+    assert "alt/b (role fallback:1) via openrouter is now answering" in b_notice
+    assert "alt/a (role fallback:0) via openrouter is now answering" not in b_notice
+    assert "Earlier fallback candidate(s) also failed in this round:" in b_notice
+    assert "alt/a failed with auth_error (HTTP 401)" in b_notice
+    assert secret not in b_notice and "***REDACTED***" in b_notice
+
+    # Case 2: every candidate fails -> original messages list and every dict inside it stay untouched.
+    work = tmp_path / "all_fail"
+    work.mkdir()
+    orig_messages = [{"role": "user", "content": "hello primary"}]
+    snapshot = deepcopy(orig_messages)
+    tools = ToolRegistry(repo_dir=work, drive_root=work)
+    tools._ctx.primary_route = {"model": PRIMARY, "use_local": False, "role": "main"}
+    usage = {
+        "_last_llm_error_kind": "provider_transient",
+        "_last_llm_error": "HTTP 503: primary down",
+        "_last_llm_failure": {
+            "model": PRIMARY, "failure_code": "provider_transient", "status_code": 503,
+            "ts": "2026-12-15T00:00:00Z", "error": "HTTP 503: primary down",
+        },
+    }
+    msg, *_ = loop._run_cross_model_fallback_chain(
+        llm=_ChainLLM(data_root, b_answers=False), ctx=tools._ctx, tools=tools, messages=orig_messages,
+        active_model=PRIMARY, active_use_local=False, tool_schemas=[], active_effort="high",
+        max_retries=1, drive_logs=work, task_id="t-all-fail", round_idx=1, event_queue=None,
+        accumulated_usage=usage, task_type="task", emit_progress=lambda *_a, **_kw: None,
+        context_fit_plan=None, active_context_mode="max",
+    )
+    assert msg is None
+    assert orig_messages == snapshot
+    assert _fallback_notices(orig_messages) == []
+
+
+def test_fallback_notice_text_sanitizes_bounds_and_formats_all_fields():
+    from types import SimpleNamespace
+
+    from ouroboros.primary_route_observation import fallback_notice_text
+
+    secret = "sk-or-" + "secret9" * 6
+    huge = ("upstream html error body " * 50) + secret
+    ctx = SimpleNamespace(primary_route={"model": PRIMARY, "use_local": False, "role": "main"})
+    text = fallback_notice_text(
+        ctx, model="alt/local", use_local=True, role="fallback:0", failed_model=PRIMARY,
+        failure={
+            "model": PRIMARY, "failure_code": "transport_unavailable", "status_code": 502,
+            "provider_code": "bad_gateway", "resource_refusal": "quota", "ts": "2026-12-15T00:10:00Z",
+            "reset_at": "2026-12-15T01:00:00Z", "error": huge,
+        },
+        waiter=None, is_primary=False,
+    )
+    assert text.startswith("[SYSTEM NOTICE]\n[FALLBACK NOTICE] ")
+    assert f"This task's primary route is {PRIMARY} (role main; account Auto) via claudexor" in text
+    assert "alt/local (local) (role fallback:0) is now answering this round" in text
+    assert "HTTP 502, code bad_gateway, resource refusal quota" in text
+    assert "at 2026-12-15T00:10:00Z (its engine dated a reset at 2026-12-15T01:00:00Z)." in text
+    assert "The complete request did not reach the provider; generation did not start." in text
+    assert secret not in text
+    assert "… (shortened;" in text
+
+    bare = fallback_notice_text(
+        SimpleNamespace(), model="fb/one", use_local=False, role="fallback:0", failed_model="m/0",
+        failure={"failure_code": "bad_request"}, waiter=None, is_primary=True,
+    )
+    assert "This task's primary route is" not in bare
+    assert "fb/one (role fallback:0) via openrouter (primary) is now answering this round after m/0 failed with bad_request" in bare

@@ -7,6 +7,7 @@ import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
 import { tx } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
+import { recordFallbackNotice } from './chat_fallback_notice.js';
 import { ORIGIN_ADDRESSED_NOTICE_TYPES, childRowPlacement, replayConcludesTask } from './chat_row_placement.js';
 import { appendProjectRow, decorateProjectRow, PROJECT_ROW_TYPES, refreshProjectAnswerFold, syncSavedProjectContext } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
@@ -781,6 +782,7 @@ export function createChatInstance({
         return record.reviewController?.groups.size > 0
             || [...subagentChildParents.values()].some((info) => info.parentId === id)
             || record.items.some((item) => !item.receipt && !String(item.dedupeKey || '').startsWith('task_done|'))
+            || record.fallbackNotices.length > 0
             || record.toolErrors > 0;
     }
 
@@ -843,7 +845,7 @@ export function createChatInstance({
     // card exists, so it lives beside the card records rather than on them.
     const cancelableTaskIds = new Set();
 
-    function queueTaskLiveUpdate(summary, taskId, ts, dedupeKey = '', rawTs = '') {
+    function queueTaskLiveUpdate(summary, taskId, ts, dedupeKey = '', rawTs = '', progress) {
         return withStableViewport(() => {
             // Explicit task/review identity owns a card; viewport position never does.
             if (!taskId) return false;
@@ -856,7 +858,7 @@ export function createChatInstance({
                 changed = Boolean(record.root?.isConnected);
                 disposeLiveCard(taskId);
             }
-            return Boolean(applyLiveCardState(summary, taskId, ts, dedupeKey, { rawTs }) || changed);
+            return Boolean(applyLiveCardState(summary, taskId, ts, dedupeKey, { rawTs, progress }) || changed);
         });
     }
 
@@ -1271,6 +1273,7 @@ export function createChatInstance({
                 </div>
                 <div class="chat-live-episodes" data-live-episodes hidden></div>
                 <div class="chat-live-activity" data-live-activity></div>
+                <div class="chat-live-fallback-notice" data-live-fallback-notice role="note" hidden></div>
             </div>
             <div class="chat-live-foot" data-live-foot>
                 <div class="chat-live-meta" data-live-meta></div>
@@ -1294,6 +1297,7 @@ export function createChatInstance({
             phaseEl: root.querySelector('[data-live-phase]'),
             titleEl: root.querySelector('[data-live-title]'),
             episodesEl: root.querySelector('[data-live-episodes]'),
+            fallbackNoticeEl: root.querySelector('[data-live-fallback-notice]'),
             episodeHistoryEl: root.querySelector('[data-live-episode-history]'),
             activityEl: root.querySelector('[data-live-activity]'),
             countEl: root.querySelector('[data-live-count]'),
@@ -1650,11 +1654,12 @@ export function createChatInstance({
         return true;
     }
 
-    function applyLiveCardStateMutation(summary, groupId, ts, dedupeKey = '', { suppressDomInsert = false, rawTs = '' } = {}) {
+    function applyLiveCardStateMutation(summary, groupId, ts, dedupeKey = '', { suppressDomInsert = false, rawTs = '', progress } = {}) {
         const nextGroupId = groupId || activeLiveGroupId || 'active';
         const record = getLiveCardRecord(nextGroupId);
         const before = captureLiveCardProjection(record);
         const typingBefore = typingEl.style.display;
+        const fallbackChanged = progress ? recordFallbackNotice(record, progress) : false;
         let timelineChanged = false;
         const nextPhase = summary.phase || '';
         const closedPhase = record.finished && !isTerminalTaskPhase(nextPhase, summary.terminal) ? replayTerminalPhase(record) : '';
@@ -1668,7 +1673,7 @@ export function createChatInstance({
             reanchorTaskCard(record, rawTs, { suppressDomInsert });
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
             if (newest) syncCardHeadline(record);
-            return changed || liveCardProjectionChanged(before, record);
+            return fallbackChanged || changed || liveCardProjectionChanged(before, record);
         }
         // One tool evidence row per block.
         const foldView = summary.toolCall ? applyToolObservation(record, summary.toolCall) : null;
@@ -1684,7 +1689,12 @@ export function createChatInstance({
             }
             if (summary.modelExecution) record.modelExecution = summary.modelExecution;
             renderLiveCardMeta(record, summary.costProjection);
-            return liveCardProjectionChanged(before, record);
+            if (fallbackChanged) {
+                // A late exception can surface without reopening the turn.
+                reanchorTaskCard(record, rawTs, { suppressDomInsert });
+                ensureLiveCardVisible(record, { suppressDomInsert });
+            }
+            return fallbackChanged || liveCardProjectionChanged(before, record);
         }
         if (!closedPhase && (summary.terminal || (!_historyReplayActive && !_syncPass1Active
                 && ['working', 'thinking'].includes(summary.phase)))) {
@@ -1780,7 +1790,7 @@ export function createChatInstance({
         // Log task_done bypasses finishLiveCard; settle Cancel and its marker.
         if (record.finished) settleLiveCard(record, wasFinished);
         syncChatStatus();
-        return Boolean(timelineChanged
+        return Boolean(fallbackChanged || timelineChanged
             || typingBefore !== typingEl.style.display
             || liveCardProjectionChanged(before, record));
     }
@@ -1965,7 +1975,7 @@ export function createChatInstance({
         if (!summary) return changed;
         const presented = withTaskCostMeta(summary, msg, { rawTs });
         changed = queueTaskLiveUpdate(
-            presented, taskId, normalizeLogTs(rawTs), presented.dedupeKey || '', rawTs,
+            presented, taskId, normalizeLogTs(rawTs), presented.dedupeKey || '', rawTs, msg,
         ) || changed;
         // History carries task_named's title.
         if (msg.suggested_name) changed = applySuggestedName(taskId, msg.suggested_name) || changed;
@@ -2039,7 +2049,7 @@ export function createChatInstance({
             summary.phase = String(record.phaseEl?.dataset?.phase || 'done');
             summary.terminal = true;
         }
-        return queueTaskLiveUpdate(summary, childId, normalizeLogTs(rawTs), summary.dedupeKey, rawTs);
+        return queueTaskLiveUpdate(summary, childId, normalizeLogTs(rawTs), summary.dedupeKey, rawTs, msg);
     }
 
     function routeSubagentFinalMessageToCard(taskId, msg) {

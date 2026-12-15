@@ -115,7 +115,7 @@ _PROGRESS_META_FIELDS = (
     # The frame's voice: a replayed host note must stay a host note, or a reload
     # would hand the card title back to the very line live rendering refused it.
     "narration",
-    "card_row", "card_row_id", "card_row_revision",
+    "card_row", "card_row_id", "card_row_revision", "task_incident",
     "checkpoint_kind", "episode_id", "phase", "elapsed_sec",
 )
 

@@ -395,6 +395,7 @@
  * @property {string=} episode_id
  * @property {string=} phase
  * @property {*=} elapsed_sec
+ * @property {string=} task_incident
  * @property {Object=} tool_evidence
  * @property {Object=} cancel_origin
  * @property {Object=} continuation_offer
