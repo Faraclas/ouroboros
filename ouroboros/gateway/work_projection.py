@@ -547,6 +547,25 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     for work in works:
         by_room.setdefault(str(work.get("room") or 0), []).append(work)
     extra_turns = _questions_by_room(current_questions or ())
+    try:
+        from ouroboros import obligations, store
+        root_path = pathlib.Path(drive_root)
+        if (root_path / store.STORE_REL).exists():
+            active_chats: Optional[set] = None
+            if (root_path / "state" / "projects.json").exists():
+                from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+                from ouroboros.projects_registry import PROJECT_ACTIVE, PROJECT_DELETING, list_reserved_projects
+                active_chats = {str(WEB_UI_CHAT_ID)} | {
+                    str(p["chat_id"]) for p in list_reserved_projects(drive_root, strict=True)
+                    if p.get("chat_id") and p.get("lifecycle") in {PROJECT_ACTIVE, PROJECT_DELETING}
+                }
+            for chat_key, facts in obligations.members(drive_root, "awaiting_reply").items():
+                task_id = str((facts or {}).get("task_id") or "")
+                if chat_key and task_id and (active_chats is None or str(chat_key) in active_chats):
+                    extra_turns.setdefault(str(chat_key), []).append({"kind": "question", "task_id": task_id})
+    except Exception:
+        complete = False
+        obs.gaps.append({"reason": "awaiting_reply_unavailable"})
     all_chats = list(dict.fromkeys([*by_room.keys(), *extra_turns.keys()]))
     rooms = {chat: ws.roll_up_room(by_room.get(chat, []), complete=complete, extra_turn=extra_turns.get(chat, ()))
              for chat in all_chats}
