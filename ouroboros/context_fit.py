@@ -698,7 +698,7 @@ def measure_main_fit(
 
 
 def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Resolve the same effective settings and account identity on success or failure."""
+    """Resolve sizing evidence, not execution authority; a lost room pin is not a global pin."""
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.gateway.settings import _active_main_route
@@ -707,8 +707,14 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     settings, _changed, _keys = apply_runtime_provider_defaults(runtime_settings())
     from ouroboros.settings_integrity import live_room_primary
     from ouroboros.model_slots import task_model_binding
-    role, account = task_model_binding(task)
-    room = live_room_primary(task=task) if role == "main" else None
+    from ouroboros.projects_registry import RegistryUnavailableError
+
+    try:
+        role, account = task_model_binding(task)
+        room = live_room_primary(task=task) if role == "main" else None
+    except RegistryUnavailableError as exc:
+        log.debug("Context-fit room route unavailable (%s); capacity remains unknown", exc.kind)
+        return {"model": "", "provider": "", "registry_unavailable": True}, settings
     local_override = task.get("use_local_model", room["use_local"] if room and not task.get("model") else None)
     route = _active_main_route(
         settings, model_override=str(task.get("model") or (room or {}).get("model") or "").strip(),
@@ -731,6 +737,32 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     return route, settings
 
 
+def _is_interactive_owner_main_turn(task: Mapping[str, Any]) -> bool:
+    """True only for owner-initiated interactive Main turns (never scheduler/consciousness/evolution/presence/subagents)."""
+    meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), Mapping) else {}
+    extra = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    task_type = str(task.get("type") or "").strip().lower()
+    if task_type not in {"", "task", "chat", "direct"}:
+        return False
+    automated = {"scheduler", "consciousness", "evolution", "presence"}
+    for src in (task, meta, extra):
+        if str(src.get("delegation_role") or "").strip().lower() == "subagent":
+            return False
+        if src.get("presence") or src.get("presence_binding") or src.get("place_id"):
+            return False
+        origin = src.get("origin")
+        if isinstance(origin, Mapping):
+            if origin.get("owner_ingress") is False or origin.get("presence") or origin.get("place_id"):
+                return False
+        for field in ("actor_id", "initiator"):
+            val = str(src.get(field) or "").strip().lower()
+            if val in automated or any(val.startswith(f"{prefix}:") for prefix in automated):
+                return False
+        if str(src.get("session_id") or "").strip().lower().startswith("schedule-"):
+            return False
+    return True
+
+
 def resolve_context_fit_route(
     task: Dict[str, Any],
     *,
@@ -748,6 +780,8 @@ def resolve_context_fit_route(
     from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     route, settings = _context_route(task)
+    if route.get("registry_unavailable"):
+        return route, _unbound_room_evidence()
     window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings))
     if route["room_primary"]:
         from ouroboros.composer_cognition import primary_from_settings
@@ -758,6 +792,20 @@ def resolve_context_fit_route(
             account = route["room_primary"]["credential_profile_id"]
         if (route["model"], route["use_local"], account or "") != (main["model"], main["use_local"], main["credential_profile_id"]):
             window = 0  # an assertion about global Main's model is not a limit on another binding
+    if allow_fetch and not route["use_local"] and route["model_role"] == "main" and _is_interactive_owner_main_turn(task):
+        from ouroboros.decision_models import azure_foundry_origin
+        if azure_foundry_origin(route["base_url"]):
+            try:
+                from ouroboros.foundry_model_catalog import ensure_foundry_model_cataloged
+                from ouroboros.llm_routing import resolve_target
+                api_key = str(resolve_target(route["model"], settings).get("api_key") or "")
+                ensure_foundry_model_cataloged(
+                    DATA_DIR, model=route["model"], base_url=route["base_url"], api_key=api_key,
+                    provider=route["provider"], settings=settings, probe_thinking=True,
+                    allow_fetch=True, inherit_usage_scope=True,
+                )
+            except Exception:
+                log.debug("lazy Foundry model catalog discovery skipped", exc_info=True)
     evidence = probe(
         DATA_DIR,
         provider=route["provider"],
@@ -774,10 +822,16 @@ def resolve_context_fit_route(
     return route, with_role_window(evidence, window)
 
 
+def _unbound_room_evidence() -> Any:
+    return SimpleNamespace(route_fp="", status="project_registry_unavailable", stale=True, window_tokens=0)
+
+
 def _failed_route_evidence(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
     from ouroboros.capability_evidence import route_fingerprint
 
     route, _settings = _context_route(task)
+    if route.get("registry_unavailable"):
+        return route, _unbound_room_evidence()
     evidence = SimpleNamespace(
         route_fp=route_fingerprint(
             provider=route["provider"],

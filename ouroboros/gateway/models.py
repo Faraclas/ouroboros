@@ -17,31 +17,21 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.config import load_settings
+from ouroboros.config import DATA_DIR, load_settings
 from ouroboros.decision_models import (
     AZURE_DEPLOYMENTS_API_VERSION, azure_foundry_origin as _azure_foundry_origin,
     foundry_decision_protocol, listed_decision_protocol,
 )
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
-from ouroboros.gateway._helpers import json_error, json_exception
+from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root
 from ouroboros.observability import redact_projection
 from ouroboros.provider_connections import (
     connection_configured, connection_display, connection_routes, connection_rows, find_row,
 )
 from ouroboros.provider_models import (
-    ALL_PROVIDER_CREDENTIAL_KEYS,
-    ACTIVE_MODEL_SETTING_KEYS,
-    ANTHROPIC_BASE_URL,
-    BUILTIN_CONNECTION,
-    COMPATIBLE_LEGACY_PAIR,
-    CONNECTIONS_KEY,
-    DIRECT_PROVIDER_DEFAULTS,
-    OPENROUTER_DEFAULTS,
-    PROVIDER_KINDS,
-    choice_error,
-    connection_id,
-    parse_model_route,
-    resolve_anthropic_base_url,
+    ALL_PROVIDER_CREDENTIAL_KEYS, ACTIVE_MODEL_SETTING_KEYS, ANTHROPIC_BASE_URL, BUILTIN_CONNECTION,
+    COMPATIBLE_LEGACY_PAIR, CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, OPENROUTER_DEFAULTS,
+    PROVIDER_KINDS, choice_error, connection_id, parse_model_route, resolve_anthropic_base_url,
 )
 
 log = logging.getLogger(__name__)
@@ -52,120 +42,186 @@ _CATALOG_HTTP_TIMEOUT_SEC = 20.0
 def _provider_label_from_model_id(model_id: str) -> str:
     prefix = str(model_id or "").split("/", 1)[0].strip().lower()
     return {
-        "anthropic": "Anthropic",
-        "openai": "OpenAI",
-        "google": "Google",
-        "meta-llama": "Meta",
-        "x-ai": "xAI",
-        "qwen": "Qwen",
-        "mistralai": "Mistral",
-        "deepseek": "DeepSeek",
-        "z-ai": "Z.ai (GLM)",
-        "perplexity": "Perplexity",
+        "anthropic": "Anthropic", "openai": "OpenAI", "google": "Google", "meta-llama": "Meta",
+        "x-ai": "xAI", "qwen": "Qwen", "mistralai": "Mistral", "deepseek": "DeepSeek",
+        "z-ai": "Z.ai (GLM)", "perplexity": "Perplexity",
     }.get(prefix, prefix.title() if prefix else "Other")
 
 
 def _tagged_model_value(provider_id: str, model_id: str) -> str:
     model_value = str(model_id or "").strip()
-    if provider_id == "openrouter":
-        return model_value
-    return f"{provider_id}::{model_value}"
+    return model_value if provider_id == "openrouter" else f"{provider_id}::{model_value}"
 
 
 def _build_model_catalog_entry(
-    provider_id: str,
-    provider_label: str,
-    model_id: str,
-    display_name: str,
-    source: str | None = None,
-) -> dict[str, str]:
+    provider_id: str, provider_label: str, model_id: str, display_name: str, source: str | None = None,
+) -> dict:
     raw_id = str(model_id or "").strip()
     name = str(display_name or "").strip() or raw_id
     source_label = source or provider_label
     return {
-        "provider_id": provider_id,
-        "provider": provider_label,
-        "source": source_label,
-        "id": raw_id,
-        "name": name,
-        "value": _tagged_model_value(provider_id, raw_id),
+        "provider_id": provider_id, "provider": provider_label, "source": source_label,
+        "id": raw_id, "name": name, "value": _tagged_model_value(provider_id, raw_id),
         "label": f"{source_label} · {name}",
     }
 
 
-async def _fetch_openrouter_model_catalog(
-    client: httpx.AsyncClient,
-    api_key: str,
-) -> list[dict[str, str]]:
-    response = await client.get(
-        "https://openrouter.ai/api/v1/models",
-        headers={"Authorization": f"Bearer {api_key}"},
-    )
-    response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+def _pos_int(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
-    models: list[dict[str, str]] = []
-    for item in raw_models:
+
+def _copilot_catalog_version() -> str:
+    try:
+        from ouroboros.copilot_model_limits import CATALOG_VERSION
+        return str(CATALOG_VERSION or "2026-08-01")
+    except Exception:
+        return "2026-08-01"
+
+
+def _copilot_item_caps(item: dict) -> dict:
+    try:
+        from ouroboros.copilot_model_limits import catalog_item_capabilities
+        raw = catalog_item_capabilities(item) or {}
+    except (ImportError, AttributeError):
+        return {}
+    out: dict = {}
+    for key in ("context_window", "max_input_tokens", "max_output_tokens"):
+        if _pos_int(raw.get(key)):
+            out[key] = int(raw[key])
+    if isinstance(raw.get("pricing_tiers"), dict):
+        if tiers := {str(k): int(v) for k, v in raw["pricing_tiers"].items() if _pos_int(v)}:
+            out["pricing_tiers"] = tiers
+    if isinstance(raw.get("reasoning_efforts"), list) and raw["reasoning_efforts"]:
+        out["reasoning_efforts"] = [str(x).strip().lower() for x in raw["reasoning_efforts"] if str(x).strip()]
+    if isinstance(raw.get("reasoning_off_supported"), bool):
+        out["reasoning_off_supported"] = raw["reasoning_off_supported"]
+    if out:
+        out["capability_source"] = str(raw.get("capability_source") or "copilot_catalog")
+    return out
+
+
+async def _fetch_openrouter_model_catalog(client: httpx.AsyncClient, api_key: str) -> list[dict]:
+    response = await client.get("https://openrouter.ai/api/v1/models", headers={"Authorization": f"Bearer {api_key}"})
+    response.raise_for_status()
+    models: list[dict] = []
+    for item in (response.json().get("data", []) or []):
         model_id = str(item.get("id", "") or "").strip()
         if not model_id or "/" not in model_id:
             continue
-        models.append(
-            _build_model_catalog_entry(
-                "openrouter",
-                _provider_label_from_model_id(model_id),
-                model_id,
-                str(item.get("name", "") or "").strip() or model_id.split("/", 1)[1],
-                source="OpenRouter",
-            )
-        )
+        models.append(_build_model_catalog_entry(
+            "openrouter", _provider_label_from_model_id(model_id), model_id,
+            str(item.get("name", "") or "").strip() or model_id.split("/", 1)[1], source="OpenRouter",
+        ))
     return models
 
 
-def _decision_entry(entry: dict[str, str], protocol: str) -> dict[str, str]:
+def _decision_entry(entry: dict, protocol: str) -> dict:
     """A Decisions-modality model: listed apart from chat pickers (``decision_models``)."""
     return {**entry, "modality": "decisions", "decision_protocol": protocol}
 
 
 def _is_anthropic_foundry_deployment(item: dict) -> bool:
-    model_name = str(item.get("model") or item.get("id") or "").strip().lower()
-    return model_name.startswith("claude") or "anthropic" in model_name
+    model_name = str(item.get("model") or item.get("model_name") or item.get("id") or "").strip().lower()
+    return str(item.get("publisher") or "").strip().lower() == "anthropic" or model_name.startswith("claude") or "anthropic" in model_name
 
 
-async def _fetch_azure_foundry_deployments(
-    client: httpx.AsyncClient,
-    origin: str,
-    api_key: str,
-) -> list[dict] | None:
+def _foundry_item_caps(dep: dict, cached: dict) -> dict:
+    out: dict = {}
+    for key, alt in (("context_window", "max_context_window"), ("max_input_tokens", ""), ("max_output_tokens", "")):
+        if val := _pos_int(dep.get(key)) or (_pos_int(dep.get(alt)) if alt else 0):
+            out[key] = val
+    if isinstance(dep.get("pricing_tiers"), dict):
+        if tiers := {str(k): int(v) for k, v in dep["pricing_tiers"].items() if _pos_int(v)}:
+            out["pricing_tiers"] = tiers
+    if isinstance(dep.get("reasoning_efforts"), list):
+        out["reasoning_efforts"] = [str(x).strip().lower() for x in dep["reasoning_efforts"] if str(x).strip()]
+    if isinstance(dep.get("reasoning_off_supported"), bool):
+        out["reasoning_off_supported"] = dep["reasoning_off_supported"]
+    probe_ok = isinstance(dep.get("thinking_probe"), dict) and dep["thinking_probe"].get("status") == "ok"
+    out["capability_source"] = str(dep.get("capability_source") or cached.get("capability_source") or (
+        "foundry_catalog" if probe_ok or "reasoning_efforts" in out else "foundry_catalog_unprobed"
+    )).strip()
+    observed = (dep.get("observed_at") or dep.get("limits_observed_at")
+                or (dep.get("thinking_probe") or {}).get("probed_at")
+                or cached.get("observed_at") or cached.get("refreshed_at"))
+    if isinstance(observed, str) and observed.strip():
+        out["observed_at"] = observed.strip()
+    return out
+
+
+def _foundry_cached_dep_map(cached: dict | None) -> dict[str, dict]:
+    raw = cached.get("deployments") if isinstance(cached, dict) else None
+    if isinstance(raw, dict):
+        return {d: {**v, "id": d} for k, v in raw.items() if isinstance(v, dict) and (d := str(v.get("id") or v.get("deployment_id") or k).strip())}
+    if isinstance(raw, list):
+        return {d: v for v in raw if isinstance(v, dict) and (d := str(v.get("id") or v.get("deployment_id") or "").strip())}
+    return {}
+
+
+def _overlay_foundry_caps(entry: dict, dep_id: str, cached: dict | None, cached_deps: dict[str, dict], use_cache: bool) -> dict:
+    if dep := cached_deps.get(dep_id):
+        entry.update(_foundry_item_caps(dep, cached or {}))
+    elif use_cache:
+        entry["capability_source"] = "foundry_catalog_unprobed"
+    return entry
+
+
+def _foundry_entries_from_cached(cached: dict, provider_id: str, provider_label: str, *, anthropic: bool) -> list[dict]:
+    models: list[dict] = []
+    for dep in _foundry_cached_dep_map(cached).values():
+        dep_id = str(dep.get("id") or dep.get("deployment_id") or "").strip()
+        if not dep_id or str(dep.get("status") or "succeeded").strip().lower() not in {"", "succeeded", "active"} or anthropic != _is_anthropic_foundry_deployment(dep):
+            continue
+        entry = {**_build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id), **_foundry_item_caps(dep, cached)}
+        if anthropic:
+            models.append(entry)
+            continue
+        base_model = str(dep.get("model") or dep.get("model_name") or dep_id).strip()
+        if protocol := foundry_decision_protocol(base_model):
+            models.append(_decision_entry(entry, protocol))
+        caps = dep.get("capabilities") if isinstance(dep.get("capabilities"), dict) else {}
+        tasks = [str(t).strip().lower() for t in (dep.get("inference_tasks") or []) if str(t).strip()]
+        chat_false = dep.get("chat_completion") is False or str(caps.get("chat_completion")).strip().lower() == "false"
+        embed_true = dep.get("embeddings") is True or str(caps.get("embeddings")).strip().lower() == "true"
+        if chat_false or embed_true or protocol == "systemone":
+            continue
+        if (tasks and not ({"chat-completion", "responses", "messages"} & set(tasks))) or (
+            not tasks and (_is_likely_non_chat_probe_model(base_model) or "decision" in base_model.lower())
+        ):
+            continue
+        models.append(entry)
+    return models
+
+
+async def _load_foundry_cached(drive_root, origin: str) -> dict | None:
+    try:
+        import ouroboros.foundry_model_catalog as fmc
+    except ImportError:
+        return None
+    cached = await asyncio.to_thread(fmc.read_cached_foundry_catalog, drive_root if drive_root is not None else DATA_DIR, origin)
+    return cached if isinstance(cached, dict) else None
+
+
+async def _fetch_azure_foundry_deployments(client: httpx.AsyncClient, origin: str, api_key: str) -> list[dict] | None:
     headers = {"api-key": api_key} if str(api_key or "").strip() else None
-    response = await client.get(
-        f"{origin}/openai/deployments?api-version={AZURE_DEPLOYMENTS_API_VERSION}",
-        headers=headers,
-    )
+    response = await client.get(f"{origin}/openai/deployments?api-version={AZURE_DEPLOYMENTS_API_VERSION}", headers=headers)
     if getattr(response, "status_code", 200) == 404:
         return None
     response.raise_for_status()
-    raw = (response.json() or {}).get("data", []) or []
     return [
-        item for item in raw
-        if isinstance(item, dict)
-        and str(item.get("id") or "").strip()
+        item for item in ((response.json() or {}).get("data", []) or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
         and str(item.get("status") or "succeeded").strip().lower() == "succeeded"
     ]
 
 
-async def _fetch_azure_foundry_model_meta(
-    client: httpx.AsyncClient,
-    origin: str,
-    api_key: str,
-) -> dict[str, dict]:
+async def _fetch_azure_foundry_model_meta(client: httpx.AsyncClient, origin: str, api_key: str) -> dict[str, dict]:
     headers = {"api-key": api_key} if str(api_key or "").strip() else None
     try:
         response = await client.get(f"{origin}/openai/v1/models", headers=headers)
         if getattr(response, "status_code", 200) != 200:
             return {}
-        raw = (response.json() or {}).get("data", []) or []
-        return {str(item.get("id") or "").strip(): item for item in raw if isinstance(item, dict) and item.get("id")}
+        return {str(i.get("id") or "").strip(): i for i in ((response.json() or {}).get("data", []) or []) if isinstance(i, dict) and i.get("id")}
     except Exception:
         return {}
 
@@ -178,26 +234,36 @@ async def _fetch_openai_compatible_model_catalog(
     base_url: str,
     *,
     record_image_input: bool = False,
-) -> list[dict[str, str]]:
+    drive_root=None,
+    use_cache: bool = False,
+    persist_copilot_snapshot: bool = False,
+    copilot_snapshot_status: dict | None = None,
+) -> list[dict]:
     api_root = str(base_url or "").rstrip("/")
     if not api_root:
         return []
 
     origin = _azure_foundry_origin(api_root, expected_suffix="/openai/v1") if provider_id == "openai-compatible" else ""
     if origin:
+        cached = await _load_foundry_cached(drive_root, origin) if use_cache else None
+        if use_cache and cached is not None and cached.get("listing_complete") is True:
+            return _foundry_entries_from_cached(cached, provider_id, provider_label, anthropic=False)
         deployments = await _fetch_azure_foundry_deployments(client, origin, api_key)
         if deployments is not None:
             meta_by_id = await _fetch_azure_foundry_model_meta(client, origin, api_key)
-            models: list[dict[str, str]] = []
+            cached_deps = _foundry_cached_dep_map(cached)
+            models: list[dict] = []
             matched_rows: list[dict] = []
             for item in deployments:
                 if _is_anthropic_foundry_deployment(item):
                     continue
                 dep_id = str(item.get("id") or "").strip()
                 base_model = str(item.get("model") or dep_id).strip()
-                entry = _build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id)
-                protocol = foundry_decision_protocol(base_model)
-                if protocol:
+                entry = _overlay_foundry_caps(
+                    _build_model_catalog_entry(provider_id, provider_label, dep_id, dep_id),
+                    dep_id, cached, cached_deps, use_cache,
+                )
+                if protocol := foundry_decision_protocol(base_model):
                     models.append(_decision_entry(entry, protocol))
                 meta = meta_by_id.get(base_model) or meta_by_id.get(dep_id) or {}
                 caps = meta.get("capabilities")
@@ -211,7 +277,6 @@ async def _fetch_openai_compatible_model_catalog(
                 models.append(entry)
             if record_image_input and matched_rows:
                 from ouroboros.vision_routing import record_catalog_image_input
-
                 await asyncio.to_thread(
                     record_catalog_image_input, provider_id, api_root, matched_rows,
                     source=f"the {provider_label} /models catalog", api_key=api_key,
@@ -219,22 +284,42 @@ async def _fetch_openai_compatible_model_catalog(
             return models
 
     from ouroboros.net_transport import copilot_compatible_headers
-    base_headers = copilot_compatible_headers(api_root, api_key)
+    is_copilot = "githubcopilot.com" in api_root.lower()
+    base_headers = dict(copilot_compatible_headers(api_root, api_key) or {})
+    if is_copilot:
+        base_headers["X-GitHub-Api-Version"] = _copilot_catalog_version()
     headers = ({**base_headers, "Authorization": f"Bearer {api_key}"} if str(api_key or "").strip()
                else (base_headers or None))
     response = await client.get(f"{api_root}/models", headers=headers)
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+    payload = response.json()
+    raw_models = (payload.get("data", []) or []) if isinstance(payload, dict) else []
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
-
         await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, raw_models,
                                 source=f"the {provider_label} /models catalog", api_key=api_key if headers else "")
+    if persist_copilot_snapshot and is_copilot and isinstance(payload, dict):
+        from ouroboros import capability_evidence as ce
+        if callable(record_copilot := getattr(ce, "record_copilot_catalog_snapshot", None)):
+            try:
+                stored = await asyncio.to_thread(
+                    record_copilot, drive_root if drive_root is not None else DATA_DIR,
+                    base_url=api_root, api_key=api_key, payload=payload, raise_on_error=True,
+                )
+                if copilot_snapshot_status is not None:
+                    copilot_snapshot_status["attempted"] = True
+                    copilot_snapshot_status["stored"] = int(copilot_snapshot_status.get("stored") or 0) + int(stored or 0)
+            except Exception as exc:
+                log.warning("copilot_catalog_snapshot_failed error=%s", exc)
+                if copilot_snapshot_status is not None:
+                    copilot_snapshot_status["attempted"] = True
+                    copilot_snapshot_status["saved"] = False
+                    copilot_snapshot_status.setdefault("errors", []).append(
+                        f"Copilot capability snapshot could not be saved ({type(exc).__name__}: {exc})"
+                    )
 
     models = []
-    is_copilot = "githubcopilot.com" in api_root.lower()
     for item in raw_models:
         model_id = str(item.get("id", "") or "").strip()
         if not model_id:
@@ -243,15 +328,15 @@ async def _fetch_openai_compatible_model_catalog(
                                            str(item.get("name", "") or "").strip() or model_id)
         caps = item.get("capabilities")
         if is_copilot:
-            protocol = listed_decision_protocol(item)
-            if protocol:  # a row may serve both wires: its chat side still faces the chat predicate
+            if protocol := listed_decision_protocol(item):
                 models.append(_decision_entry(entry, protocol))
             if isinstance(caps, dict) and str(caps.get("type") or "").strip().lower() == "embeddings":
                 continue
             endpoints = item.get("supported_endpoints")
             if isinstance(endpoints, list) and endpoints and not ({"/chat/completions", "/responses"} & set(endpoints)):
                 continue
-        elif isinstance(caps, dict) and caps.get("chat_completion") is False:  # e.g. Azure base rows on fallback
+            entry.update(_copilot_item_caps(item))
+        elif isinstance(caps, dict) and caps.get("chat_completion") is False:
             continue
         models.append(entry)
     return models
@@ -263,94 +348,55 @@ async def _fetch_anthropic_model_catalog(
     *,
     base_url: str = "",
     record_image_input: bool = False,
-) -> list[dict[str, str]]:
+    drive_root=None,
+    use_cache: bool = False,
+) -> list[dict]:
     api_root = resolve_anthropic_base_url(base_url)
     origin = _azure_foundry_origin(api_root, expected_suffix="/anthropic/v1")
     if origin:
+        cached = await _load_foundry_cached(drive_root, origin) if use_cache else None
+        if use_cache and cached is not None and cached.get("listing_complete") is True:
+            return _foundry_entries_from_cached(cached, "anthropic", "Anthropic", anthropic=True)
         deployments = await _fetch_azure_foundry_deployments(client, origin, api_key)
         if deployments is not None:
-            models = [
-                _build_model_catalog_entry("anthropic", "Anthropic", str(item["id"]).strip(), str(item["id"]).strip())
-                for item in deployments
-                if _is_anthropic_foundry_deployment(item)
+            cached_deps = _foundry_cached_dep_map(cached)
+            return [
+                _overlay_foundry_caps(_build_model_catalog_entry("anthropic", "Anthropic", d, d), d, cached, cached_deps, use_cache)
+                for item in deployments if _is_anthropic_foundry_deployment(item) and (d := str(item["id"]).strip())
             ]
-            return models
 
-    response = await client.get(
-        f"{api_root}/models",
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-        },
-    )
+    response = await client.get(f"{api_root}/models", headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"})
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
-
+    raw_models = (response.json().get("data", []) or [])
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
-
         await asyncio.to_thread(record_catalog_image_input, "anthropic", api_root,
                                 raw_models, source="the Anthropic /models catalog", api_key=api_key)
-
-    models: list[dict[str, str]] = []
-    for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id:
-            continue
-        models.append(
-            _build_model_catalog_entry(
-                "anthropic",
-                "Anthropic",
-                model_id,
-                str(item.get("display_name", "") or item.get("name", "") or "").strip() or model_id,
-            )
+    return [
+        _build_model_catalog_entry(
+            "anthropic", "Anthropic", model_id,
+            str(item.get("display_name", "") or item.get("name", "") or "").strip() or model_id,
         )
-    return models
+        for item in raw_models if (model_id := str(item.get("id", "") or "").strip())
+    ]
 
 
 async def _fetch_gigachat_model_catalog(
-    credentials: str,
-    scope: str,
-    base_url: str,
-    verify_ssl_certs: bool,
-    user: str = "",
-    password: str = "",
-) -> list[dict[str, str]]:
-    """List GigaChat models via the `gigachat` library (not OpenAI-compatible).
-
-    Auth is either an authorization key (OAuth) or user/password. Uses the
-    library's native async client so no blocking call / thread offload is needed
-    (the catalog loader stays fully async and fork-safe). Failures propagate to
-    the loader, which degrades gracefully per-provider.
-    """
+    credentials: str, scope: str, base_url: str, verify_ssl_certs: bool, user: str = "", password: str = "",
+) -> list[dict]:
+    """List GigaChat models via the native async ``gigachat`` client."""
     from gigachat import GigaChatAsyncClient
 
     kwargs: dict = {"scope": scope or "GIGACHAT_API_PERS", "verify_ssl_certs": verify_ssl_certs}
-    bundle = extra_ca_bundle()
-    if bundle:
+    if bundle := extra_ca_bundle():
         kwargs["ca_bundle_file"] = bundle
-    if credentials:
-        kwargs["credentials"] = credentials
-    if user:
-        kwargs["user"] = user
-    if password:
-        kwargs["password"] = password
-    if base_url:
-        kwargs["base_url"] = base_url
-
+    for key, val in (("credentials", credentials), ("user", user), ("password", password), ("base_url", base_url)):
+        if val:
+            kwargs[key] = val
     async with GigaChatAsyncClient(**kwargs) as client:
         result = await client.aget_models()
-
-    entries: list[dict[str, str]] = []
-    for model in getattr(result, "data", None) or []:
-        model_id = str(getattr(model, "id_", "") or "").strip()
-        if not model_id:
-            continue
-        entries.append(
-            _build_model_catalog_entry("gigachat", "GigaChat", model_id, model_id)
-        )
-    return entries
+    return [_build_model_catalog_entry("gigachat", "GigaChat", mid, mid)
+            for m in (getattr(result, "data", None) or []) if (mid := str(getattr(m, "id_", "") or "").strip())]
 
 
 # The catalog label of each kind's built-in items (OpenRouter items carry their vendor).
@@ -358,23 +404,35 @@ _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSe
                    "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
-def _connection_loader(kind: str, target: dict, record_image_input: bool):
+def _connection_loader(
+    kind: str, target: dict, record_image_input: bool, *, drive_root=None, use_cache: bool = False,
+    persist_copilot_snapshot: bool = False, copilot_snapshot_status: dict | None = None,
+):
     """The live ``/models`` read of one connection, from its resolved target (key and endpoint)."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
     if kind == "openrouter":
         return lambda client: _fetch_openrouter_model_catalog(client, key)
     if kind == "anthropic":
         extra = {"base_url": base} if base and base != ANTHROPIC_BASE_URL else {}
-        return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input, **extra)
+        cache_kw = {"drive_root": drive_root, "use_cache": True} if use_cache else {}
+        return lambda client: _fetch_anthropic_model_catalog(
+            client, key, record_image_input=record_image_input, **extra, **cache_kw)
     if kind == "gigachat":
-        # GigaChat isn't OpenAI-compatible; the loader ignores the shared httpx
-        # client and uses the gigachat library directly (auth via key or basic).
         return lambda _client: _fetch_gigachat_model_catalog(
             key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
-    # MiniMax, DeepSeek, Z.ai, Cloud.ru and every compatible server serve an
-    # OpenAI-compatible GET /models on the connection's own endpoint.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
-    return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
+    cache_kw = (
+        {
+            "drive_root": drive_root,
+            "use_cache": use_cache,
+            "persist_copilot_snapshot": persist_copilot_snapshot,
+            "copilot_snapshot_status": copilot_snapshot_status,
+        }
+        if (use_cache or persist_copilot_snapshot) and kind == "openai-compatible"
+        else {}
+    )
+    return lambda client: _fetch_openai_compatible_model_catalog(
+        client, kind, _CATALOG_LABELS[kind], key, base, **record, **cache_kw)
 
 
 def _labelled_loader(loader, kind: str, name: str, display: str):
@@ -394,10 +452,9 @@ def _labelled_loader(loader, kind: str, name: str, display: str):
 
 
 def _provider_specs(
-    settings: dict,
-    *,
-    record_image_input: bool = False,
-) -> list[tuple[str, Callable[[httpx.AsyncClient], Awaitable[list[dict[str, str]]]]]]:
+    settings: dict, *, record_image_input: bool = False, drive_root=None, use_cache: bool = False,
+    persist_copilot_snapshot: bool = False, copilot_snapshot_status: dict | None = None,
+) -> list[tuple[str, Callable[[httpx.AsyncClient], Awaitable[list[dict]]]]]:
     """One catalog read per connection that can serve (built-in and named), keyed by its source id."""
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
@@ -410,54 +467,39 @@ def _provider_specs(
             target = resolve_target(f"{connection_id(kind, name)}::catalog", settings)
         except ConnectionUnavailable:
             continue
-        # A compatible endpoint lists its models with or without a key (the legacy base too).
         if target.get("base_url") if kind == "openai-compatible" else connection_configured(route, settings.get, rows):
             specs.append((connection_id(kind, name), _labelled_loader(
-                _connection_loader(kind, target, record_image_input), kind, name, connection_display(kind, name, rows))))
+                _connection_loader(
+                    kind, target, record_image_input, drive_root=drive_root, use_cache=use_cache,
+                    persist_copilot_snapshot=persist_copilot_snapshot,
+                    copilot_snapshot_status=copilot_snapshot_status,
+                ),
+                kind, name, connection_display(kind, name, rows))))
     return specs
 
 
 def _catalog_error_stage(exc: Exception) -> str:
-    if isinstance(exc, httpx.TimeoutException):
-        return "timeout"
-    if isinstance(exc, httpx.ConnectError):
-        return "connect"
-    if isinstance(exc, httpx.HTTPStatusError):
-        return "http"
-    if isinstance(exc, httpx.TransportError):
-        return "transport"
-    if isinstance(exc, ValueError):
-        return "parse"
+    for cls, stage in ((httpx.TimeoutException, "timeout"), (httpx.ConnectError, "connect"),
+                       (httpx.HTTPStatusError, "http"), (httpx.TransportError, "transport"), (ValueError, "parse")):
+        if isinstance(exc, cls):
+            return stage
     return "error"
 
 
 async def _load_provider(
-    client: httpx.AsyncClient,
-    provider_id: str,
-    loader: Callable[[httpx.AsyncClient], Awaitable[list[dict[str, str]]]],
-) -> tuple[str, list[dict[str, str]], str, str, int]:
+    client: httpx.AsyncClient, provider_id: str, loader: Callable[[httpx.AsyncClient], Awaitable[list[dict]]],
+) -> tuple[str, list[dict], str, str, int]:
     started = time.perf_counter()
     log.info("model_catalog provider=%s stage=start", provider_id)
     try:
         items = await loader(client)
         duration_ms = int((time.perf_counter() - started) * 1000)
-        log.info(
-            "model_catalog provider=%s stage=success duration_ms=%s item_count=%s",
-            provider_id,
-            duration_ms,
-            len(items),
-        )
+        log.info("model_catalog provider=%s stage=success duration_ms=%s item_count=%s", provider_id, duration_ms, len(items))
         return provider_id, items, "", "", duration_ms
     except Exception as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
         stage = _catalog_error_stage(exc)
-        log.warning(
-            "model_catalog provider=%s stage=%s duration_ms=%s error=%s",
-            provider_id,
-            stage,
-            duration_ms,
-            exc,
-        )
+        log.warning("model_catalog provider=%s stage=%s duration_ms=%s error=%s", provider_id, stage, duration_ms, exc)
         return provider_id, [], str(exc), stage, duration_ms
 
 
@@ -570,46 +612,37 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "") -> di
     return result
 
 
-async def api_model_catalog(_request: Request) -> JSONResponse:
-    query = _request.query_params if _request is not None else {}
-    source_id = str(query.get("source_id") or "").strip()
-    profile_id = str(query.get("credential_profile_id") or "").strip()
-    if profile_id and not source_id:
-        return json_error("credential_profile_id requires source_id", 400)
-    subscription = await asyncio.to_thread(_subscription_model_catalog, source_id, profile_id)
-    if source_id:
-        return JSONResponse(subscription)
-    settings = load_settings()
+async def _build_model_catalog_payload(
+    request: Request | None, *, settings: dict | None = None, drive_root=None,
+    persist_copilot_snapshot: bool = False, copilot_snapshot_status: dict | None = None,
+) -> dict:
+    subscription = await asyncio.to_thread(_subscription_model_catalog, "", "")
+    settings = load_settings() if settings is None else settings
+    root = drive_root if drive_root is not None else (request_drive_root(request) if request is not None else DATA_DIR)
     items = list(subscription["items"])
     errors = list(subscription["errors"])
     seen_values: set[str] = set()
-    specs = _provider_specs(settings, record_image_input=True)
+    specs = _provider_specs(
+        settings, record_image_input=True, drive_root=root, use_cache=True,
+        persist_copilot_snapshot=persist_copilot_snapshot,
+        copilot_snapshot_status=copilot_snapshot_status,
+    )
 
     timeout = httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC)
     try:
         verify = verify_kwargs()
     except ExtraCaBundleError as exc:
-        # A misconfigured trust bundle is a fact for the owner to read, not a bare 500:
-        # keep the engine catalog, name the setting, skip the API providers this turn.
         errors.append({"provider_id": "extra_ca_bundle", "error": str(exc), "stage": "trust", "duration_ms": 0})
         results = []
     else:
         async with httpx.AsyncClient(timeout=timeout, **verify) as client:
-            results = await asyncio.gather(*[
-                _load_provider(client, provider_id, loader)
-                for provider_id, loader in specs
-            ])
+            results = await asyncio.gather(*[_load_provider(client, pid, loader) for pid, loader in specs])
 
     decision_models: list[dict] = []
     seen_decisions: set[str] = set()
     for provider_id, provider_items, error, stage, duration_ms in results:
         if error:
-            errors.append({
-                "provider_id": provider_id,
-                "error": error,
-                "stage": stage,
-                "duration_ms": duration_ms,
-            })
+            errors.append({"provider_id": provider_id, "error": error, "stage": stage, "duration_ms": duration_ms})
             continue
         for item in provider_items:
             value = str(item.get("value", "") or "")
@@ -622,54 +655,84 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
 
     for listed in (items, decision_models):
         listed.sort(key=lambda item: (item.get("provider", "").lower(), item.get("name", "").lower()))
-    return JSONResponse({
-        **subscription,
-        "items": items,
-        "decision_models": decision_models,
-        "errors": errors,
-    })
+    return {**subscription, "items": items, "decision_models": decision_models, "errors": errors}
+
+
+async def api_model_catalog(_request: Request) -> JSONResponse:
+    query = _request.query_params if _request is not None else {}
+    source_id = str(query.get("source_id") or "").strip()
+    profile_id = str(query.get("credential_profile_id") or "").strip()
+    if profile_id and not source_id:
+        return json_error("credential_profile_id requires source_id", 400)
+    if source_id:
+        return JSONResponse(await asyncio.to_thread(_subscription_model_catalog, source_id, profile_id))
+    return JSONResponse(await _build_model_catalog_payload(_request))
+
+
+async def api_model_catalog_refresh(request: Request) -> JSONResponse:
+    from ouroboros.gateway.widget_assets import _from_parent_page
+    if not _from_parent_page(request):
+        return json_error("Cross-origin requests are forbidden.", 403, reason_code="cross_origin_forbidden")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return json_error("Expected application/json.", 400, reason_code="invalid_request_body")
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return json_error("Expected a valid JSON object.", 400, reason_code="invalid_request_body")
+    from ouroboros.gateway.management_contracts import ModelCatalogRefreshRequest
+    from ouroboros.gateway.schema import validate_ingress
+    if schema_errors := validate_ingress(body, ModelCatalogRefreshRequest):
+        return json_error(f"invalid request body: {schema_errors[0]}", 400, schema_errors=schema_errors[:8])
+    drive_root, settings = request_drive_root(request), load_settings()
+    try:
+        import ouroboros.foundry_model_catalog as fmc
+        summary = await asyncio.to_thread(
+            fmc.refresh_foundry_catalog, drive_root, settings=settings,
+            connection=str(body.get("connection") or "").strip(), model=str(body.get("model") or "").strip(),
+            probe_thinking=bool(body.get("probe_thinking", True)), force_probe=bool(body.get("force_probe", False)),
+        )
+    except (ImportError, OSError, TimeoutError) as exc:
+        summary = {"ok": False, "saved": False, "error": str(exc), "errors": [str(exc)],
+                   "probed": 0, "probed_confirmed": 0, "probed_failed": 0}
+    copilot_status: dict = {"attempted": False, "saved": True, "stored": 0, "errors": []}
+    payload = await _build_model_catalog_payload(
+        request, settings=settings, drive_root=drive_root,
+        persist_copilot_snapshot=True, copilot_snapshot_status=copilot_status,
+    )
+    final_summary = dict(summary) if isinstance(summary, dict) else {}
+    if copilot_status.get("attempted"):
+        final_summary["copilot_saved"] = bool(copilot_status.get("saved", True))
+        final_summary["copilot_stored"] = int(copilot_status.get("stored") or 0)
+        if not copilot_status.get("saved", True):
+            final_summary["saved"] = False
+            final_summary["ok"] = False
+            existing_errs = list(final_summary.get("errors") or [])
+            existing_errs.extend(copilot_status.get("errors") or [])
+            final_summary["errors"] = existing_errs
+    return JSONResponse({**payload, "refresh_summary": final_summary})
 
 
 async def api_local_model_start(request: Request) -> JSONResponse:
     try:
         body = await request.json()
-        source = body.get("source", "").strip()
-        filename = body.get("filename", "").strip()
-        port = int(body.get("port", 8766))
-        n_gpu_layers = int(body.get("n_gpu_layers", -1))
-        n_ctx = int(body.get("n_ctx", 0))
+        source, filename = body.get("source", "").strip(), body.get("filename", "").strip()
+        port, n_gpu_layers, n_ctx = int(body.get("port", 8766)), int(body.get("n_gpu_layers", -1)), int(body.get("n_ctx", 0))
         chat_format = body.get("chat_format", "").strip()
-
         if not source:
             return JSONResponse({"error": "source is required"}, status_code=400)
-
         from ouroboros.local_model import get_manager, _get_runtime_hint
         mgr = get_manager()
-
         if mgr.is_running:
             return JSONResponse({"error": "Local model server is already running"}, status_code=409)
-
-        # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
-        # This prevents users from waiting through a large download only to hit an
-        # install error at the end.
-        # Run in a thread to avoid blocking the async event loop (subprocess.run, 15s timeout).
-        runtime_ok = await asyncio.to_thread(mgr.check_runtime)
-        if not runtime_ok:
-            return JSONResponse(
-                {
-                    "error": "runtime_missing",
-                    "message": (
-                        "llama-cpp-python is not installed. "
-                        "Use the 'Install Local Runtime' button to install it first."
-                    ),
-                    "hint": _get_runtime_hint(),
-                },
-                status_code=412,
-            )
-
-        # Download can be slow, run in thread to not block the async event loop
+        if not await asyncio.to_thread(mgr.check_runtime):
+            return JSONResponse({
+                "error": "runtime_missing",
+                "message": "llama-cpp-python is not installed. Use the 'Install Local Runtime' button to install it first.",
+                "hint": _get_runtime_hint(),
+            }, status_code=412)
         model_path = await asyncio.to_thread(mgr.download_model, source, filename)
-
         mgr.start_server(model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
                          chat_format=chat_format, source=source, filename=filename)
         return JSONResponse({"status": "starting", "model_path": model_path})
@@ -690,9 +753,6 @@ async def api_local_model_status(request: Request) -> JSONResponse:
     try:
         from ouroboros.local_model import get_manager
         mgr = get_manager()
-        # If runtime status is still unknown and no operation is running,
-        # run a quick probe so the Settings page can surface the Install button
-        # on the very first poll — before the user clicks Start.
         if mgr._runtime_status == "unknown" and mgr.get_status() == "offline":
             await asyncio.to_thread(mgr.check_runtime)
         return JSONResponse({**mgr.status_dict(), "settings_application": mgr.settings_application(load_settings())})
@@ -706,8 +766,7 @@ async def api_local_model_test(request: Request) -> JSONResponse:
         mgr = get_manager()
         if not mgr.is_running:
             return json_error("Local model server is not running", 400)
-        result = mgr.test_tool_calling()
-        return JSONResponse(result)
+        return JSONResponse(mgr.test_tool_calling())
     except Exception as e:
         return json_exception(e)
 
@@ -722,7 +781,7 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             return json_error("baseUrl is required", 400)
         async with httpx.AsyncClient(timeout=10.0, **verify_kwargs()) as client:
             models = await _fetch_openai_compatible_model_catalog(
-                client, "openai-compatible", "OpenAI-compatible", api_key, base_url
+                client, "openai-compatible", "OpenAI-compatible", api_key, base_url, use_cache=False
             )
         model_ids = [parse_model_route(m["value"]).model for m in models
                      if m.get("value") and m.get("modality") != "decisions"]
@@ -974,23 +1033,12 @@ async def api_provider_test(request: Request) -> JSONResponse:
 
 
 async def api_local_model_install_runtime(request: Request) -> JSONResponse:
-    """Start an async install of llama-cpp-python into the app-managed interpreter.
-
-    The install runs in a background thread tracked on the manager.  Callers
-    should poll ``/api/local-model/status`` and watch ``runtime_status``:
-
-    - ``"installing"``   — install in progress
-    - ``"install_ok"``   — install succeeded; caller may now start the model
-    - ``"install_error"``— install failed; ``runtime_install_log`` has details
-    """
+    """Start an async install of llama-cpp-python; callers poll ``/api/local-model/status``."""
     try:
         from ouroboros.local_model import get_manager
         mgr = get_manager()
-
-        current = mgr._runtime_status
-        if current == "installing":
+        if mgr._runtime_status == "installing":
             return JSONResponse({"status": "already_installing"})
-
         mgr.install_runtime()
         return JSONResponse({"status": "installing"})
     except Exception as e:

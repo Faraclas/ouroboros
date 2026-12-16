@@ -123,9 +123,6 @@ def _inspect_closed_projects(root: pathlib.Path) -> Tuple[Dict[str, List[int]], 
     from ouroboros import memory_index, projects_registry
     from ouroboros.project_facts import project_closure_brief_path
 
-    reg_path = root / "state" / "projects.json"
-    if not reg_path.exists():
-        return {}, set(), True
     try:
         rows = projects_registry.list_reserved_projects(root, strict=True)
     except Exception:

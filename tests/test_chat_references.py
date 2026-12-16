@@ -95,6 +95,8 @@ def test_reply_to_authored_completion_mirror_quotes_the_shown_answer(tmp_path, m
     from tests._context_shared import _make_health_env
     bridge, echoes = _web_bridge(tmp_path, monkeypatch)
     answer = "ACTUAL AUTHORED ANSWER:\n\n the exact result the owner sees. " + "more " * 60
+    from ouroboros.projects_registry import create_project
+    create_project(tmp_path, "Project")  # a completion summary is Project history: the registry must exist
     stored = message_bus.log_chat("system", 1, 0, "Project / Done / open room", ts="2026-10-17T08:00:00Z",
                                   record_type="project_completion_summary",
                                   message_meta={"completion_answer": answer, "project_id": "project-a"})

@@ -20,16 +20,15 @@ from tests._store_shared import delete_result, result_exists, result_signature, 
 pytestmark = pytest.mark.serial
 
 
-def test_registry_loss_blocks_admission_until_reconstruction_with_new_identity(tmp_path, monkeypatch):
+def test_exact_registry_loss_restores_the_same_incarnation_and_stays_unavailable_until_then(tmp_path, monkeypatch):
     from ouroboros.project_admission import project_scope_admission
     from supervisor import state
 
     state.init(tmp_path)
     project = registry.create_project(tmp_path, "target")
     original_basis = registry.project_admission_view(tmp_path, "target", frozen=True)
-    (tmp_path / "projects" / "target").mkdir(parents=True)  # a store reconcile could rebuild from
-    registry._registry_witness_path(tmp_path).unlink()  # committed by a build without the witness
-    registry.reconcile_projects(tmp_path)
+    (tmp_path / "projects" / "target").mkdir(parents=True)  # a store reconcile must NOT rebuild from
+    original = registry._registry_path(tmp_path).read_bytes()
     registry._registry_path(tmp_path).unlink()
     writers = (lambda: registry.create_project(tmp_path, "other"),
                lambda: registry.update_project(tmp_path, "target", name="renamed"),
@@ -37,42 +36,66 @@ def test_registry_loss_blocks_admission_until_reconstruction_with_new_identity(t
                lambda: registry.begin_project_deletion(tmp_path, "target"),
                lambda: project_scope_admission(tmp_path, project_id="target"))
     for write in writers:  # absence after a commit is unavailable authority, never zero rooms
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(registry.RegistryUnavailableError):
             write()
     direct, receipts = owner_turn(tmp_path, monkeypatch, project["chat_id"], "web")
     assert not direct and receipts[-1]["status"] == "project_unavailable"
-    assert registry.reconcile_projects(tmp_path) == 1
+    # The certified copy restores the SAME registry: nothing is reconstructed or re-minted.
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert registry._registry_path(tmp_path).read_bytes() == original
     restored = project_scope_admission(tmp_path, project_id="target")
     assert restored["project"]["chat_id"] == project["chat_id"]
-    assert restored["project"]["routing_incarnation"] != project["routing_incarnation"]
-    with pytest.raises(registry.ProjectAdmissionError, match="changed"):
-        with registry.project_admission_guard(tmp_path, original_basis):
-            pytest.fail("A reconstructed room cannot authorize the previous assignment")
+    assert restored["project"]["routing_incarnation"] == project["routing_incarnation"]
+    with registry.project_admission_guard(tmp_path, original_basis):
+        pass  # the previous assignment is still the same assignment
 
 
-def test_never_committed_install_still_creates_and_reconciles_rooms(tmp_path):
-    (tmp_path / "projects" / "legacy").mkdir(parents=True)
-    assert registry.reconcile_projects(tmp_path) == 1  # legacy stores register on a fresh install
-    assert registry._registry_witness_path(tmp_path).exists()
-    assert registry.create_project(tmp_path, "fresh")["created"] is True
-    assert {row["id"] for row in registry.list_reserved_projects(tmp_path, strict=True)} == {"legacy", "fresh"}
+def test_registry_loss_without_a_certified_copy_never_resurrects_rooms_from_stores(tmp_path):
+    from supervisor import state
 
-
-def test_registry_loss_is_refused_only_once_a_witness_stamp_lands(tmp_path, monkeypatch):
-    """The exact guarantee, not universal no-loss: a save whose stamp failed and is lost
-    before any re-stamp reads as a first boot (disclosed gap); the next save stamps it."""
-    witness = registry._registry_witness_path
-    monkeypatch.setattr(registry, "_registry_witness_path", lambda root: tmp_path / "unwritable" / "witness")
-    registry.create_project(tmp_path, "first")  # the commit lands; only its stamp fails
-    assert registry._registry_path(tmp_path).exists() and not witness(tmp_path).exists()
+    state.init(tmp_path)
+    registry.create_project(tmp_path, "target")
+    (tmp_path / "projects" / "target").mkdir(parents=True)
+    (tmp_path / "projects" / "orphan" / "knowledge").mkdir(parents=True)
     registry._registry_path(tmp_path).unlink()
-    assert registry.list_reserved_projects(tmp_path, strict=True) == []  # the disclosed gap
-    monkeypatch.setattr(registry, "_registry_witness_path", witness)
-    assert registry.create_project(tmp_path, "second")["created"] is True  # this save stamps it
-    assert witness(tmp_path).exists()
-    registry._registry_path(tmp_path).unlink()
-    with pytest.raises(FileNotFoundError):  # from here a loss is unavailable, never zero rooms
+    registry._registry_witness_path(tmp_path).unlink()  # no certified copy survives
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert not registry._registry_path(tmp_path).exists()
+    with pytest.raises(registry.RegistryUnavailableError):
         registry.list_reserved_projects(tmp_path, strict=True)
+    with pytest.raises(registry.RegistryUnavailableError):
+        registry.create_project(tmp_path, "other")
+    assert (tmp_path / "projects" / "orphan" / "knowledge").is_dir()
+
+
+def test_never_committed_install_still_creates_rooms(tmp_path):
+    """A genuinely fresh install (no registry evidence; a workspace-only shelf is not
+    evidence) is empty, and creating rooms certifies the first registry."""
+    (tmp_path / "projects" / "proj_deadbeef1234" / "knowledge").mkdir(parents=True)  # workspace-derived shelf
+    assert registry.list_reserved_projects(tmp_path, strict=True) == []
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert registry.create_project(tmp_path, "fresh")["created"] is True
+    assert registry._registry_witness_path(tmp_path).exists()
+    assert {row["id"] for row in registry.list_reserved_projects(tmp_path, strict=True)} == {"fresh"}
+
+
+def test_legacy_named_shelf_without_a_registry_is_unavailable_not_registered_or_empty(tmp_path):
+    (tmp_path / "projects" / "legacy").mkdir(parents=True)
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert not registry._registry_path(tmp_path).exists()
+    with pytest.raises(registry.RegistryUnavailableError):
+        registry.list_reserved_projects(tmp_path, strict=True)
+
+
+def test_empty_legacy_existence_witness_is_not_a_recovery_copy(tmp_path):
+    """Before upgrade, the only witness was a touch after save. It proves loss, not contents."""
+    witness = registry._registry_witness_path(tmp_path)
+    witness.parent.mkdir(parents=True)
+    witness.touch()
+    registry.reconcile_projects(tmp_path)
+    with pytest.raises(registry.RegistryUnavailableError):
+        registry.list_reserved_projects(tmp_path, strict=True)
+    assert not registry._registry_path(tmp_path).exists() and witness.read_bytes() == b''
 
 
 @pytest.mark.parametrize("veto", [None, "possible", "started"])

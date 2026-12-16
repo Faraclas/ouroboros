@@ -13,6 +13,7 @@ from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, task_model_binding
 from ouroboros.route_choice import acting_binding, following, open_route, round_route
 from ouroboros.settings_integrity import live_room_primary, task_settings_scope
+from tests._registry_fixture import write_legacy_registry
 from tests.test_project_cognition_runtime import snapshot
 from tests.test_task_settings_snapshot import document, isolated_runtime, save_owner  # noqa: F401
 
@@ -39,7 +40,7 @@ def test_creation_independence_additive_legacy_freeze_and_main_save():
     data = json.loads(path.read_text(encoding="utf-8"))
     for row in data["projects"]:
         row["cognition"].pop("primary_model")
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(config.DATA_DIR, data)
     old = cognition.read_cognition(config.DATA_DIR, "alpha")
     with client() as api:
         result = api.post("/api/owner/primary-model", json={"primary_model": primary("openai::new"),

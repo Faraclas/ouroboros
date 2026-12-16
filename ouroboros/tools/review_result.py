@@ -550,10 +550,28 @@ def _blocking_enforcement() -> bool:
     return review_enforcement_blocks(get_review_enforcement()) and not runtime_mode_at_least(get_runtime_mode(), "cyber_pro")
 
 
+def _pending_record_advice_only(ctx: Any, record_id: str) -> bool:
+    from ouroboros import review_ledger as ledger
+
+    if not record_id:
+        return False
+    try:
+        rec = ledger.load_record(ledger.ledger_root(ctx), record_id) or {}
+    except ValueError:
+        return False
+    rows = rec.get("rows") or []
+    return bool(rows) and not any(not r.get("additional") for r in rows)
+
+
 def pending_review_choice_offered(ctx: Any) -> bool:
-    """While a result review of this answer is still running, a nonblocking install lets the mind
-    choose ``pending_review=finish``: deliver now, the reviewers settle later."""
-    return bool(getattr(ctx, "_result_review_pending", "")) and not _blocking_enforcement()
+    """While a result review of this answer is still running, a root on a nonblocking install
+    (or, under Blocking, an Auto root's advice-only wave with no Required floor) lets the mind
+    choose ``pending_review=finish``."""
+    if not getattr(ctx, "_result_review_pending", "") or not _is_root(ctx):
+        return False
+    return not _blocking_enforcement() or (
+        bool(getattr(ctx, "_result_review_pending_advice_only", False)) and not required_root_wave(ctx)
+    )
 
 
 def _findings_text(record: Dict[str, Any], *, blocking: bool) -> str:
@@ -644,7 +662,8 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     the mind before delivery: a PASS delivers; otherwise its findings are shown once (``hold(text)``), then
     Advisory and Cyber Pro deliver on the mind's next decision while Blocking holds until a review passes
     the result or the task stops. A review of this result the mind started that is still running is
-    collected the same way: the delivery waits for it unless a nonblocking install's mind chose
+    collected the same way: delivery waits unless a root on a nonblocking install — or, under
+    Blocking, an Auto root's advice-only wave with no Required floor — chose
     ``pending_review=finish``. When the only review of this exact answer judged an earlier request (its owner's
     words changed since), the host shows the new words once and asks whether they change what was asked; a
     delivery after that keeps that review for this result (owner, 18.10). A child is never forced; Presence
@@ -692,6 +711,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
                                        owed=required and not running and earlier is None)
     if running:
         ctx._result_review_pending = running
+        ctx._result_review_pending_advice_only = _pending_record_advice_only(ctx, running)
         if (pending_review_choice_offered(ctx)
                 and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
             return False  # the mind chose to finish; the reviewers settle later and leave a mark
@@ -719,6 +739,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
             return False
         if outcome.get("state") == "pending":
             ctx._result_review_pending = str(outcome.get("record_id") or "pending")
+            ctx._result_review_pending_advice_only = _pending_record_advice_only(ctx, str(outcome.get("record_id") or ""))
             if (pending_review_choice_offered(ctx)
                     and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
                 return False  # the mind chose to finish; the reviewers settle later and leave a mark
@@ -728,6 +749,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
                     if pending_review_choice_offered(ctx) else ""))
             return True
         ctx._result_review_pending = ""
+        ctx._result_review_pending_advice_only = False
         record = settled_result_record(ctx, collect.diff_sha)
         if record is None and outcome.get("record_id"):
             # A $0 refusal (the result reviews' paid-cycle allowance is spent) is bound as it is: no review

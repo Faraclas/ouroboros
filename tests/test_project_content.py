@@ -16,6 +16,7 @@ from ouroboros.gateway import projects as gateway
 from ouroboros.gateway.client_contracts import ProjectContentConflictResponse
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
+from tests._registry_fixture import write_legacy_registry
 from tests.test_client_contract_bindings import assert_bound
 
 
@@ -251,7 +252,7 @@ def test_supported_unrelated_writers_preserve_content_and_sibling(content_client
     # Exercise the supported legacy cognition migration writer, not only its no-op path.
     legacy = json.loads(registry._registry_path(root).read_bytes())
     next(row for row in legacy["projects"] if row["id"] == "alpha").pop("cognition")
-    registry._registry_path(root).write_text(json.dumps(legacy), encoding="utf-8")
+    write_legacy_registry(root, legacy)
     composer_cognition.ensure_project_cognition(root)
     assert "cognition" in registry.get_project(root, "alpha")
     check()
@@ -446,7 +447,7 @@ def test_malformed_saved_content_is_unknown_not_legacy_empty(content_client, fie
     path = registry._registry_path(root)
     data = json.loads(path.read_bytes())
     data["projects"][0][field] = value
-    path.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
+    write_legacy_registry(root, data)
     before = path.read_bytes()
     assert client.get("/api/projects/alpha/detail").status_code == 500
     assert client.get("/api/projects/catalog").status_code == 500
@@ -499,7 +500,7 @@ def test_invalid_saved_content_does_not_half_commit_resource_or_reopen(content_c
     path = registry._registry_path(root)
     data = json.loads(path.read_bytes())
     data["projects"][0]["notes"] = None
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(root, data)
     before = path.read_bytes()
     assert client.post("/api/projects/alpha/resources", json={"path": str(root / "other")}).status_code == 500
     assert path.read_bytes() == before
@@ -521,7 +522,7 @@ def test_strict_target_write_preserves_unrelated_raw_row(content_client):
     data = json.loads(path.read_bytes())
     other = next(row for row in data["projects"] if row["id"] == "beta")
     other.update(description=None, notes=["unrelated malformed data"], routing_generation="unknown")
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(root, data)
     assert save(client, EMPTY, notes="Healthy selected room").status_code == 200
     after = json.loads(path.read_bytes())
     assert next(row for row in after["projects"] if row["id"] == "beta") == other

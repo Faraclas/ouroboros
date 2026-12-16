@@ -80,8 +80,6 @@ def test_http_records_exact_facts_with_nonterminal_history_type(tmp_path, state,
         assert row["transport"][key] == payload[key]
     from ouroboros.gateway.history import make_chat_history_endpoint
 
-    from ouroboros.dialogue_import import export_for_older_body
-    export_for_older_body(tmp_path)  # Transition (unit H): history endpoint still owns the file reader.
     request = Request({"type": "http", "method": "GET", "path": "/api/chat/history", "query_string": b"", "headers": []})
     response = asyncio.run(make_chat_history_endpoint(tmp_path)(request))
     assert not [item for item in json.loads(response.body)["messages"] if item.get("text") == payload["text"]]

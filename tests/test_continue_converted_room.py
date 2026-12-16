@@ -299,6 +299,7 @@ def test_a_failed_first_snapshot_retries_the_same_nonce_into_the_same_room(host,
     ("bindings_unreadable", "project_routing_fence_lookup_failed", False),
     ("binding_malformed", "project_routing_fence_lookup_failed", False),
     ("project_missing", "project_routing_fence_changed", False),
+    ("unproven_edit", "project_routing_fence_lookup_failed", False),
     ("project_closed", "project_routing_fence", False),
 ])
 def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(host, damage, error, claimed):
@@ -315,11 +316,14 @@ def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(
         data = json.loads(bindings.read_text(encoding="utf-8"))
         data["bindings"]["pred-1"]["project_chat_id"] = "not-a-room"
         bindings.write_text(json.dumps(data), encoding="utf-8")
-    elif damage == "project_missing":
+    elif damage in {"project_missing", "unproven_edit"}:
         path = registry._registry_path(host.root)
         data = json.loads(path.read_text(encoding="utf-8"))
         data["projects"] = [row for row in data["projects"] if row["id"] != project["id"]]
-        path.write_text(json.dumps(data), encoding="utf-8")
+        if damage == "project_missing":
+            registry._save(host.root, data)
+        else:
+            path.write_text(json.dumps(data), encoding="utf-8")
     else:
         assert registry.begin_project_deletion(host.root, project["id"])["lifecycle"] == "deleting"
 
@@ -341,14 +345,8 @@ def _closed_room(host, project):
 
 
 def _reopen_basis(host, project):
-    """The lifecycle owner's new incarnation, without importing the parent's pending API."""
-    from ouroboros.projects_registry import _registry_path
-    path = _registry_path(host.root)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    row = next(row for row in data["projects"] if row["id"] == project["id"])
-    row.update(lifecycle="active", routing_incarnation="reopened-incarnation",
-               routing_generation=row["routing_generation"] + 1)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    from ouroboros.project_management import reopen_project
+    return reopen_project(host.root, project["id"])
 
 
 def test_closed_continue_writes_no_claim_and_a_fresh_action_after_reopen_can_admit(host):

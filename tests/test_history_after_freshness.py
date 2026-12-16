@@ -151,6 +151,9 @@ def test_a_window_too_large_for_its_cursor_reads_its_newest_page(tmp_path, monke
 def test_rows_that_show_no_task_facts_do_not_tie_the_window_to_their_task(tmp_path):
     """An owner's row and a notice pinned to Main show no facts of their task: its later writes
     (a Project task finishing in its own room) leave the window's delta alone."""
+    from tests._registry_fixture import establish_empty_registry
+
+    establish_empty_registry(tmp_path)
     _task(tmp_path, "asked", "completed", 0)
     _task(tmp_path, "elsewhere", "running", 1)
     _append(tmp_path, "chat", [

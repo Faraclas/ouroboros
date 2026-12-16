@@ -522,10 +522,18 @@ def test_a_composed_panel_counts_pool_seats_only_and_hears_an_unmarked_row_as_a_
     assert (body["panel"]["composition"], body["panel"]["additional"]) == ("composed", ["scout"])
     assert body["aggregate"] == rl.VERDICT_PASS
 
+    monkeypatch.setattr(rc, "get_runtime_mode", lambda: "pro")
+    monkeypatch.setattr(rc, "get_review_enforcement", lambda: "advisory")
     _stage(h.system, "more.py", "y = 2\n")
     with pytest.raises(rc.ReviewChangeArgumentError, match="from the review pool"):
         h.run(root="system_repo", subject="index", reviewers=["scout"], reason="only the scout")
-    assert len(h.wave.calls) == 2, "no wave was paid for a composition without a pool seat"
+    assert len(h.wave.calls) == 2, "no wave was paid outside Cyber Pro for a composition without a pool seat"
+
+    monkeypatch.setattr(rc, "get_runtime_mode", lambda: "cyber_pro")
+    advice_only = h.run(root="system_repo", subject="index", reviewers=["scout"], reason="only the scout")
+    assert advice_only["aggregate"] == rl.VERDICT_NOT_PERFORMED
+    assert (advice_only["panel"]["assigned"], advice_only["panel"]["additional"]) == ([], ["scout"])
+    assert len(h.wave.calls) == 3
 
 
 def test_an_added_critic_is_any_enabled_catalog_row_and_a_switched_off_row_is_refused(

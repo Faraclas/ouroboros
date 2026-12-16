@@ -134,11 +134,17 @@ def quote_rows(ctx, handles) -> tuple[list, str]:
 
 def owner_quote(root, row: dict, *, address: str = "") -> dict:
     """One retained owner row as a quote: exact words, attachments and where/when."""
-    from ouroboros.projects_registry import list_reserved_projects
-    labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
-    chat_id = int(row.get("chat_id", 1))
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.projects_registry import RegistryUnavailableError, list_reserved_projects
+    chat_id = int(row.get("chat_id", WEB_UI_CHAT_ID))
+    label = "Main" if chat_id == WEB_UI_CHAT_ID else f"Room {chat_id}"
+    if chat_id != WEB_UI_CHAT_ID:
+        try:
+            label = next((p["name"] for p in list_reserved_projects(root) if p["chat_id"] == chat_id), label)
+        except RegistryUnavailableError:
+            pass  # The retained quote and exact chat id do not depend on a mutable room name.
     quote = {"text": owner_text(row), "attachments": copy.deepcopy(row.get("attachments") or []),
-             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": str(row.get("ts") or ""),
+             "source": {"chat_id": chat_id, "label": label, "ts": str(row.get("ts") or ""),
                         "address": address or format_address(row_address(row)),
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(row)}

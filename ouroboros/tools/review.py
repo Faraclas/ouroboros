@@ -369,30 +369,32 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
 
     for record in parsed.actor_records:
         if record.status == "error":
+            cause_suffix = f" ({record.reported_cause})" if record.reported_cause else ""
             advisory_warns.append(
-                f"[{record.model_id}] Model unavailable this round (transport error). "
+                f"[{record.model_id}] Model unavailable this round (transport error){cause_suffix}. "
                 "Full raw response preserved in triad_raw_results (status='error')."
             )
             structured_advisory.append(_review_entry(
                 severity="advisory",
                 item="review_model_unavailable",
                 reason=(
-                    f"Model unavailable this round (transport error): {record.model_id}. "
+                    f"Model unavailable this round (transport error): {record.model_id}{cause_suffix}. "
                     "Full raw response preserved in triad_raw_results actor record."
                 ),
                 model=record.model_id,
             ))
             continue
         if record.status == "parse_failure":
+            cause_suffix = f" ({record.reported_cause})" if record.reported_cause else ""
             advisory_warns.append(
-                f"[{record.model_id}] Could not parse structured review output (parse_failure). "
+                f"[{record.model_id}] Could not parse structured review output (parse_failure){cause_suffix}. "
                 "Full raw response preserved in triad_raw_results (status='parse_failure')."
             )
             structured_advisory.append(_review_entry(
                 severity="advisory",
                 item="review_model_parse_failure",
                 reason=(
-                    f"Could not parse structured review output from {record.model_id}. "
+                    f"Could not parse structured review output from {record.model_id}{cause_suffix}. "
                     "Full raw response preserved in triad_raw_results actor record."
                 ),
                 model=record.model_id,
@@ -950,7 +952,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     order: NOT_DISPATCHED/pending → QUORUM_FAILED → NOT_PERFORMED (coupling)
     → FAIL → PASS, through ``review_ledger.reduce_verdict`` — the same function
     the durable record reduces with."""
-    from ouroboros.review_ledger import coupling_outcome, reduce_verdict, rows_from_plan
+    from ouroboros.review_ledger import coupling_outcome, reduce_wave_verdict, rows_from_plan, wave_pending
 
     blocking_review = prepared["blocking_review"] and review_enforcement_blocks("blocking")
     ctx._last_review_verdict = {}
@@ -1026,13 +1028,12 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         elif slot_id in _retrieving:
             record["governance_manifest"] = list(_retrieving[slot_id].get("governance_manifest") or [])
             record["brief_sha"] = (_retrieving[slot_id].get("sha") or {}).get("brief", "")
-    pending_models = [_review_actor_label(r) for r in triad_raw if not r.get("additional") and (
+    pending_models = [_review_actor_label(r) for r in triad_raw if (models_total == 0 or not r.get("additional")) and (
         r.get("late_result_pending") or str(r.get("operation_state") or "")
         in {"in_flight", "custody_lost"})]
     rows = rows_from_plan(prepared.get("row_plan") or {}, prepared.get("routes") or [], triad_raw)
-    # The decision is over the ASSIGNED seats; a seat the author added beside the
-    # pool is heard (its Part-2 findings below) but never counted in the quorum.
-    verdict = reduce_verdict([seat for seat in rows if not seat.get("additional")], pending=bool(pending_models))
+    # The decision is over the ASSIGNED seats (or advice-only state when no counted seat was seated).
+    verdict = reduce_wave_verdict(rows, pending=wave_pending(rows, pending=bool(pending_models)))
     ctx._last_review_verdict = verdict
     ctx._last_coupling_result = coupling_outcome(verdict, rows)
     # ``blocked`` is the gate's fact, not the verdict's: under the owner's
@@ -1051,8 +1052,6 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
             from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
             return _publish_tool_result(ctx, ToolResult(status="ok", code="OK",
                 text=pending_block, meta={"review_pending": True}))
-    failed_actors = [_review_actor_label(r) for r in triad_raw
-                     if r.get("status") not in ("responded", "not_dispatched")]
     quorum = verdict["quorum"]
     if verdict["aggregate"] in ("QUORUM_FAILED", "NOT_DISPATCHED"):  # a wave that sent nothing ($0) has no quorum
         ctx._last_review_block_reason = "review_quorum"
@@ -1071,7 +1070,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
             "Review enforcement=Advisory: review quorum was not met; an explicit author decision is required. ",
         )
 
-    if models_total < 2:
+    if 0 < models_total < 2:
         # A single configured reviewer is honored (owner's explicit setup), but
         # the lost cross-model diversity is recorded LOUDLY (Bible P3): the immune
         # gate ran with no second opinion. Record it on the DURABLE degraded-reasons
@@ -1085,13 +1084,18 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         log.warning("Commit review ran with a single reviewer (single_reviewer_no_diversity).")
 
     errored_note = ""
-    all_non_responded = failed_actors or errored_models
-    if all_non_responded:
-        errored_note = (
-            f"\n\nNote: {len(all_non_responded)} of {models_total} review models "
-            f"were unavailable or failed to parse ({', '.join(all_non_responded)}). "
+    counted_failed = [_review_actor_label(r) for r in triad_raw
+                      if not r.get("additional") and r.get("status") not in ("responded", "not_dispatched", "pending")]
+    advice_failed = [_review_actor_label(r) for r in triad_raw
+                     if r.get("additional") and r.get("status") not in ("responded", "not_dispatched", "pending")]
+    if counted_failed:
+        errored_note += (
+            f"\n\nNote: {len(counted_failed)} of {models_total} counted review models "
+            f"were unavailable or failed to parse ({', '.join(counted_failed)}). "
             f"Target is {models_total} working reviewers."
         )
+    if advice_failed:
+        errored_note += f"\n\nAdvice seat(s) unavailable or failed to parse: {', '.join(advice_failed)}."
 
     if verdict["aggregate"] == "NOT_PERFORMED":
         # Quorum stands but the gate has no answer to count; the sentence names the
@@ -1100,12 +1104,13 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         reason = str(verdict["reason"] or "review_not_performed")
         ctx._last_review_block_reason = reason
         asked = [str(s.get("seat_id") or "") for s in rows if "coupling" in (s.get("parts") or [])]
-        from ouroboros.review_ledger import NOT_PERFORMED_PHRASES
+        from ouroboros.review_ledger import ADVICE_NOT_PERFORMED_PHRASES, NOT_PERFORMED_PHRASES
 
         what = {
             "coupling_not_performed": (NOT_PERFORMED_PHRASES["coupling_not_performed"]
                                        + f" — asked of: {', '.join(asked) or 'no seat'}"),
             "change_unanswered": NOT_PERFORMED_PHRASES["change_unanswered"],
+            **ADVICE_NOT_PERFORMED_PHRASES,
             "review_late_result_pending": (NOT_PERFORMED_PHRASES["review_late_result_pending"]
                                            + f" ({', '.join(pending_models) or 'custody open'}); no verdict is counted yet"),
         }.get(reason, f"the wave reduced to no countable answer ({reason})")
@@ -1118,6 +1123,9 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         elif seat_lines:
             advice = ("retry the commit — the seats asked answered in a form the gate cannot count; "
                       "each seat's error is listed above and recorded.")
+        elif reason in {"advice_only", "advice_partial", "advice_failed"}:
+            advice = ("continue explicitly with author_disposition if this advice-only wave suffices, "
+                      "or name a counted pool reviewer seat instead of retrying an identical diff.")
         else:
             advice = "retry the commit."
         blocked_msg = (

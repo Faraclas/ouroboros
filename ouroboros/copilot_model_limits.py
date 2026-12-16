@@ -78,6 +78,41 @@ def _catalog_pricing(prices: dict) -> tuple[dict, dict, bool | None]:
     return tiers, catalog, None if unknown else False
 
 
+def _ordered_efforts(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    from ouroboros.settings_scales import EFFORT_SCALE
+
+    present = {str(v).strip().lower() for v in raw if isinstance(v, str) and str(v).strip()}
+    return [tier for tier in EFFORT_SCALE if tier in present]
+
+
+def catalog_item_capabilities(row: Any) -> dict[str, Any]:
+    """Extract context/output limits, pricing tiers, and EFFORT_SCALE-ordered reasoning efforts from one /models row."""
+    item = _object(row)
+    caps = _object(item.get("capabilities"))
+    limits = _object(caps.get("limits"))
+    supports = _object(caps.get("supports"))
+    prices = _object(_object(item.get("billing")).get("token_prices"))
+    tiers, _catalog_prices, _surcharge = _catalog_pricing(prices)
+    raw_efforts = supports.get("reasoning_effort")
+    if not isinstance(raw_efforts, (list, tuple, set)):
+        raw_efforts = supports.get("reasoning_efforts")
+    if not isinstance(raw_efforts, (list, tuple, set)):
+        raw_efforts = item.get("reasoning_efforts")
+    efforts = _ordered_efforts(raw_efforts)
+    off_supported = bool("none" in efforts or supports.get("reasoning_off") is True)
+    return {
+        "context_window": _positive(limits.get("max_context_window_tokens")),
+        "max_input_tokens": _positive(limits.get("max_prompt_tokens")),
+        "max_output_tokens": _positive(limits.get("max_output_tokens")),
+        "max_non_streaming_output_tokens": _positive(limits.get("max_non_streaming_output_tokens")),
+        "pricing_tiers": tiers,
+        "reasoning_efforts": efforts,
+        "reasoning_off_supported": off_supported,
+    }
+
+
 def catalog_limits(payload: Any, model: str) -> dict | None:
     """Extract exact-model advertised values; ambiguous duplicate IDs are not evidence."""
     from ouroboros.provider_models import parse_model_route
@@ -90,14 +125,14 @@ def catalog_limits(payload: Any, model: str) -> dict | None:
     if len(matches) != 1:
         return None
     row = matches[0]
-    limits = _object(_object(row.get("capabilities")).get("limits"))
+    item_caps = catalog_item_capabilities(row)
     prices = _object(_object(row.get("billing")).get("token_prices"))
     tiers, catalog_prices, surcharge = _catalog_pricing(prices)
-    return {
-        "total": _positive(limits.get("max_context_window_tokens")),
-        "input": _positive(limits.get("max_prompt_tokens")),
-        "output": _positive(limits.get("max_output_tokens")),
-        "non_streaming_output": _positive(limits.get("max_non_streaming_output_tokens")),
+    out = {
+        "total": item_caps["context_window"],
+        "input": item_caps["max_input_tokens"],
+        "output": item_caps["max_output_tokens"],
+        "non_streaming_output": item_caps["max_non_streaming_output_tokens"],
         "tokenizer": str(_object(row.get("capabilities")).get("tokenizer") or ""),
         "preferred_tier": str(prices.get("preferred_tier") or ""),
         "pricing_tiers": tiers,
@@ -105,6 +140,10 @@ def catalog_limits(payload: Any, model: str) -> dict | None:
         "has_long_context_surcharge": surcharge,
         "version": CATALOG_VERSION,
     }
+    if item_caps["reasoning_efforts"]:
+        out["reasoning_efforts"] = item_caps["reasoning_efforts"]
+        out["reasoning_off_supported"] = item_caps["reasoning_off_supported"]
+    return out
 
 
 def fetch_catalog_limits(model: str, base_url: str, api_key: str) -> dict | None:

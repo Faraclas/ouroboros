@@ -894,6 +894,11 @@ NOT_PERFORMED_PHRASES: Dict[str, str] = {
     "result_unanswered": "no seat answered the result question with a PASS/FAIL verdict",
     "skill_unanswered": "no seat answered the skill question with a PASS/FAIL verdict",
 }
+ADVICE_NOT_PERFORMED_PHRASES: Dict[str, str] = {
+    "advice_only": "advice-only review — no counted pool reviewer was seated (added critics are heard, not counted)",
+    "advice_partial": "advice-only review answered only part of what was asked (no counted pool reviewer was seated)",
+    "advice_failed": "advice-only review returned no usable answer (no counted pool reviewer was seated)",
+}
 
 
 def _seat_from_plan(seat_id: str, parts: Iterable[str], plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -1211,19 +1216,13 @@ def reduce_wave_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = Fals
         verdict = reduce_verdict([], quorum_required=0, gate_blocked=gate_blocked, gate_reason=gate_reason,
                                  dispatch_refusal=dispatch_refusal, pending=pending)
         verdict["per_row"] = {str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows}
-        if pending:
-            verdict["aggregate"] = VERDICT_NOT_PERFORMED
-            verdict["reason"] = "review_late_result_pending"
-        elif any(bool(seat.get("parts")) and all(_part_verdict(seat, part) in (VERDICT_PASS, VERDICT_FAIL)
-                                                 for part in (seat.get("parts") or [])) for seat in rows):
-            verdict["aggregate"] = VERDICT_NOT_PERFORMED
-            verdict["reason"] = "advice_only"
-        elif any(row_verdict(seat) in (VERDICT_PASS, VERDICT_FAIL) for seat in rows):
-            verdict["aggregate"] = VERDICT_NOT_PERFORMED
-            verdict["reason"] = "advice_partial"
-        elif any(row_verdict(seat) != VERDICT_NOT_DISPATCHED for seat in rows):
-            verdict["aggregate"] = VERDICT_NOT_PERFORMED
-            verdict["reason"] = "advice_failed"
+        answered = lambda seat: [p for p in (seat.get("parts") or []) if _part_verdict(seat, p) in (VERDICT_PASS, VERDICT_FAIL)]
+        reason = ("review_late_result_pending" if pending
+                  else "advice_only" if all((seat.get("parts") or []) and len(answered(seat)) == len(seat.get("parts") or []) for seat in rows)
+                  else "advice_partial" if any(answered(seat) for seat in rows)
+                  else "advice_failed" if any(row_verdict(seat) != VERDICT_NOT_DISPATCHED for seat in rows) else "")
+        if reason:
+            verdict.update(aggregate=VERDICT_NOT_PERFORMED, reason=reason)
         return verdict
     verdict = reduce_verdict(assigned_rows, gate_blocked=gate_blocked, gate_reason=gate_reason,
                              dispatch_refusal=dispatch_refusal, pending=pending, quorum_required=quorum_required)

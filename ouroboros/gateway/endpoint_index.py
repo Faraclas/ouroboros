@@ -56,6 +56,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "DELETE /api/places/{place_id}",
     "POST /api/skills/{skill}/publish-preflight",
     "GET /api/model-catalog",
+    "POST /api/model-catalog/refresh",
     "POST /api/tasks",
     "GET /api/tasks",
     "GET /api/tasks/{task_id}",
@@ -111,6 +112,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/projects/{project_id}/delete",
     "GET /api/fs/dirs",
     "GET /api/chat/history",
+    "GET /api/chat/archive",
     "GET /api/rooms/{chat_id}/activity",
     "GET /api/logs/{name}",
     "GET /api/memory/search",
@@ -322,6 +324,9 @@ HTTP_SHAPES: dict[str, Shape] = {
              "{source_id, mode} picks where it would go (default: the skill's origin, else the hub)"),
     "GET /api/model-catalog": Shape("200:ModelCatalogResponse 400:ErrorResponse", query="source_id credential_profile_id",
                                     note="read-only; a provider that failed is an errors row, not a failed read"),
+    "POST /api/model-catalog/refresh": Shape(
+        "200:ModelCatalogRefreshResponse 400,403:ErrorResponse", "ModelCatalogRefreshRequest",
+        note="explicit on-demand Foundry discovery, Registry lookup and thinking-level probing; returns refreshed catalog plus refresh_summary"),
     "POST /api/providers/test": Shape("200:ProviderTestResponse 400:ErrorResponse", "ProviderTestRequest",
                                       note="a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(
@@ -372,6 +377,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/chat/history": Shape(
         "200,400,409,503:ChatHistoryResponse", query="chat_id cursor around n_human n_progress limit",
         note="an error page echoes the cursor sent, so the same request can be repeated"),
+    "GET /api/chat/archive": Shape(
+        "200:ChatArchiveResponse 400,404,409,503:ErrorResponse", query="room before",
+        note="incomplete, read-only Main and evidenced historical rooms; not needed when normal history can read"),
     "GET /api/rooms/{chat_id}/activity": Shape(
         "200:ActivityPageResponse 400,409,503:ErrorResponse", query="cursor limit",
         note="passive bounded retained root/service activity; cursor advances over scanned candidates, gaps explicit; no liveness or control authority"),

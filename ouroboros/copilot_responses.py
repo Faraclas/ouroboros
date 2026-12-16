@@ -20,9 +20,38 @@ from ouroboros.llm_stream import IncompleteProviderStream, RejectedProviderStrea
 class CopilotRejectedResponse(RejectedProviderStream):
     """A received Responses terminal that must not become a Chat answer."""
 
-    def __init__(self, body: Any, detail: str):
+    def __init__(self, body: Any, detail: str, *, terminal_facts: Optional[Dict[str, Any]] = None):
         super().__init__(detail, usage=_copilot_response_usage(body))
         self.body = body
+        # Every received rejection carries a producer-owned typed cause by default.
+        self.terminal_facts = dict(terminal_facts or {}) or _rejected_terminal_facts(None, detail)
+
+
+def _rejected_terminal_facts(
+    body: Any, detail: str, *, refusal_parts: Tuple[str, ...] = (),
+) -> Dict[str, Any]:
+    from ouroboros.utils import truncate_within_limit
+
+    if refusal_parts:
+        text = " ".join(str(part) for part in refusal_parts if str(part or "").strip()).strip()
+        if text:
+            return {"response_refusal": truncate_within_limit(text, 600)}
+        return {"response_finish_reason": "refusal"}
+    if not isinstance(body, dict):
+        return {"provider_error": {"kind": "provider_error", "code": "responses_rejected", "message": truncate_within_limit(detail, 400)}}
+    status = str(body.get("status") or "").strip()
+    err = body.get("error") if isinstance(body.get("error"), dict) else None
+    if status in {"failed", "cancelled"} or err or body.get("error"):
+        code = str((err or {}).get("code") or status or "responses_failed").strip()
+        msg = str((err or {}).get("message") or (body.get("error") if isinstance(body.get("error"), str) else "") or detail).strip()
+        return {
+            "response_finish_reason": status or "error",
+            "provider_error": {"kind": "provider_error", "code": code, "message": truncate_within_limit(msg, 400)},
+        }
+    details = body.get("incomplete_details") if isinstance(body.get("incomplete_details"), dict) else None
+    if status == "incomplete" and details and str(details.get("reason") or "").strip():
+        return {"response_finish_reason": str(details["reason"]).strip()}
+    return {"provider_error": {"kind": "provider_error", "code": "responses_rejected", "message": truncate_within_limit(detail, 400)}}
 
 
 class CopilotPendingResponse(IncompleteProviderStream):
@@ -237,13 +266,15 @@ def _copilot_responses_to_chat_completion(rjson: Dict[str, Any], requested_model
     if status is not None and not isinstance(status, str):
         raise CopilotRejectedResponse(rjson, "Copilot Responses status is not a string")
     if status in {"failed", "cancelled"} or rjson.get("error"):
-        raise CopilotRejectedResponse(rjson, "Copilot Responses generation did not complete successfully")
+        detail = "Copilot Responses generation did not complete successfully"
+        raise CopilotRejectedResponse(rjson, detail, terminal_facts=_rejected_terminal_facts(rjson, detail))
     if status not in {"completed", "incomplete"}:
         raise CopilotPendingResponse(rjson)
     details = rjson.get("incomplete_details")
     exhausted = status == "incomplete" and isinstance(details, dict) and details.get("reason") == "max_output_tokens"
     if status == "incomplete" and not exhausted:
-        raise CopilotRejectedResponse(rjson, "Copilot Responses generation is incomplete")
+        detail = "Copilot Responses generation is incomplete"
+        raise CopilotRejectedResponse(rjson, detail, terminal_facts=_rejected_terminal_facts(rjson, detail))
     text_parts = []
     refusal_parts = []
     reasoning_parts = []
@@ -310,7 +341,10 @@ def _copilot_responses_to_chat_completion(rjson: Dict[str, Any], requested_model
     if refusal_parts:
         # Shared consumers can mistake refusal text for a summary/answer. Keep
         # the native refusal in the rejected body's private evidence instead.
-        raise CopilotRejectedResponse(rjson, "Copilot Responses generation contains a refusal")
+        detail = "Copilot Responses generation contains a refusal"
+        raise CopilotRejectedResponse(
+            rjson, detail, terminal_facts=_rejected_terminal_facts(rjson, detail, refusal_parts=tuple(refusal_parts)),
+        )
     if tool_calls:
         message["tool_calls"] = tool_calls
     if reasoning_parts:

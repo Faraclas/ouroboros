@@ -88,7 +88,7 @@ def test_explicit_promotion_cannot_write_into_replacement_incarnation(host, tmp_
     resolve = workspace_admission.resolve_room_workspace
     def replace(*args, **kwargs):
         resolved = resolve(*args, **kwargs)
-        registry._registry_path(host.root).write_text('{"projects": []}', encoding="utf-8")
+        registry._save(host.root, {"projects": []})
         registry.create_project(host.root, "target")
         return resolved
     monkeypatch.setattr(workspace_admission, "resolve_room_workspace", replace)
@@ -319,7 +319,7 @@ def test_historical_null_does_not_acquire_a_replacement_room_identity(host):  # 
 
     original = registry.create_project(host.root, "chosen")
     registry.bind_task_to_project(host.root, "legacy", "chosen", origin={"absent": "system"})
-    registry._registry_path(host.root).write_text('{"projects": []}', encoding="utf-8")
+    registry._save(host.root, {"projects": []})
     replacement = registry.create_project(host.root, "chosen")
     assert original["routing_incarnation"] != replacement["routing_incarnation"]
     host.pending.extend([

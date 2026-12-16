@@ -8,6 +8,7 @@ from ouroboros import config, projects_registry as projects
 from ouroboros.composer_cognition import read_cognition
 from ouroboros.settings_integrity import effective_subagents_mode, live_subagents_mode
 from ouroboros.subagent_runtime import subagents_availability
+from tests._registry_fixture import write_legacy_registry
 from tests.test_project_cognition import room_settings as cognition_room_settings
 
 room_settings = cognition_room_settings
@@ -42,7 +43,7 @@ def test_legacy_room_missing_mode_reads_auto_even_when_main_is_swarm(room_settin
         rows["projects"][0]["cognition"].pop("subagents_mode")
     else:
         rows["projects"][0].pop("cognition")
-    path.write_text(json.dumps(rows))
+    write_legacy_registry(root, rows)
     assert client.post("/api/owner/subagents-mode", json={"mode": "swarm"}).status_code == 200
     assert read_cognition(root)["subagents_mode"] == "swarm"
     assert read_cognition(root, "legacy")["subagents_mode"] == "auto"

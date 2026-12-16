@@ -394,6 +394,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._round_response_facts: dict = {}
         self._last_persisted_round = 0
         self._tool_abandoned = False  # a loose worker retires this episode's read attribution
+        self._last_pressure_notice = ""
+        self._reprepare_stripped = False
         self._images = NativeReviewImages()
 
     def _source_root(self) -> Optional[pathlib.Path]:
@@ -437,12 +439,31 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         count_accepted_send(self._inspection_ctx, messages, schemas, round_idx=self._rounds_used, usage=self._episode_usage)
         record_context_view(self._inspection_ctx, messages, schemas)
         self._images.observe(self._rounds_used, confirmed=confirmed)
-        for receipt in self._tool_receipts:
-            receipt["delivered"] = True
-        from ouroboros.delegate_output import acknowledge_staged_output_delivery
-        for execution, projected, shown in self._pending_staged_reads:
-            acknowledge_staged_output_delivery(self._inspection_ctx, execution, projected, shown_ranges=shown)
-        self._pending_staged_reads.clear()
+        if confirmed:
+            for receipt in self._tool_receipts:
+                receipt["delivered"] = True
+            from ouroboros.delegate_output import acknowledge_staged_output_delivery
+            for execution, projected, shown in self._pending_staged_reads:
+                acknowledge_staged_output_delivery(self._inspection_ctx, execution, projected, shown_ranges=shown)
+            self._pending_staged_reads.clear()
+
+    def _maybe_append_pressure_notice(self, messages: list) -> None:
+        from ouroboros.review_records import native_context_pressure_notice
+
+        slot = self.assignment.slot
+        if (notice_text := native_context_pressure_notice(
+            self._window, self._previous_request, int(self.assignment.request.max_tokens or slot.max_tokens),
+            current_model=slot.model, current_profile=slot.session_profile,
+            current_use_local=slot.use_local, current_route=self._window.get("model_route"),
+            slot_id=slot.slot_id,
+        )):
+            if notice_text == self._last_pressure_notice:
+                return
+            while messages and messages[-1].get("role") == "user" and messages[-1].get("content") == self._last_pressure_notice:
+                messages.pop()
+            self._last_pressure_notice = notice_text
+            notice = {"role": "user", "content": notice_text}
+            messages.append(notice); self._round_messages.append(copy.deepcopy(notice))
 
     def _retire_reasoning(self, messages: list, schemas: list, round_idx: int) -> None:
         from ouroboros.transcript_prefix import append_reasoning_retirement_fact, prepare_reasoning_for_send
@@ -515,6 +536,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         if receipt.status == "applied":
             from ouroboros.transcript_prefix import sanction_rewrite
             messages[:] = candidate
+            self._last_pressure_notice = ""
             sanction_rewrite(self._inspection_ctx, "compaction")  # the reviewer's own fold names its change
             self._view_changes += 1
         if receipt.status != "no_op":
@@ -612,7 +634,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             self._round_messages.append(copy.deepcopy(tool_message))
             messages.append(tool_message)
         self._round_messages.extend(copy.deepcopy(self._images.append_after_tools(messages, self._inspection_ctx)))
-        self._apply_working_view(messages, schemas, round_idx)
+        if not self._apply_working_view(messages, schemas, round_idx):
+            self._maybe_append_pressure_notice(messages)
         transcript_chars = _wire_size(messages, schemas)
         self._record_round_source()
         return transcript_chars
@@ -688,6 +711,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
+        if self._last_pressure_notice:
+            stripped = False
+            while messages and messages[-1].get("role") == "user" and messages[-1].get("content") == self._last_pressure_notice:
+                messages.pop()
+                stripped = True
+            if stripped:
+                self._reprepare_stripped = True
+            self._last_pressure_notice = ""
+        self._maybe_append_pressure_notice(messages)
         self._retire_reasoning(messages, values.get("tools"), self._rounds_used + 1)
         values["messages"] = self._images.prepare(messages, updated)
         return values
@@ -784,6 +816,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                             self._observe_sent_view(messages, schemas, confirmed=False)
                             invoke_review_paid_stamp(self.assignment.dispatch_stamp)
                         observe_failed_review_send(self.usage_observer, exc)
+                        from ouroboros.review_records import rejected_stream_terminal_facts, retain_terminal_response_facts
+                        rej_usage, eff = rejected_stream_terminal_facts(exc)
+                        if rej_usage or eff:
+                            add_usage(total_usage, rej_usage)
+                            retain_terminal_response_facts(total_usage, rej_usage)
+                            if eff.get("failure_code"):
+                                episode.setdefault("failure_code", eff["failure_code"])
+                            if eff.get("reported_cause"):
+                                episode.setdefault("reported_cause", eff["reported_cause"])
+                            if shape == "report" and last_content:
+                                final_answer = ""
+                                end_reason = "provider_error" if "provider_error" in total_usage else "empty_answer"
+                                break
                         if self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
                             end_reason = "running"
                             continue  # Same episode, explicit gap; no estimate suppresses an image send.
@@ -792,12 +837,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         raise
                 transcript_chars = _wire_size(self._images.sent_messages, schemas)
                 self._rounds_used, last_send_chars = round_idx, transcript_chars  # a returned send is the last physical send
-                self._observe_sent_view(messages, schemas)
+                usage = dict(usage or {})
                 slot = self.assignment.slot
                 raw_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
                 # absent = no calls; a list = calls; ANY other value (falsy too) = one malformed entry
                 tool_calls = [] if raw_calls is None else (raw_calls if isinstance(raw_calls, list) else [raw_calls])
-                usage = dict(usage or {})
+                from ouroboros.review_records import native_response_failure_kind, retain_terminal_response_facts
+                disp = native_response_failure_kind(usage, msg, tool_calls)
+                self._observe_sent_view(messages, schemas, confirmed=not disp)
                 route_fact = (usage.get("claudexor") or {}).get("route") or {}
                 if route_fact and route_fact != observed_route:
                     observed_route = route_fact
@@ -811,6 +858,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     "model": str(usage.get("resolved_model") or ""),
                     "provider": str(usage.get("provider") or ""),
                     "requested_model": slot.model, "requested_profile": slot.session_profile,
+                    "use_local": bool(slot.use_local),
+                    "window_route": copy.deepcopy(self._window.get("model_route") or {}),
                     "ledger_attempt_ids": list(usage.get("ledger_attempt_ids") or []),
                     "route": copy.deepcopy(usage.get("model_role_route") or route_fact),
                 }
@@ -821,20 +870,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 self._round_response_facts = {
                     key: copy.deepcopy(usage[key]) for key in ("response_finish_reason", "ledger_attempt_ids") if key in usage
                 }
+                if self._reprepare_stripped:
+                    self._round_response_facts["reprepare_stripped_pressure_notice"] = True
+                    self._reprepare_stripped = False
                 if isinstance(msg, dict) and "stop_reason" in msg:
                     self._round_response_facts["stop_reason"] = copy.deepcopy(msg["stop_reason"])
                 add_usage(total_usage, usage)
-                # add_usage accumulates only token/cost keys: carry the ledger
-                # linkage and provenance facts the substrate's actor records
-                # consume, or the episode rollup would echo the REQUESTED model
-                # dressed as resolved and lose its physical attempt ids.
-                for _attempt_id in (usage.get("ledger_attempt_ids") or []):
-                    total_usage.setdefault("ledger_attempt_ids", []).append(_attempt_id)
-                for _fact in ("resolved_model", "provider", "claudexor", "model_role_route"):
-                    if usage.get(_fact):
-                        total_usage[_fact] = usage[_fact]
+                retain_terminal_response_facts(total_usage, usage, msg)
                 content = str(msg.get("content") or "") if isinstance(msg, dict) else ""
-                if content:
+                if content.strip() and not disp:
                     last_content = content
                 # The envelope joins the record BEFORE any terminal branch, so
                 # the terminal-round fact describes the decision-ending output
@@ -844,7 +888,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 assistant = dict(msg) if isinstance(msg, dict) else {"content": content}
                 assistant.setdefault("role", "assistant")
                 messages.append(assistant)
-                self._round_messages = [copy.deepcopy(assistant)]
+                self._round_messages.append(copy.deepcopy(assistant))
+                if disp in {"provider_error", "provider_refusal"}:
+                    final_answer = ""
+                    end_reason = "provider_error" if disp == "provider_error" else "empty_answer"
+                    break
                 if not tool_calls:
                     if not content.strip() or legacy_review_answer(content, shape):
                         final_answer = content
@@ -853,6 +901,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     notice = {"role": "user", "content": COMPLETION_REMINDER}
                     messages.append(notice)
                     self._round_messages.append(copy.deepcopy(notice))
+                    self._maybe_append_pressure_notice(messages)
                     self._record_round_source()
                     continue
                 submitted, submission_error = review_submission(tool_calls, validation_by_id)

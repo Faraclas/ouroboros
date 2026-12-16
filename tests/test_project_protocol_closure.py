@@ -8,6 +8,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result
+from tests._registry_fixture import write_legacy_registry
 from tests.test_project_semantic_admission import room, task  # noqa: F401
 from tests.test_schedule_occurrence import q, _row, _rows  # noqa: F401
 from tests.worker_pool_support import affirm_ready
@@ -21,14 +22,14 @@ def change_row(root, pid, **fields):
     for row in data["projects"]:
         if row["id"] == pid:
             row.update(fields)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_legacy_registry(root, data)  # deliberately malformed pre-upgrade neighbour
 
 
 def drop(root, pid):
     path = registry._registry_path(root)
     data = json.loads(path.read_text(encoding="utf-8"))
     data["projects"] = [r for r in data["projects"] if r["id"] != pid]
-    path.write_text(json.dumps(data), encoding="utf-8")
+    registry._save(root, data)
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -51,7 +52,7 @@ def test_derived_admission_ignores_irrelevant_routing_edits(room, tmp_path, sele
         path = registry._registry_path(room.root)
         data = json.loads(path.read_text(encoding="utf-8"))
         data["projects"].reverse()
-        path.write_text(json.dumps(data), encoding="utf-8")
+        registry._save(room.root, data)
     admitted = room.queue.enqueue_task(task(project_id=basis["project_id"], workspace_root=str(folder)), project_admission=basis)
     assert room.pending == [admitted] and not admitted.get("_admission_blocked")
 
@@ -76,7 +77,7 @@ def test_relevant_claim_edits_are_not_laundered(room, tmp_path, change):  # noqa
         path = registry._registry_path(room.root)
         data = json.loads(path.read_text(encoding="utf-8"))
         data["projects"].reverse()
-        path.write_text(json.dumps(data), encoding="utf-8")
+        registry._save(room.root, data)
     refused = room.queue.enqueue_task(task(), project_admission=basis)
     assert refused["_admission_blocked"] == "project_routing_fence_changed" and not room.pending
 

@@ -108,6 +108,7 @@ import {
     updateLiveTimelineItem,
     upsertToolFoldRow,
 } from './chat_render_batch.js';
+import { createRoomArchive } from './room_archive.js';
 import { measure } from './layout_batch.js';
 import { placeCheckRow, placeReplayedEvidence } from './verification_presentation.js';
 import {
@@ -2703,6 +2704,7 @@ export function createChatInstance({
                 initialHydrationPromise = null;
                 // Migration keeps a calm note and retries through the existing 700 ms scheduler.
                 historyControls.endRecent(err); syncLoadOlderControl();
+                roomArchive?.observeFailure(err?.body?.reason_code);
                 if (isStoreMigrating(err)) { historyResyncScheduler.schedule(true); return false; }
                 const socketState = ws?.ws?.readyState;
                 const expectedDisconnect = socketState !== WebSocket.OPEN;
@@ -2972,6 +2974,8 @@ export function createChatInstance({
         recentApplied = data.recentVersion;
         // The newest admitted window (↓ too) owns the failure note.
         historyControls.endRecent(data.reason_code ? new Error('Some saved history could not be loaded.') : null);
+        if (data.reason_code) roomArchive?.observeFailure(data.reason_code);
+        else roomArchive?.clear();
         recentCoverage = data.coverage ?? null;
         recentHasOrigins = messages.some(row => row.origin_projected);
         readReceipt.recent(data);
@@ -3065,6 +3069,9 @@ export function createChatInstance({
             && !document.body.classList.contains('project-panel-open'))),
     });
     const { olderButton: loadOlderBtn } = historyControls;
+    const roomArchive = isMain ? createRoomArchive(loadOlderBtn, {
+        fetchPage: options => apiClient.chatArchive(options), retryHistory: () => syncHistory(),
+    }) : null;
 
     const historyPager = createChatHistoryPager({
         fetchPage: fetchHistory,
@@ -3103,6 +3110,7 @@ export function createChatInstance({
 
     function syncLoadOlderControl(snapshot = historyPager.getState()) {
         if (destroyed) return;
+        roomArchive?.observeFailure(snapshot.error?.body?.reason_code);
         withStableViewport(() => {
             const coverage = historyCoverage(recentCoverage, snapshot.coverage);
             if (recentHasOrigins && !coverage.complete) coverage.gaps = true;
@@ -3627,6 +3635,7 @@ export function createChatInstance({
             historyControls.destroy();
             window.removeEventListener('ouro:language-changed', handleHistoryLanguage);
             historyPager.destroy();
+            roomArchive?.destroy();
             disposeReadingGestures();
             document.removeEventListener('selectionchange', retryHistoricalUpserts);
             chatMedia.destroy();

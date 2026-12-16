@@ -157,6 +157,7 @@ def test_retry_owner_admits_but_unknown_handoff_cannot_auto_release(host, tmp_pa
 @pytest.mark.parametrize('frozen', [False, True])
 def test_hold_keeps_identity_and_frozen_prepared_resource(host, tmp_path, monkeypatch, change, frozen):  # noqa: F811
     import json
+    from ouroboros import projects_registry as registry
 
     task = accepted(host, tmp_path)
     task['_project_admission']['frozen'] = frozen
@@ -165,7 +166,8 @@ def test_hold_keeps_identity_and_frozen_prepared_resource(host, tmp_path, monkey
     data = json.loads(original)
     row = data['projects'][0]
     row[change] = row.get(change, 0) + 1 if change in {'chat_id', 'routing_generation'} else 'changed'
-    path.write_text(json.dumps(data), encoding="utf-8")
+    path.write_bytes(original)
+    registry._save(host.root, data)  # a known new revision, not an unproven edit during loss
     sent = worker(host, monkeypatch)
     if frozen and change in {'routing_generation', 'working_dir'}:
         resume_after_app_stop(host, 'held')

@@ -117,11 +117,23 @@ def membership_facts(root: Any) -> MembershipFacts:
     return capture_memo(root, "membership", lambda: _membership_facts(root))
 
 
+def captured_projects(root: Any):
+    """Labels and room placement use one observation in a dialogue capture."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.projects_registry import list_reserved_projects
+
+    def read():
+        ds.prepare_history_read(root)
+        return list_reserved_projects(root)
+
+    return capture_memo(root, "reserved_projects", read)
+
+
 def _membership_facts(root: Any) -> MembershipFacts:
     from ouroboros.project_dialogue import _source_ref_identity  # D15->D17 is lazy-only
-    from ouroboros.projects_registry import all_task_bindings, list_reserved_projects, project_task_bindings, RoomResolver
+    from ouroboros.projects_registry import all_task_bindings, project_task_bindings, RoomResolver
 
-    projects = frozenset(int(project["chat_id"]) for project in list_reserved_projects(root))
+    projects = frozenset(int(project["chat_id"]) for project in captured_projects(root))
     by_key: Dict[Tuple[Any, ...], set] = {}
     for binding in project_task_bindings(root).values():
         try:
@@ -545,16 +557,33 @@ def legacy_pointers(store: ChronicleStore) -> List[Dict[str, Any]]:
     return capture_memo(store.data_root, "legacy_pointers", store.legacy_pointer_rows)
 
 
-def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
+def legacy_units(store: ChronicleStore, root: Any, *, registry_available: bool = True) -> List[LegacyUnit]:
     """Every legacy record and journal gap, in the store's pointer order, with its folded verdict.
 
     The verdicts depend only on the chronicle's authority, the registry facts and the room rule's
     answers for the tasks of the units' rows (the rows themselves never change, ``_span_rows``), so the
     last answer is reused while all three are unchanged: a row written since changes none of them.
+    When ``registry_available`` is false, return chronicle-only units without reading raw rows or caching.
     """
     if not store.log_path.exists():
         return []
     root = pathlib.Path(root)
+    if not registry_available:
+        with capture(root, tail="none"):
+            pointers = legacy_pointers(store)
+            refusals = fallback_refusals(store.scan_state())
+            chars = _retelling_chars(store, {pointer["node_id"] for pointer in pointers}) if pointers else {}
+            units = []
+            for pointer in pointers:
+                record_id, room = pointer["node_id"], str(pointer["room_id"])
+                refusal = refusals.get(record_id)
+                block = pointer.get("legacy_block")
+                units.append(LegacyUnit(
+                    record_id=record_id, block=block if type(block) is int else None, room_id=room,
+                    raw="unknown", rows=0, uncovered=0, retelling_chars=chars.get(record_id, 0),
+                    folded=bool(pointer.get("folded_into")),
+                    refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=None, first_pos=-1))
+        return units
     authority, facts = _authority(store), membership_facts(root)
     from ouroboros import dialogue_store as ds
     ds.require_imported(root, "chat")

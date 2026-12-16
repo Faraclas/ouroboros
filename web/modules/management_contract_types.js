@@ -531,11 +531,15 @@
  * @property {string=} account_fingerprint
  * @property {*=} context_window
  * @property {*=} max_context_window
+ * @property {*=} max_input_tokens
  * @property {*=} max_output_tokens
+ * @property {Object<string, number>=} pricing_tiers
  * @property {boolean=} is_default
  * @property {*=} supported_options
  * @property {string[]=} reasoning_efforts
+ * @property {boolean=} reasoning_off_supported
  * @property {(string|null)=} default_reasoning_effort
+ * @property {string=} capability_source
  * @property {string[]=} input_modalities
  * @property {*=} provenance
  * @property {(string|null)=} observed_at
@@ -544,6 +548,27 @@
  * @property {*=} processing
  * @property {string=} modality `decisions` on a `decision_models` row; absent means chat
  * @property {string=} decision_protocol decisions only: `openai_decisions` or `systemone`
+ */
+
+/**
+ * `POST /api/model-catalog/refresh`: explicit on-demand Foundry discovery and thinking probes.
+ * @typedef {Object} ModelCatalogRefreshRequest
+ * @property {boolean=} probe_thinking
+ * @property {boolean=} force_probe
+ * @property {string=} connection
+ * @property {string=} model
+ */
+
+/**
+ * `POST /api/model-catalog/refresh`: refreshed catalog plus refresh summary.
+ * @typedef {Object} ModelCatalogRefreshResponse
+ * @property {ModelCatalogItem[]} items
+ * @property {ModelCatalogItem[]=} decision_models
+ * @property {Object[]} errors
+ * @property {Object[]} model_sources
+ * @property {Object[]=} account_catalogs
+ * @property {boolean=} partial
+ * @property {Object=} refresh_summary
  */
 
 /**

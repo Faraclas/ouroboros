@@ -233,6 +233,12 @@ def _knowledge_write(
             capture_previous=(lambda note: _capture_previous(ctx, note)) if lifecycle else None,
         )
     except ValueError as exc:
+        from ouroboros.projects_registry import RegistryUnavailableError
+
+        if isinstance(exc, RegistryUnavailableError):
+            return _publish_tool_result(ctx, ToolResult(
+                status="error", code="TOOL_REPORTED_FAILURE",
+                text=f"⚠️ TOOL_ERROR: Knowledge write unavailable: {exc}"))
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}"))
     except (OSError, UnicodeDecodeError) as exc:

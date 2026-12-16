@@ -121,9 +121,11 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     from ouroboros.memory import Memory, _history_timestamp
 
     root, chat_id = pathlib.Path(drive_root), int(chat_id)
-    projects = {int(p["chat_id"]): p for p in list_reserved_projects(root)}
     if chat_id < 0:
         return None
+    from ouroboros import dialogue_store as ds
+    ds.prepare_history_read(root)
+    projects = {int(p["chat_id"]): p for p in list_reserved_projects(root)}
     refs = source_refs_for_project(root, chat_id) if chat_id in projects else []
     matches = room_membership(chat_id, set(projects), refs, RoomResolver(root))
     rows, coverage = Memory(root).read_chat_generations(room_id=chat_id, predicate=lambda row: matches(_chat_id(row), row))

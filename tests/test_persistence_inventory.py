@@ -877,7 +877,9 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 437 -> 436: an immutable artifact copy's name is built by ``_immutable_artifact_name`` (``ouroboros/artifacts.py``), no
 # longer by an f-string at its writer, so the scan loses the family spelling ``task_results/artifacts/*/*-*``; the writer
 # and its ``task_results/artifacts/<id>/**`` row are unchanged.
-EXPECTED_SCAN_PATHS = 436
+# 436 -> 439: the registry adds staged, seal and restore records. Its committed
+# path was already visible; the existing writer derives its lock from the target.
+EXPECTED_SCAN_PATHS = 439
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

@@ -571,6 +571,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "provider_response_failed": (False, "tools/search.py: search tool failed after provider response; not task truncation"),
     "invalid_cleanup": (False, "gateway/projects.py: malformed cleanup input refused with HTTP 400 before Close or file removal; no task attempt truncated"),
     "managed_project": (False, "gateway/projects.py: generic Close/cleanup excluded for managed habitat Projects with HTTP 403 before effects; no task attempt truncated"),
+    "project_registry_unavailable": (False, "gateway/memory.py: memory search refused with HTTP 503 when indexed room status cannot be verified; no task attempt truncated"),
     "invalid_project_authorization": (False, "gateway/task_project_recovery.py: malformed exact saved-scope authorization refused with HTTP400 before any record or Resume; not a task terminal or truncated attempt"),
     "invalid_project_parent": (False, "gateway/projects.py: mixed fields or malformed/unknown parent refused with HTTP 400 before reparenting; no task transition or truncation"),
     "invalid_project_content": (False, "gateway/projects.py: mixed or invalid authored-content input refused with HTTP 400 before the content write; no task transition or truncation"),

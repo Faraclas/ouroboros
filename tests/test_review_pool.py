@@ -326,8 +326,9 @@ def test_a_marked_pool_a_composed_wave_and_a_malformed_catalog_never_take_the_ma
 def test_the_surfaces_read_the_main_seat_from_the_one_builder(clean_env):
     """Plan review and the author's ``review_change`` wave read that same one seat: the wave
     seats it as the frozen whole pool (both parts, counted). Blocking adds Main to an
-    adviser-only request; Advisory/Cyber Pro require it to be named. The
-    ``/review`` row and the empty pool's seat are one function, re-exported where it lived."""
+    adviser-only request; Advisory requires it to be named; Cyber Pro admits explicit
+    advice-only critics without a counted seat. The ``/review`` row and the empty pool's
+    seat are one function, re-exported where it lived."""
     from ouroboros import deep_self_review
     from ouroboros.tools import plan_review_runtime
     from ouroboros.tools.review_change import ReviewChangeArgumentError, compose_panel, parse_request
@@ -347,9 +348,12 @@ def test_the_surfaces_read_the_main_seat_from_the_one_builder(clean_env):
             widened = compose_panel(request, body=True, strictness=strictness)
             assert widened.facts["assigned"] == ["main"] and widened.additional == ("scout",)
             assert widened.facts["widened_from"] == ["scout"]
-        else:
+        elif strictness == "advisory":
             with pytest.raises(ReviewChangeArgumentError, match="name main"):
                 compose_panel(request, body=True, strictness=strictness)
+        else:
+            advice_only = compose_panel(request, body=True, strictness=strictness)
+            assert advice_only.facts["assigned"] == [] and advice_only.additional == ("scout",)
         named = compose_panel(parse_request({"root": "system_repo", "subject": "index", "reviewers": ["main", "scout"]}),
                               body=True, strictness=strictness)
         assert named.facts["assigned"] == ["main"] and named.additional == ("scout",)

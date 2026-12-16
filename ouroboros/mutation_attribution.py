@@ -115,6 +115,59 @@ def _git_status_paths(root: pathlib.Path, *, pathspec: Sequence[str] = (), inclu
     return sorted(dict.fromkeys(paths))
 
 
+def _run_git_nul(root: pathlib.Path, *args: str) -> list[str]:
+    from ouroboros.git_observation import host_git_env
+
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", *args],
+        cwd=str(root), capture_output=True, check=False, env=host_git_env(),
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(detail or f"git {args[0]} failed")
+    return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
+
+
+def active_merge_result_paths(
+    root: pathlib.Path,
+    merge_heads: Sequence[str],
+    *,
+    filter_acmr: bool = False,
+    extra_tree_sha: str = "",
+) -> set[str]:
+    """Return paths produced by an active merge (live index + merge-tree + retained tree)."""
+    if not merge_heads:
+        return set()
+    from ouroboros.git_observation import host_git_env
+
+    acmr = ["--diff-filter=ACMRT"] if filter_acmr else []
+    paths: set[str] = set()
+    for parent in merge_heads:
+        mt = subprocess.run(
+            ["git", "--no-optional-locks", "merge-tree", "--write-tree", "-z", "HEAD", parent],
+            cwd=str(root), capture_output=True, check=False, timeout=20, env=host_git_env(),
+        )
+        if mt.returncode in (0, 1) and b"\0" in mt.stdout:
+            parts = mt.stdout.split(b"\0")
+            tree_sha = parts[0].decode("ascii", "strict").strip()
+            paths.update(
+                p for p in _run_git_nul(root, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", *acmr, "-r", "-z", "HEAD", tree_sha) if p
+            )
+            if mt.returncode == 1 and not filter_acmr:
+                for token in parts[1:]:
+                    if not token:
+                        break
+                    if b"\t" in token:
+                        paths.add(os.fsdecode(token.split(b"\t", 1)[1]))
+        else:
+            paths.update(p for p in _run_git_nul(root, "diff", "--no-renames", "--name-only", *acmr, "-z", f"HEAD...{parent}") if p)
+    if extra_tree_sha:
+        paths.update(
+            p for p in _run_git_nul(root, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", *acmr, "-r", "-z", "HEAD", extra_tree_sha) if p
+        )
+    return paths
+
+
 def _git_committed_paths(root: pathlib.Path, base_commit: str, current_head: str) -> list[str]:
     """Return both sides of paths changed after the baseline commit."""
     if not base_commit or not current_head or base_commit == current_head:
@@ -612,6 +665,8 @@ def attributed_git_candidates(
     results_drive_root: Any,
     task_id: str,
     repo_root: Any,
+    *,
+    reviewed_tree_sha: str = "",
 ) -> dict[str, Any]:
     """Compute the exact clean-at-baseline Git candidate set for one root."""
     root = _canonical_root(repo_root)
@@ -665,6 +720,26 @@ def attributed_git_candidates(
     fingerprints = git.get("dirty_fingerprints") or {}
     excluded = sorted(path for path in changed if path in dirty)
     candidates = sorted(path for path in changed if path not in dirty)
+    try:
+        merge_raw = _run_git(root, "rev-parse", "--git-path", "MERGE_HEAD").strip()
+        merge_path = pathlib.Path(merge_raw) if pathlib.Path(merge_raw).is_absolute() else root / merge_raw
+        if merge_path.is_file():
+            merge_heads = [
+                _run_git(root, "rev-parse", f"{row.strip()}^{{commit}}").strip()
+                for row in merge_path.read_text(encoding="utf-8").splitlines() if row.strip()
+            ]
+            merge_delta = active_merge_result_paths(
+                root, merge_heads, filter_acmr=True, extra_tree_sha=reviewed_tree_sha,
+            )
+            missing_ignored = sorted(
+                p for p in (merge_delta - set(changed) - dirty)
+                if (root / p).is_file() or (root / p).is_symlink()
+            )
+            if missing_ignored:
+                ignored_dirty = _git_status_paths(root, pathspec=missing_ignored, include_ignored=True)
+                candidates = sorted(set(candidates) | set(ignored_dirty))
+    except Exception:
+        pass
     # A pre-existing dirty path is excluded evidence either way; it becomes a
     # blocker only when known content/mode CHANGED during the observed window
     # (unchanged owner WIP merely persisting must not wedge the task's commits).
@@ -698,14 +773,16 @@ def resolve_attributed_git_paths(
     task_id: str,
     repo_root: Any,
     explicit_paths: Sequence[Any] | None,
+    *,
+    reviewed_tree_sha: str = "",
 ) -> tuple[list[str], dict[str, Any], str]:
     """Resolve omitted/explicit staging paths against one attributed candidate set."""
-    evidence = attributed_git_candidates(results_drive_root, task_id, repo_root)
+    evidence = attributed_git_candidates(results_drive_root, task_id, repo_root, reviewed_tree_sha=reviewed_tree_sha)
     blockers = [str(item) for item in evidence.get("blockers") or [] if str(item)]
     if blockers == ["baseline_stale"] and try_reanchor_stale_baseline(
         results_drive_root, task_id, repo_root,
     ):
-        evidence = attributed_git_candidates(results_drive_root, task_id, repo_root)
+        evidence = attributed_git_candidates(results_drive_root, task_id, repo_root, reviewed_tree_sha=reviewed_tree_sha)
         blockers = [str(item) for item in evidence.get("blockers") or [] if str(item)]
     if blockers:
         return [], evidence, (
@@ -714,6 +791,7 @@ def resolve_attributed_git_paths(
             "unattributed changes and resolve the evidence conflict before review."
         )
     candidates = [str(item) for item in evidence.get("candidates") or [] if str(item)]
+    converged_merge = False
     if explicit_paths is None:
         selected = candidates
     else:
@@ -725,15 +803,39 @@ def resolve_attributed_git_paths(
             return [], evidence, f"⚠️ PATH_ERROR: {exc}"
         outside = sorted(set(selected) - set(candidates))
         if outside:
+            root = _canonical_root(repo_root)
+            merge_raw = _run_git(root, "rev-parse", "--git-path", "MERGE_HEAD").strip()
+            merge = pathlib.Path(merge_raw) if pathlib.Path(merge_raw).is_absolute() else root / merge_raw
+            if merge.is_file():
+                excluded_set = set(evidence.get("excluded_preexisting_dirty") or ())
+                dirty_outside = set(_git_status_paths(root, pathspec=outside, include_ignored=True))
+                merge_delta: set[str] = set()
+                for row in merge.read_text(encoding="utf-8").splitlines():
+                    if row.strip():
+                        parent = _run_git(root, "rev-parse", f"{row.strip()}^{{commit}}").strip()
+                        merge_delta.update(
+                            p for p in _run_git(root, "diff", "--no-renames", "--name-only", "-z", f"HEAD...{parent}").split("\0") if p
+                        )
+                converged = {p for p in outside if p not in excluded_set and p not in dirty_outside and p in merge_delta}
+                if converged:
+                    converged_merge = True
+                    selected = [p for p in selected if p not in converged]
+                    outside = sorted(set(selected) - set(candidates))
+        if outside:
             return [], evidence, (
                 "⚠️ GIT_ATTRIBUTION_BLOCKED: explicit paths must be a subset of "
                 f"the task-attributed candidates. Outside set: {', '.join(outside)}"
             )
-    if not selected and not candidates and not evidence.get("excluded_preexisting_dirty"):
-        # A merge may carry unique history without a file delta. It stages no paths.
-        merge = pathlib.Path(repo_root) / _run_git(pathlib.Path(repo_root), "rev-parse", "--git-path", "MERGE_HEAD").strip()
+    if not selected:
+        # An active merge with empty attributed selection proceeds unless foreign WIP is already staged.
+        root = _canonical_root(repo_root)
+        merge_raw = _run_git(root, "rev-parse", "--git-path", "MERGE_HEAD").strip()
+        merge = pathlib.Path(merge_raw) if pathlib.Path(merge_raw).is_absolute() else root / merge_raw
         if merge.is_file():
-            return [], evidence, ""
+            excluded = set(evidence.get("excluded_preexisting_dirty") or ())
+            staged = {p for p in _run_git(root, "diff", "--cached", "--name-only", "-z").split("\0") if p}
+            if converged_merge or not (staged & excluded):
+                return [], evidence, ""
     if not selected:
         return [], evidence, (
             "⚠️ GIT_NO_ATTRIBUTED_CHANGES: no clean-at-baseline task-owned paths "

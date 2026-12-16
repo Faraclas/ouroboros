@@ -381,10 +381,11 @@ def test_room_revision_continues_from_the_projects_visible_revision_at_every_pla
     quiet = create_project(tmp_path, "quiet", name="Quiet")
     chat_id = project["chat_id"]
     def legacy_revision(value):
+        from tests._registry_fixture import write_legacy_registry
         path = tmp_path / "state/projects.json"
         registry = json.loads(path.read_text(encoding="utf-8"))
         next(row for row in registry["projects"] if row["id"] == "unread-proof")["visible_revision"] = value
-        path.write_text(json.dumps(registry), encoding="utf-8")
+        write_legacy_registry(tmp_path, registry)
 
     legacy_revision(3)
     seed(tmp_path, archives={"chat_20261016T000000.jsonl": [owner("archived", chat_id=chat_id)]},

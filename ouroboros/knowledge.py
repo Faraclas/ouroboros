@@ -653,6 +653,10 @@ def write_knowledge_note(
         raise ValueError("summary must be non-empty text")
     if summary is not None and old_str is None and content:
         raise ValueError("content replaces old_str; a summary-only edit passes neither")
+    if address.project_id and address.shelf == address.canonical_root / "projects" / address.project_id / "knowledge":
+        from ouroboros.project_registry_recovery import ensure_empty_registry_for_shelf
+
+        ensure_empty_registry_for_shelf(address.canonical_root, address.project_id)
     with knowledge_write_lock(address.shelf):
         # Re-resolve inside the lock; a changed symlink cannot redirect a write.
         address.path.resolve().relative_to(address.shelf.resolve())

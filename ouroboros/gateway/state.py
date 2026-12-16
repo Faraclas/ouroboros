@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import pathlib
@@ -158,6 +159,62 @@ async def api_consciousness(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(describe), headers={"Cache-Control": "no-store"})
 
 
+def _primary_model_capabilities(
+    drive_root: Any,
+    primary_model: Any,
+    settings: Dict[str, Any],
+    *,
+    evidence_data: Any = None,
+    memo: Optional[Dict[tuple, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Pure-disk capability lookup for a room's primary model; zero network I/O, never raises."""
+    if not isinstance(primary_model, dict) or primary_model.get("use_local"):
+        return {}
+    model = str(primary_model.get("model") or "").strip()
+    if not model:
+        return {}
+    profile_id = str(primary_model.get("credential_profile_id") or "").strip()
+    memo_key = (model, False, profile_id)
+    if memo is not None and memo_key in memo:
+        cached = memo[memo_key]
+        return dict(cached) if cached else {}
+    try:
+        from ouroboros.foundry_model_catalog import read_cached_route_capabilities
+        from ouroboros.llm_routing import resolve_target
+        from ouroboros.provider_models import parse_model_route
+    except ImportError:
+        if memo is not None:
+            memo[memo_key] = {}
+        return {}
+    try:
+        try:
+            target = resolve_target(model, settings)
+        except Exception:
+            target = {}
+        provider = str(target.get("provider") or parse_model_route(model).kind or "")
+        call_kwargs: Dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "base_url": str(target.get("base_url") or ""),
+            "api_key": str(target.get("api_key") or ""),
+            "options": {"credential_profile_id": profile_id} if profile_id else None,
+        }
+        if evidence_data is not None:
+            try:
+                params = inspect.signature(read_cached_route_capabilities).parameters
+                if "evidence_data" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    call_kwargs["evidence_data"] = evidence_data
+            except (TypeError, ValueError):
+                pass
+        caps = read_cached_route_capabilities(drive_root, **call_kwargs)
+        result = dict(caps) if isinstance(caps, dict) and caps else {}
+    except Exception:
+        result = {}
+    if memo is not None:
+        memo[memo_key] = result
+    return dict(result) if result else {}
+
+
 def _state_snapshot(request: Request) -> Dict[str, Any]:
     """Collect every heavy synchronous input for the ``/api/state`` payload.
 
@@ -286,6 +343,26 @@ def _state_snapshot(request: Request) -> Dict[str, Any]:
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     main_saved = main_cognition(settings)
+    try:
+        from ouroboros import capability_evidence as _ce
+        evidence_data = _ce._read(drive_root)
+    except Exception:
+        evidence_data = None
+    route_caps_memo: Dict[tuple, Dict[str, Any]] = {}
+    primary_caps = _primary_model_capabilities(
+        drive_root, main_saved["primary_model"], settings,
+        evidence_data=evidence_data, memo=route_caps_memo,
+    )
+    enriched_projects = []
+    for project in projects:
+        if isinstance(project, dict) and isinstance(project.get("cognition"), dict):
+            pcaps = _primary_model_capabilities(
+                drive_root, project["cognition"].get("primary_model"), settings,
+                evidence_data=evidence_data, memo=route_caps_memo,
+            )
+            if pcaps:
+                project = {**project, "cognition": {**project["cognition"], "primary_model_capabilities": pcaps}}
+        enriched_projects.append(project)
     return {
         "st": st,
         # Resolved here so the checkout file reads stay on the snapshot thread.
@@ -307,8 +384,9 @@ def _state_snapshot(request: Request) -> Dict[str, Any]:
         "github_token_configured": bool(github_token_from_env_or_settings()),
         "subagents_mode": main_saved["subagents_mode"],
         "primary_model": main_saved["primary_model"],
+        "primary_model_capabilities": primary_caps,
         "subagents_availability": subagents_availability(settings),
-        "projects": projects,
+        "projects": enriched_projects,
         "project_chat_ids": project_chat_ids,
         "main_visible_revision": main_visible_revision,
         "task_bindings": task_bindings,
@@ -1020,6 +1098,7 @@ async def api_state(request: Request) -> JSONResponse:
             "context_mode": get_context_mode(),
             "subagents_mode": snap["subagents_mode"],
             "primary_model": snap["primary_model"],
+            "primary_model_capabilities": snap.get("primary_model_capabilities") or {},
             "subagents_availability": snap["subagents_availability"],
             # Frozen one-window compatibility field. Persistent auto-Low is retired.
             "context_mode_auto_low": False,

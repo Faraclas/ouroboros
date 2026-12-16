@@ -4,7 +4,7 @@
 // file's capsule machine.
 import { fmt } from './i18n.js';
 import {
-    EFFORT_OPTIONS, EFFORT_RANGE_DEFAULT, OWNER_TIERS, effortText, normalizeEffortRange, ownerLevelIndex,
+    EFFORT_OPTIONS, EFFORT_RANGE_DEFAULT, OWNER_TIERS, effortText, effortTier, normalizeEffortRange, ownerLevelIndex,
 } from './effort_levels.js';
 import { beginMorph, stopMorph } from './capsule_morph.js';
 import { SEG_PAD, createCapsuleFit, px, widthOf } from './capsule_fit.js';
@@ -424,8 +424,26 @@ export function createEffortRangeControl({
     // save landed (equal to `stored` when nothing is pending); `shown` the owner-tier indices.
     const state = {
         stored: { ...EFFORT_RANGE_DEFAULT }, draft: { ...EFFORT_RANGE_DEFAULT }, shown: indicesOf(EFFORT_RANGE_DEFAULT),
+        primaryCapabilities: null,
         view: null, drag: null, saving: null, queued: null, lastOk: true, destroyed: false,
     };
+    function primarySupportedSet() {
+        const list = state.primaryCapabilities?.reasoning_efforts;
+        if (!Array.isArray(list) || !list.length) return null;
+        const set = new Set(list.map(effortTier).filter(Boolean));
+        if (state.primaryCapabilities?.reasoning_off_supported === true) set.add('none');
+        const owner = OWNER_TIERS.filter((tier) => set.has(tier));
+        return owner.length ? new Set(owner) : null;
+    }
+    function supportedRangeText(supported) {
+        const ordered = OWNER_TIERS.filter((tier) => supported.has(tier));
+        const first = OWNER_TIERS.indexOf(ordered[0]);
+        const last = OWNER_TIERS.indexOf(ordered[ordered.length - 1]);
+        if (ordered.length >= 2 && last - first + 1 === ordered.length) {
+            return `${effortText(ordered[0])}–${effortText(ordered[ordered.length - 1])}`;
+        }
+        return ordered.map(effortText).join(', ');
+    }
     for (const which of HANDLES) { handles[which].setAttribute('role', 'slider'); handles[which].tabIndex = -1; }
     let capsule = null;
 
@@ -479,7 +497,13 @@ export function createEffortRangeControl({
             handles.min.style.left = `${dir * e[s.min]}px`;
             handles.max.style.left = `${dir * e[s.max + 1]}px`;  // each bracket draws toward the range (style.css)
         }
-        segs.forEach((seg, i) => { seg.dataset.in = String(i >= s.min && i <= s.max); seg.dataset.rec = String(i === s.rec); });
+        const supported = primarySupportedSet();
+        segs.forEach((seg, i) => {
+            seg.dataset.in = String(i >= s.min && i <= s.max);
+            seg.dataset.rec = String(i === s.rec);
+            if (supported) seg.dataset.primarySupported = String(supported.has(seg.dataset.effortSeg));
+            else delete seg.dataset.primarySupported;
+        });
         el.dataset.dragging = String(Boolean(state.drag?.moved));
         ring.band.setAttribute('d', ringArc(ringAngle(s.min), ringAngle(s.max)));
         const dot = ringPoint(ringAngle(s.rec));
@@ -509,7 +533,15 @@ export function createEffortRangeControl({
     const say = () => {
         const s = snapRange(state.view || state.shown);
         const level = (i) => effortText(OWNER_TIERS[i]);
-        return { word: level(s.rec), text: fmt('Primary effort; helpers between {min} and {max}.', { min: level(s.min), max: level(s.max) }) };
+        let text = fmt('Primary effort; helpers between {min} and {max}.', { min: level(s.min), max: level(s.max) });
+        const supported = primarySupportedSet();
+        if (supported) {
+            text += ` ${fmt('Primary supports: {levels}.', { levels: supportedRangeText(supported) })}`;
+            if (!supported.has(OWNER_TIERS[s.rec])) {
+                text += ` ${fmt('Primary model does not advertise {level} (adapts on send).', { level: level(s.rec) })}`;
+            }
+        }
+        return { word: level(s.rec), text };
     };
 
     /* --- the model: drag preview, commit on gesture end, serialized saves --- */
@@ -668,8 +700,24 @@ export function createEffortRangeControl({
         stored: () => ({ ...state.stored }),
         /** The containing composer supplies only its room's authoritative value. */
         syncState(data) {
-            const range = data?.effort_range;
-            if (!range || typeof range !== 'object' || typeof range.recommended !== 'string') return;
+            if (!data || typeof data !== 'object') return;
+            let capsChanged = false;
+            if ('primary_model_capabilities' in data) {
+                const nextCaps = data.primary_model_capabilities && typeof data.primary_model_capabilities === 'object'
+                    ? data.primary_model_capabilities : null;
+                if (JSON.stringify(nextCaps) !== JSON.stringify(state.primaryCapabilities)) {
+                    state.primaryCapabilities = nextCaps;
+                    capsChanged = true;
+                }
+            } else if (data.effort_range && state.primaryCapabilities !== null) {
+                state.primaryCapabilities = null;
+                capsChanged = true;
+            }
+            const range = data.effort_range;
+            if (!range || typeof range !== 'object' || typeof range.recommended !== 'string') {
+                if (capsChanged && !state.drag) render();
+                return;
+            }
             if (state.saving || state.queued || state.drag) return;  // the save's own echo wins over a stale poll
             applyServer(range);
         },

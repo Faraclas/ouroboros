@@ -812,7 +812,7 @@ def emit_review_execution_error(ctx: Any, assignment: Any, error: Any, *, usage:
         "operation_id": assignment.call_id, "operation_state": str(usage.get("operation_state") or "settled"),
         "usage": usage, "status": "error", "error": str(error),
         "failure_code": str(getattr(error, "code", "") or usage.get("failure_code") or ""),
-        "reported_cause": str(getattr(error, "reported_cause", "") or ""),
+        "reported_cause": str(getattr(error, "reported_cause", "") or usage.get("reported_cause") or ""),
         "http_status": getattr(error, "status_code", None), "reset_at": str(getattr(error, "reset_at", "") or ""),
         "prompt_ref": prompt_ref or {},
     }

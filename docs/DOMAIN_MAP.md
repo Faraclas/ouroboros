@@ -10,7 +10,7 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 |---|---|---:|---:|
 | D01 | Agent core & main loop | 56 | 0 |
 | D02 | LLM client, routing & providers | 52 | 0 |
-| D03 | Context assembly, fit & compaction | 28 | 0 |
+| D03 | Context assembly, fit & compaction | 29 | 0 |
 | D04 | Tool execution: registry, access & typed results | 25 | 0 |
 | D05 | Tool surfaces: files, code, shell, media, external | 47 | 0 |
 | D06 | Review stack | 96 | 0 |
@@ -18,17 +18,17 @@ The manifest is the SSOT of the module→domain assignment (1:1, complete over t
 | D08 | Supervisor: queue, workers, events & runtime control | 75 | 0 |
 | D09 | Cancellation, owner control & process custody | 26 | 0 |
 | D10 | Git, update & release machinery | 41 | 0 |
-| D11 | Gateway, server & Web UI | 117 | 0 |
+| D11 | Gateway, server & Web UI | 118 | 0 |
 | D12 | Settings & configuration | 26 | 0 |
 | D13 | Safety, guards & runtime mode | 11 | 0 |
 | D14 | Skills & extensions | 70 | 0 |
 | D15 | Memory, knowledge, consciousness & self-evolution | 35 | 0 |
 | D16 | Observability, usage accounting & cost | 29 | 0 |
-| D17 | Projects, workspaces & task results | 61 | 0 |
+| D17 | Projects, workspaces & task results | 65 | 0 |
 | D18 | Launcher, packaging, platform & shared substrate | 37 | 0 |
 | D19 | Frozen contracts (ABI) | 12 | 0 |
 | D20 | Presence | 20 | 0 |
-| **total** | | **962** | **0** |
+| **total** | | **968** | **0** |
 
 ## Dependency direction matrix (strict, pinned)
 
@@ -335,6 +335,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/copilot_model_limits.py`
 - `ouroboros/delegation_knowledge_index.py`
 - `ouroboros/density_probe.py`
+- `ouroboros/foundry_model_catalog.py`
 - `ouroboros/main_context_authority.py`
 - `ouroboros/memory_floor.py`
 - `ouroboros/memory_max.py`
@@ -789,6 +790,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/gateway/card_contracts.py`
 - `ouroboros/gateway/card_decision.py`
 - `ouroboros/gateway/cards.py`
+- `ouroboros/gateway/chat_archive.py`
 - `ouroboros/gateway/claudexor_accounts.py`
 - `ouroboros/gateway/claudexor_contracts.py`
 - `ouroboros/gateway/claudexor_passive.py`
@@ -1086,6 +1088,7 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/activity_history.py`
 - `ouroboros/coop_checkpoint.py`
 - `ouroboros/deliverables_paths.py`
+- `ouroboros/dialogue_history_evidence.py`
 - `ouroboros/dialogue_import.py`
 - `ouroboros/dialogue_positions.py`
 - `ouroboros/dialogue_retry.py`
@@ -1110,11 +1113,14 @@ No function body (≥ 10 normalized lines) is shared verbatim across domains. Ne
 - `ouroboros/project_management.py`
 - `ouroboros/project_naming.py`
 - `ouroboros/project_placement.py`
+- `ouroboros/project_registry_recovery.py`
 - `ouroboros/project_sources.py`
 - `ouroboros/projects_registry.py`
 - `ouroboros/promotion_intent.py`
 - `ouroboros/repository_risk.py`
 - `ouroboros/retention.py`
+- `ouroboros/room_archive.py`
+- `ouroboros/room_archive_evidence.py`
 - `ouroboros/room_membership.py`
 - `ouroboros/routing_wait.py`
 - `ouroboros/store.py`

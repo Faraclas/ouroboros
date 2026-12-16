@@ -327,7 +327,8 @@ def test_a_commit_panel_that_names_no_pool_seat_is_refused_before_anything_is_st
 
     repo = Path(staged_body["repo"])
     set_review_pool(monkeypatch, shared.golden_pool(pool_seat("scout", "openai/gpt-5.6-sol", effort="high", marked=False)))
-    monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "cyber_pro")
+    monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "advisory")
     monkeypatch.setattr(substrate, "run_review_request", lambda *a, **k: pytest.fail("no wave may be paid"))
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "gate-drive")
     shared.git(repo, "reset", "-q", "HEAD")  # the index is the gate's to stage; here nothing may be
@@ -336,6 +337,10 @@ def test_a_commit_panel_that_names_no_pool_seat_is_refused_before_anything_is_st
         result = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
         assert "TOOL_ARG_ERROR" in result and fragment in result and "Nothing was staged" in result, result
         assert shared.git(repo, "diff", "--cached", "--name-only") == ""
+    monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "cyber_pro")
+    unknown = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, reviewers=["nobody"])
+    assert "TOOL_ARG_ERROR" in unknown and "not an enabled catalog row" in unknown and "Nothing was staged" in unknown
+    assert shared.git(repo, "diff", "--cached", "--name-only") == ""
     schema = next(entry.schema for entry in git_mod.get_tools() if entry.name == "commit_reviewed")["parameters"]["properties"]
     assert schema["reviewers"]["type"] == "array" and schema["reason"]["type"] == "string"
 

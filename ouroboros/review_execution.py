@@ -452,7 +452,9 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 observe_failed_review_send(self.usage_observer, exc)
                 raise
         # Null/non-object provider messages follow the caller's empty-response rail.
-        raw_text = str(msg.get("content") or "") if isinstance(msg, dict) else ""
+        from ouroboros.review_records import native_response_failure_kind
+
+        raw_text = "" if native_response_failure_kind(usage, msg, ()) else (str(msg.get("content") or "") if isinstance(msg, dict) else "")
         self._observe_usage(usage)
         return ReviewAttemptResult(message=msg, usage=usage, raw_text=raw_text)
 

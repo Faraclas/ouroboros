@@ -391,7 +391,6 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
 
     from ouroboros import fallback_cooldown, loop
     from ouroboros.agent import OuroborosAgent
-    from ouroboros.dialogue_import import export_for_older_body
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.tools.registry import ToolRegistry
     from supervisor import events_chat_delivery, message_bus
@@ -472,7 +471,6 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
         events_chat_delivery._handle_send_message(frame, delivery)
     assert [(row["task_incident"], row["toast_once"]) for row in live] == [
         ("model_lane_switch", f"task-1:model_lane_switch:1:{name}") for name in ("alt/a", "alt/b", "alt/c")]
-    export_for_older_body(room)
     response = asyncio.run(make_chat_history_endpoint(room)(SimpleNamespace(query_params={"limit": "10"})))
     replay = [row for row in json.loads(response.body)["messages"] if row.get("is_progress")]
     assert [row.get("task_incident") for row in replay] == ["model_lane_switch"] * 3

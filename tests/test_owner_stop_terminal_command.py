@@ -254,11 +254,10 @@ def test_history_task_detail_and_terminal_row_say_the_same_word(root, monkeypatc
     detail = TestClient(app).get("/api/tasks/consumers").json()
     assert detail["status"] == "completed" and detail["cancel_origin"]["stop_policy"] == "immediate"
     # History attaches the persisted result's truth to the final row it replays.
-    (root / "logs" / "chat.jsonl").write_text(json.dumps({
+    from ouroboros import dialogue_store
+    dialogue_store.append(root, "chat", {
         "ts": "2026-10-25T11:00:10Z", "direction": "out", "chat_id": 1, "task_id": "consumers", "text": ANSWER,
-        "format": "markdown", "task_terminal_status": final["progress_meta"]["task_terminal_status"]}) + "\n",
-        encoding="utf-8")
-    (root / "logs" / "progress.jsonl").write_text("", encoding="utf-8")
+        "format": "markdown", "task_terminal_status": final["progress_meta"]["task_terminal_status"]})
     endpoint = make_chat_history_endpoint(root)
     payload = json.loads(asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": "1"}))).body)
     replayed = next(message for message in payload["messages"] if message.get("task_id") == "consumers")

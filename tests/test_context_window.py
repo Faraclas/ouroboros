@@ -148,6 +148,36 @@ def test_start_and_in_task_admission_share_the_input_bound(tmp_path, monkeypatch
         assert (refusal is not None) is (usable is not None and size > usable)
 
 
+@pytest.mark.parametrize("mode", ["max", "low", "nano"])
+def test_missing_room_registry_keeps_context_fit_unbound(tmp_path, monkeypatch, mode):
+    from ouroboros import config, context_fit as cf
+    from ouroboros.projects_registry import RegistryUnavailableError
+    from ouroboros.settings_integrity import live_room_primary
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    from supervisor import state
+    monkeypatch.setattr(state, "load_state", lambda: {})  # no bound external owner chat
+    (tmp_path / "projects" / "past-project").mkdir(parents=True)
+    # Host-attested Main needs no registry: its primary is the global one, never a Project's.
+    assert live_room_primary(task={"id": "main-turn", "chat_id": 1}) is None
+    task = {"id": "unplaced-turn", "chat_id": 420515}  # could be a Project room: unknown, never Main
+    with pytest.raises(RegistryUnavailableError, match="missing while profile evidence"):
+        live_room_primary(task=task)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an unknown room primary must not probe or bind a guessed route")
+
+    monkeypatch.setattr(ce, "probe", forbidden)
+    core = cf.ContextCore("Core", "The Constitution", "", "", "", "", '"Assignment"', False)
+    plan = cf.build_context_fit_plan(None, core, task, preferred_mode=mode, route_resolver=cf.resolve_context_fit_route)
+    assert plan.initial_mode == mode and plan.messages_for(mode)[-1]["content"] == "Assignment"
+    assert plan.status == "project_registry_unavailable"
+    assert plan.stale and plan.window_record.usable is None and not plan.window_witness_bound
+    assert plan.route_fp == plan.model == plan.provider == ""
+    route, evidence = cf._failed_route_evidence(task)
+    assert not route["model"] and evidence.route_fp == "" and evidence.status == plan.status
+
+
 @pytest.mark.parametrize("model,key", [
     ("openai::model", "OPENAI_API_KEY"), ("anthropic::model", "ANTHROPIC_API_KEY"),
     ("deepseek::model", "DEEPSEEK_API_KEY"), ("zai::model", "ZAI_API_KEY"),

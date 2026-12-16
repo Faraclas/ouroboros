@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ouroboros.review_execution import ReviewRouteKind, delivery_retrieves
 
@@ -405,9 +405,10 @@ class ReviewActorRecord:
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
-    Codes come from producers or structural status, never error-text matching; the cause is the
-    producer's own words (redacted and bounded), never an invented sentence. Existing typed facts
-    win; a seat that answered, or whose answer may still arrive, gains nothing.
+    Codes come from producers, upstream empty-response metadata, or structural status, never
+    error-text matching; causes come from producer words or typed upstream finish/refusal/error
+    facts (redacted and bounded). Existing typed facts win; a seat that answered, or whose
+    answer may still arrive, gains nothing.
     """
     code, cause = str(row.get("failure_code") or ""), str(row.get("reported_cause") or "")
     status, state = str(row.get("status") or ""), str(row.get("operation_state") or "")
@@ -424,6 +425,11 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         from ouroboros.gateways.claudexor import run_failure_cause
 
         fallback_code, explanation = defaults[status]
+        raw_text = str(row.get("raw_text") or row.get("text") or "").strip()
+        if (not code or not cause) and (status == "empty" or (status == "parse_failure" and not raw_text)):
+            upstream = empty_response_failure_facts(row.get("usage"), row.get("message"))
+            code = code or upstream.get("failure_code", "")
+            cause = cause or upstream.get("reported_cause", "")
         code = code or fallback_code
         words = str(row.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
         if not cause and words:
@@ -431,6 +437,230 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
                 words = f"{explanation} {words}"
             cause = " ".join(run_failure_cause({"safeMessage": words}).split())
     return {"failure_code": code, "reported_cause": cause}
+
+
+def retain_terminal_response_facts(
+    target_usage: Dict[str, Any], round_usage: Mapping[str, Any], msg: Any = None,
+) -> None:
+    """Carry per-round provenance and the terminal round's finish, refusal and body-error facts."""
+    import copy
+    from ouroboros.utils import truncate_within_limit
+
+    for key in ("response_finish_reason", "provider_error", "response_refusal"):
+        target_usage.pop(key, None)
+    if isinstance(round_usage, Mapping):
+        seen_attempts = list(target_usage.get("ledger_attempt_ids") or [])
+        for attempt_id in (round_usage.get("ledger_attempt_ids") or []):
+            if attempt_id and attempt_id not in seen_attempts:
+                seen_attempts.append(attempt_id)
+        if seen_attempts:
+            target_usage["ledger_attempt_ids"] = seen_attempts
+        for fact in ("resolved_model", "provider", "claudexor", "model_role_route"):
+            if round_usage.get(fact):
+                target_usage[fact] = round_usage[fact]
+        if "response_finish_reason" in round_usage:
+            target_usage["response_finish_reason"] = round_usage["response_finish_reason"]
+        if isinstance(round_usage.get("provider_error"), Mapping):
+            target_usage["provider_error"] = copy.deepcopy(dict(round_usage["provider_error"]))
+        if isinstance(round_usage.get("response_refusal"), str) and round_usage["response_refusal"].strip():
+            target_usage["response_refusal"] = truncate_within_limit(round_usage["response_refusal"].strip(), 600)
+    if isinstance(msg, Mapping):
+        if "response_finish_reason" not in target_usage and "stop_reason" in msg:
+            target_usage["response_finish_reason"] = msg["stop_reason"]
+        refusal = msg.get("refusal")
+        if isinstance(refusal, str) and refusal.strip() and "response_refusal" not in target_usage:
+            target_usage["response_refusal"] = truncate_within_limit(refusal.strip(), 600)
+
+
+def native_response_failure_kind(usage: Any, msg: Any = None, tool_calls: Sequence[Any] = ()) -> str:
+    """Classify returned provider failures before delivery confirmation or output handling."""
+    from ouroboros._usage_response import _CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason
+
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    if isinstance(usage_map.get("provider_error"), Mapping):
+        return "provider_error"
+    finish_present, finish_raw = response_finish_reason(usage_map, msg)
+    finish_low = str(finish_raw or "").strip().lower()
+    if finish_low in {"error", "failed"}:
+        return "provider_error"
+    refusal = str(usage_map.get("response_refusal") or (msg.get("refusal") if isinstance(msg, Mapping) else "") or "").strip()
+    if finish_low in _CONTENT_REFUSAL_FINISH_REASONS or refusal:
+        return "provider_refusal"
+    content = str(msg.get("content") or "") if isinstance(msg, Mapping) else ""
+    if finish_present and finish_raw is None and not content.strip() and not tool_calls:
+        return "incomplete_empty"
+    return ""
+
+
+def bounded_failure_cause(text: str) -> str:
+    from ouroboros.gateways.claudexor import run_failure_cause
+
+    # run_failure_cause already collapses whitespace before its bound; its omission marker keeps its newline.
+    return run_failure_cause({"safeMessage": str(text or "")})
+
+
+def empty_response_failure_facts(usage: Any, msg: Any = None) -> Dict[str, str]:
+    """Derive typed failure facts for an empty review answer from upstream response metadata."""
+    from ouroboros._usage_response import (
+        _CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason,
+    )
+
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    body_err = usage_map.get("provider_error") if isinstance(usage_map.get("provider_error"), Mapping) else None
+    refusal = str(usage_map.get("response_refusal") or (msg.get("refusal") if isinstance(msg, Mapping) else "") or "").strip()
+    finish_present, finish_raw = response_finish_reason(usage_map, msg)
+    finish = str(finish_raw or "").strip() if finish_raw is not None else ""
+    finish_low = finish.lower()
+    if body_err:
+        code = str(body_err.get("code") or body_err.get("kind") or "provider_body_error").strip()
+        detail = str(body_err.get("message") or "").strip()
+        text = f"Provider returned a body error (code={code}): {detail}" if detail else f"Provider returned a body error (code={code})."
+        return {"failure_code": code, "reported_cause": bounded_failure_cause(text)}
+    if finish_low in _CONTENT_REFUSAL_FINISH_REASONS:
+        suffix = f": {refusal}" if refusal else "."
+        return {"failure_code": finish_low, "reported_cause": bounded_failure_cause(f"Upstream provider stopped with finish_reason={finish} (empty response){suffix}")}
+    if refusal:
+        return {"failure_code": "refusal", "reported_cause": bounded_failure_cause(f"Upstream provider returned refusal with empty content: {refusal}")}
+    if finish_low in OUTPUT_LIMIT_FINISH_REASONS:
+        return {"failure_code": "output_limit_exhausted", "reported_cause": bounded_failure_cause(f"Upstream response ended at output token limit with empty visible content (finish_reason={finish}).")}
+    if finish:
+        return {"failure_code": f"finish_reason_{finish_low}", "reported_cause": bounded_failure_cause(f"Reviewer returned an empty response (finish_reason={finish}).")}
+    if finish_present and finish_raw is None:
+        return {"failure_code": "provider_incomplete_response", "reported_cause": "Upstream provider returned an incomplete empty response (finish_reason=null)."}
+    return {}
+
+
+def is_non_retryable_empty_response(usage: Any, msg: Any = None) -> bool:
+    """Whether an empty review answer carries a permanent upstream stop/refusal that must not blindly retry."""
+    from ouroboros._usage_response import (
+        _CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason,
+    )
+    from ouroboros.context_budget import CONTEXT_OVERFLOW_CODES
+
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    body_err = usage_map.get("provider_error") if isinstance(usage_map.get("provider_error"), Mapping) else None
+    if body_err:
+        return str(body_err.get("kind") or "") not in {"rate_limit", "provider_transient"}
+    refusal = str(usage_map.get("response_refusal") or (msg.get("refusal") if isinstance(msg, Mapping) else "") or "").strip()
+    if refusal:
+        return True
+    _present, finish_raw = response_finish_reason(usage_map, msg)
+    finish_low = str(finish_raw or "").strip().lower()
+    return finish_low in (_CONTENT_REFUSAL_FINISH_REASONS | OUTPUT_LIMIT_FINISH_REASONS | CONTEXT_OVERFLOW_CODES | {"error", "failed"})
+
+
+def rejected_stream_terminal_facts(exc: BaseException) -> tuple[Dict[str, Any], Dict[str, str]]:
+    """Extract terminal response facts, captured attempt ids, and typed failure cause from a rejected stream."""
+    from ouroboros.copilot_responses import copilot_response_failure
+    from ouroboros.llm_stream import RejectedProviderStream
+
+    rejected = copilot_response_failure(exc) or (exc if isinstance(exc, RejectedProviderStream) else None)
+    if not isinstance(rejected, RejectedProviderStream):
+        return {}, {}
+    rej_usage = dict(getattr(rejected, "stream_usage", None) or getattr(exc, "usage", None) or {})
+    rej_usage.update(getattr(rejected, "terminal_facts", None) or {})
+    attempts: list[str] = []
+    for src in (
+        getattr(exc, "ledger_attempt_ids", None) or (),
+        getattr(rejected, "ledger_attempt_ids", None) or (),
+        (getattr(getattr(exc, "physical_attempt_capture", None), "attempt_id", None),),
+        rej_usage.get("ledger_attempt_ids") or (),
+    ):
+        for aid in src:
+            text = str(aid or "").strip()
+            if text and text not in attempts:
+                attempts.append(text)
+    if attempts:
+        rej_usage["ledger_attempt_ids"] = attempts
+    return rej_usage, empty_response_failure_facts(rej_usage)
+
+
+def review_exception_failure_facts(
+    exc: BaseException,
+    *,
+    failure_custody: Optional[Mapping[str, Any]] = None,
+    http_status: Optional[int] = None,
+    error_msg: str = "",
+    slot: Any = None,
+    requested_max_tokens: int = 0,
+    include_exc_attributes: bool = True,
+) -> Dict[str, str]:
+    """Derive bounded failure_code and reported_cause across rejected streams and native overflow 400s."""
+    custody = failure_custody if isinstance(failure_custody, Mapping) else {}
+    exc_code = str(getattr(exc, "code", "") or "").strip() if include_exc_attributes else ""
+    exc_cause = str(getattr(exc, "reported_cause", "") or "").strip() if include_exc_attributes else ""
+    failure_code = exc_code or str(custody.get("failure_code") or "").strip()
+    reported_cause = exc_cause or str(custody.get("reported_cause") or "").strip()
+    verbatim = bool(reported_cause)  # an owner's own reported cause stays as it was given
+    if not failure_code or not reported_cause:
+        _rej_usage, eff = rejected_stream_terminal_facts(exc)
+        failure_code = failure_code or eff.get("failure_code", "")
+        reported_cause = reported_cause or eff.get("reported_cause", "")
+    if not reported_cause and http_status == 400 and isinstance(custody.get("native_context"), Mapping) and slot is not None:
+        try:
+            from ouroboros.reviewer_window import slot_usable_input_for_previous_request
+
+            nc = custody["native_context"]
+            prev_req = nc.get("previous_request") or {}
+            win_info = nc.get("window") or {}
+            win_route = win_info.get("model_route") if isinstance(win_info, Mapping) else None
+            req_tokens = int(nc.get("output_allowance_tokens") or requested_max_tokens or getattr(slot, "max_tokens", 0) or 0)
+            usable, _reserve, prev_pt = slot_usable_input_for_previous_request(
+                win_info, prev_req,
+                model=str(getattr(slot, "model", "") or ""),
+                requested_max_tokens=req_tokens,
+                profile=str(getattr(slot, "session_profile", "") or ""),
+                use_local=getattr(slot, "use_local", None),
+                model_route=win_route,
+                slot_id=str(getattr(slot, "slot_id", "") or ""),
+            )
+            if prev_pt is not None and usable > 0 and prev_pt >= usable:
+                prev_route = str(prev_req.get("model") or prev_req.get("requested_model") or getattr(slot, "model", "") or "")
+                base_err = error_msg or str(exc)
+                reported_cause = bounded_failure_cause(
+                    f"{base_err} (previous request on {prev_route} already used {prev_pt:,} "
+                    f"prompt_tokens vs declared usable input limit {usable:,})"
+                )
+        except Exception:
+            pass
+    out: Dict[str, str] = {}
+    if failure_code:
+        out["failure_code"] = failure_code
+    if reported_cause:
+        out["reported_cause"] = reported_cause if verbatim else bounded_failure_cause(reported_cause)
+    return out
+
+
+def native_context_pressure_notice(
+    window: Any, previous_request: Any, output_allowance: int, *, current_model: str = "", current_profile: str = "",
+    current_use_local: Optional[bool] = None, current_route: Any = None, slot_id: str = "",
+) -> Optional[str]:
+    """Factual notice once a native episode's prompt_tokens enters the route's working margin."""
+    import math
+    from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
+    from ouroboros.reviewer_window import slot_usable_input_for_previous_request
+
+    win_map = window if isinstance(window, Mapping) else {}
+    usable, reserve, prev_tokens = slot_usable_input_for_previous_request(
+        win_map, previous_request,
+        model=current_model, requested_max_tokens=int(output_allowance or 0),
+        profile=current_profile, use_local=current_use_local, model_route=current_route,
+        slot_id=slot_id,
+    )
+    if prev_tokens is None or usable <= 0:
+        return None
+    margin = math.ceil(usable / RECLAIM_LOW_WATER_DIVISOR)
+    if prev_tokens < max(1, usable - margin):
+        return None
+    route_label = str(
+        previous_request.get("model") or previous_request.get("requested_model") or win_map.get("model") or "previous route"
+    )
+    return (
+        f"[CONTEXT_FACTS] previous_request={prev_tokens:,} prompt_tokens ({route_label}) | "
+        f"declared_usable_input={usable:,} | output_allowance={reserve:,}\n"
+        "Call compact_context(working_note=...) to fold older tool results if more inspection rounds "
+        "are needed, or call submit_review(answer=...) when ready."
+    )
 
 
 @dataclass
@@ -471,12 +701,19 @@ def review_failure_summary(row: Mapping[str, Any]) -> str:
 
     seat = str(row.get("slot_id") or row.get("seat_id") or "unknown seat")
     model = str(row.get("model_id") or row.get("model") or "model not reported")
-    parts = [f"{seat} ({model})", str(row.get("status") or "unknown")]
-    parts.extend(f"{key}={row[key]}" for key in TYPED_FAILURE_FACT_KEYS
-                 if key != "failure_details" and row.get(key) not in (None, ""))
-    details = row.get("failure_details")
+    effective = dict(row)
+    if (not effective.get("reported_cause") and not effective.get("error")
+            and not effective.get("raw_text") and isinstance(effective.get("usage"), Mapping)):
+        upstream = empty_response_failure_facts(effective.get("usage"), effective.get("message"))
+        for key, value in upstream.items():
+            if value and not effective.get(key):
+                effective[key] = value
+    parts = [f"{seat} ({model})", str(effective.get("status") or "unknown")]
+    parts.extend(f"{key}={effective[key]}" for key in TYPED_FAILURE_FACT_KEYS
+                 if key != "failure_details" and effective.get(key) not in (None, ""))
+    details = effective.get("failure_details")
     if isinstance(details, dict) and details:
         parts.append(json.dumps(details, ensure_ascii=False, sort_keys=True))
-    elif not row.get("reported_cause"):
-        parts.append(str(row.get("error") or row.get("raw_text") or "No cause was recorded."))
+    elif not effective.get("reported_cause"):
+        parts.append(str(effective.get("error") or effective.get("raw_text") or "No cause was recorded."))
     return str(redact_projection(" · ".join(parts)).value)

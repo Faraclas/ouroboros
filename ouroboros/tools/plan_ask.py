@@ -85,6 +85,7 @@ class Participant:
     slot: Any
     owner_marked: bool
     host_added: bool = False
+    requested_selector: str = ""
 
     @property
     def seat_id(self) -> str:
@@ -150,6 +151,14 @@ def _pool_slots(reviewer_effort: str) -> List[Any]:
                              "Fix the Reviewer rows on the Agents tab in Settings. Nothing was written.") from exc
 
 
+def _participant_selector(seat: Any) -> str:
+    if str(getattr(seat.slot, "subagent_id", "") or ""):
+        return str(seat.slot.subagent_id)
+    if str(getattr(seat.slot, "slot_id", "") or "") == "main":
+        return "main"
+    return str(getattr(seat.slot, "model", "") or getattr(seat.slot, "slot_id", "") or "")
+
+
 def resolve_participants(ask: Any, *, first_body_ask: bool, reviewer_effort: str = "",
                          reason: str = "") -> tuple[List[Participant], Dict[str, Any]]:
     """Use the shared composer; only Blocking tops up the first own-body ask."""
@@ -174,7 +183,8 @@ def resolve_participants(ask: Any, *, first_body_ask: bool, reviewer_effort: str
     seats = sorted(panel.seats, key=lambda seat: seat.slot.slot_id not in requested) if widened else panel.seats
     return ([Participant(replace(seat.slot, role_hint="plan reviewer", timeout_sec=PLAN_REVIEW_SLOT_TIMEOUT_SEC,
                                 max_tokens=PLAN_REVIEW_MAX_TOKENS, default_temperature=0.2), owner_marked=not seat.additional,
-                         host_added=widened and not seat.additional and seat.slot.slot_id not in requested)
+                         host_added=widened and not seat.additional and seat.slot.slot_id not in requested,
+                         requested_selector=_participant_selector(seat))
              for seat in seats], panel.facts)
 
 
@@ -567,7 +577,11 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     for participant in prepared.participants:
         sid = participant.seat_id
         participants.append({
-            "seat_id": sid, "model": str(participant.slot.model), "route": frozen_seat(participant.slot)["route"],
+            "seat_id": sid, "model": str(participant.slot.model),
+            "requested_selector": participant.requested_selector or (
+                "main" if sid == "main" else str(getattr(participant.slot, "subagent_id", "") or participant.slot.model)
+            ),
+            "route": frozen_seat(participant.slot)["route"],
             "retrieves": bool(slot_retrieves(participant.slot)), "owner_marked": bool(participant.owner_marked),
             "host_added": bool(participant.host_added), "dispatched": sid in base_facts and base_facts[sid]["status"] == "pending",
             "continued": bool(prepared.continued.get(sid)), "slot": frozen_seat(participant.slot),

@@ -13,6 +13,7 @@ Depends on ``git_ops`` via the module object (``_g.X``) so monkeypatched
 from __future__ import annotations
 
 import os
+import pathlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -180,95 +181,26 @@ def live_unmerged_paths() -> Optional[List[str]]:
     return [os.fsdecode(path) for path in unmerged_out.split(b"\0") if path]
 
 
-def _staged_blobs_batch(paths: List[bytes]) -> Tuple[Optional[Dict[bytes, bytes]], bytes]:
-    """Read the staged (stage-0) blob of every path in ONE bounded ``git cat-file
-    --batch`` process instead of one subprocess per path. Paths stay RAW BYTES
-    end-to-end (N1): git's ``:path`` batch requests are byte-safe, while a valid
-    POSIX filename with non-UTF-8 bytes fsdecodes to surrogates that a strict
-    UTF-8 re-encode cannot represent. Returns ``(blobs_by_path, b"")`` or
-    ``(None, failed_path)`` when any path's staged blob could not be read
-    (unmerged entries resolve to ``missing``)."""
-    if not paths:
-        return {}, b""
-    request = b"".join(b":" + path + b"\n" for path in paths)
-    rc, raw, _err = _g._run_git_process_bounded(
-        ["git", "cat-file", "--batch"], timeout=_GIT_RUN_TIMEOUT_SEC,
-        cwd=_g.REPO_DIR, text=False, input_data=request,
-    )
-    if rc != 0 or not isinstance(raw, bytes):
-        return None, paths[0]
-    blobs: Dict[bytes, bytes] = {}
-    cursor = 0
-    for path in paths:
-        header_end = raw.find(b"\n", cursor)
-        if header_end < 0:
-            return None, path
-        header = raw[cursor:header_end].split(b" ")
-        if len(header) == 2 and header[1] == b"missing":
-            return None, path
-        if len(header) != 3 or header[1] != b"blob":
-            return None, path
-        try:
-            size = int(header[2])
-        except ValueError:
-            return None, path
-        blob_start = header_end + 1
-        blob_end = blob_start + size
-        if blob_end >= len(raw) or raw[blob_end:blob_end + 1] != b"\n":
-            return None, path
-        blobs[path] = raw[blob_start:blob_end]
-        cursor = blob_end + 1
-    return blobs, b""
-
-
 def managed_assisted_marker_check() -> Tuple[bool, str]:
     """Reject leftover conflict markers in the STAGED tree — the PRIMARY leakage gate: once the
     agent `git add`-s a marked file it is a 'resolved' (stage-0) entry, so `--diff-filter=U`
-    no longer catches it. Scan the raw staged blob (no diff '+' prefix); flag a file only when
-    BOTH a `<<<<<<<` and a `>>>>>>>` marker line are present (avoids false-positives on a lone
-    markdown `=======` underline). Every git call is BOUNDED, and the blob scan is ONE
-    ``git cat-file --batch`` process for the whole staged set, not one process per path."""
-    import re
+    no longer catches it. Scan the raw staged blob (no diff '+' prefix); flag a Git conflict
+    start (`<<<<<<<`) or end (`>>>>>>>`) marker line while ignoring lone markdown `=======`
+    underlines. Every git call is BOUNDED, and the blob scan is ONE ``git cat-file --batch``
+    process for the whole staged set, not one process per path."""
+    from ouroboros.tools.git_plumbing import scan_staged_conflict_markers
 
-    start_re = re.compile(br"^<{7}", re.MULTILINE)
-    end_re = re.compile(br"^>{7}", re.MULTILINE)
-    rc_n, names_raw, _ne = _g._run_git_process_bounded(
-        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRTUXB"],
-        timeout=_GIT_RUN_TIMEOUT_SEC, cwd=_g.REPO_DIR, text=False,
-    )
-    if rc_n != 0 or not isinstance(names_raw, bytes):
-        return False, "⚠️ MANAGED_UPDATE_ERROR: could not inspect staged files for conflict markers."
-    # Paths stay RAW BYTES through the batch (N1); fsdecode is for DIAGNOSTICS
-    # and the fallback argv only (argv round-trips via the surrogateescape
-    # fsencode, so git receives the original bytes back).
-    paths = [value for value in names_raw.split(b"\0") if value]
-    # `cat-file --batch` requests are newline-delimited: a path containing a
-    # newline cannot ride the batch and falls back to a bounded per-path read.
-    batch_paths = [path for path in paths if b"\n" not in path]
-    blobs, failed_path = _staged_blobs_batch(batch_paths)
-    if blobs is None:
-        return False, (
-            "⚠️ MANAGED_UPDATE_ERROR: could not inspect staged file "
-            f"{os.fsdecode(failed_path)}."
+    def _run(cmd: List[str], *, cwd: str, input_data: Optional[bytes] = None) -> Tuple[int, bytes, bytes]:
+        rc, out, err = _g._run_git_process_bounded(
+            cmd, timeout=_GIT_RUN_TIMEOUT_SEC, cwd=cwd, text=False, input_data=input_data,
         )
-    for path in (path for path in paths if b"\n" in path):
-        rc_s, blob_raw, _se = _g._run_git_process_bounded(
-            ["git", "show", f":{os.fsdecode(path)}"], timeout=_GIT_RUN_TIMEOUT_SEC,
-            cwd=_g.REPO_DIR, text=False,
-        )
-        if rc_s != 0 or not isinstance(blob_raw, bytes):
-            return False, (
-                "⚠️ MANAGED_UPDATE_ERROR: could not inspect staged file "
-                f"{os.fsdecode(path)}."
-            )
-        blobs[path] = blob_raw
-    bad: List[str] = []
-    for path in paths:
-        blob = blobs.get(path, b"")
-        if b"\0" in blob:
-            continue
-        if start_re.search(blob) and end_re.search(blob):
-            bad.append(os.fsdecode(path))
+        return rc, out if isinstance(out, bytes) else b"", err if isinstance(err, bytes) else b""
+
+    bad, failed_path, list_failed = scan_staged_conflict_markers(pathlib.Path(_g.REPO_DIR), runner=_run)
+    if bad is None:
+        if list_failed:
+            return False, "⚠️ MANAGED_UPDATE_ERROR: could not inspect staged files for conflict markers."
+        return False, f"⚠️ MANAGED_UPDATE_ERROR: could not inspect staged file {os.fsdecode(failed_path)}."
     if bad:
         return False, (
             "⚠️ MANAGED_UPDATE_ERROR: unresolved conflict markers remain in: "

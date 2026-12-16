@@ -2,6 +2,7 @@ import { accountRows, claudexorStatus, READ_OK } from './claudexor_status_store.
 import { apiFetch } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
+export const MODEL_CATALOG_REFRESH_TIMEOUT_MS = 60000;
 let catalogRefreshSeq = 0;
 const buttonRefreshes = new WeakMap();
 
@@ -166,6 +167,55 @@ export function catalogReadNote(data = {}, { compact = false } = {}) {
     return `${reason} Existing suggestions and your selection are kept. Refresh Model Catalog in Models to retry.`;
 }
 
+export function formatCatalogRefreshStatus(data = {}, { probe = false } = {}) {
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const read_state = catalogReadState(data);
+    const summary = probe && data?.refresh_summary && typeof data.refresh_summary === 'object'
+        ? data.refresh_summary : null;
+
+    if (summary) {
+        const confirmed = Number(summary.probed_confirmed ?? summary.probed ?? 0);
+        const failed = Number(summary.probed_failed ?? 0);
+        const summaryErrors = Array.isArray(summary.errors)
+            ? summary.errors.map((e) => (typeof e === 'string' ? { error: e } : e)).filter(Boolean)
+            : (summary.error ? [{ error: String(summary.error) }] : []);
+        const refreshFailed = summary.ok === false || summary.saved === false || summaryErrors.length > 0 || failed > 0;
+        if (refreshFailed) {
+            const parts = [];
+            if (summary.saved === false) parts.push('Catalog refresh could not be saved');
+            else if (summary.ok === false) parts.push('Catalog refresh failed');
+            else parts.push('Catalog refresh partially completed');
+
+            const probeStats = [];
+            if (confirmed > 0) probeStats.push(`${confirmed} confirmed`);
+            if (failed > 0) probeStats.push(`${failed} failed`);
+            if (probeStats.length) parts.push(`probes: ${probeStats.join(', ')}`);
+
+            const cause = summarizeReadErrors(summaryErrors);
+            if (cause) parts.push(cause);
+
+            const readNote = read_state !== 'ok' ? catalogReadNote({ ...data, read_state }, { compact: true }) : '';
+            const kept = items.length ? `${items.length} model${items.length === 1 ? '' : 's'} kept.` : '';
+            return { text: [`${parts.join(' — ')}.`, kept, readNote].filter(Boolean).join(' '), tone: 'warn' };
+        }
+    }
+
+    if (read_state !== 'ok') {
+        return { text: catalogReadNote({ ...data, read_state }), tone: 'warn' };
+    }
+    if (items.length) {
+        if (probe) {
+            const confirmed = Number(summary?.probed_confirmed ?? summary?.probed ?? 0);
+            return {
+                text: `Updated catalog: ${items.length} models${confirmed > 0 ? ` (${confirmed} probed)` : ''}.`,
+                tone: 'ok',
+            };
+        }
+        return { text: `Loaded ${items.length} models.`, tone: 'ok' };
+    }
+    return { text: 'No provider catalogs available yet. This is optional.', tone: 'muted' };
+}
+
 function setCatalogStatus(statusEl, text, tone = 'muted') {
     setInlineStatus(statusEl, text, tone);
 }
@@ -192,22 +242,36 @@ function fillCatalogDatalist(data) {
 }
 
 export async function refreshModelCatalog({ button } = {}) {
+    const probe = Boolean(arguments[0]?.probe);
     const refreshSeq = ++catalogRefreshSeq;
     const statusEl = document.getElementById('settings-model-catalog-status');
-    setCatalogStatus(statusEl, 'Refreshing model catalog...', 'muted');
+    const timeoutMs = probe ? MODEL_CATALOG_REFRESH_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS;
+    setCatalogStatus(
+        statusEl,
+        probe ? 'Updating model catalog & probing thinking levels...' : 'Refreshing model catalog...',
+        'muted',
+    );
     if (button) {
         buttonRefreshes.set(button, refreshSeq);
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
     }
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), MODEL_CATALOG_TIMEOUT_MS);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-        const resp = await apiFetch('/api/model-catalog', {
-            cache: 'no-store',
-            signal: controller.signal,
-        });
+        const resp = probe
+            ? await apiFetch('/api/model-catalog/refresh', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ probe_thinking: true }),
+                cache: 'no-store',
+                signal: controller.signal,
+            })
+            : await apiFetch('/api/model-catalog', {
+                cache: 'no-store',
+                signal: controller.signal,
+            });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         if (!Array.isArray(data?.items)) throw new Error(data?.error || 'Model catalog response has no model list');
@@ -220,20 +284,15 @@ export async function refreshModelCatalog({ button } = {}) {
         const read_state = catalogReadState(data);
         fillCatalogDatalist({ ...data, read_state });
 
-        if (read_state !== 'ok') {
-            setCatalogStatus(statusEl, catalogReadNote({ ...data, read_state }), 'warn');
-        } else if (items.length) {
-            setCatalogStatus(statusEl, `Loaded ${items.length} models.`, 'ok');
-        } else {
-            setCatalogStatus(statusEl, 'No provider catalogs available yet. This is optional.', 'muted');
-        }
+        const { text, tone } = formatCatalogRefreshStatus({ ...data, read_state }, { probe });
+        setCatalogStatus(statusEl, text, tone);
         return { ...data, items, errors, read_state };
     } catch (err) {
         if (refreshSeq !== catalogRefreshSeq) {
             return { items: [], errors: [{ provider_id: 'catalog', error: 'stale refresh' }], stale: true };
         }
         const message = err?.name === 'AbortError'
-            ? `Timed out after ${Math.round(MODEL_CATALOG_TIMEOUT_MS / 1000)}s`
+            ? `Timed out after ${Math.round(timeoutMs / 1000)}s`
             : (err.message || err);
         fillCatalogDatalist({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: String(message) }] });
         setCatalogStatus(

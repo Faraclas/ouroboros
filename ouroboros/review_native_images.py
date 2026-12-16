@@ -34,6 +34,7 @@ class NativeReviewImages:
         self.sent_messages = []
         self.candidates = {}
         self.refusals = {}
+        self.confirmed_digests = set()
 
     def accept(self, call_id, path, result, private, *, round_idx):
         """Called only by the episode thread, after success OR abandonment."""
@@ -163,6 +164,7 @@ class NativeReviewImages:
                 fact.update(status="delivered", delivered=True)
                 fact.pop("reason", None)
                 fact.setdefault("deliveries", []).append({"round": round_idx, **candidate})
+                self.confirmed_digests.add((candidate["sha256"], candidate["model"], candidate["profile"]))
             else:
                 reason = "request dispatched without a successful response; inspection on that request unconfirmed"
                 self._gap(fact, reason, status="unconfirmed")
@@ -177,11 +179,23 @@ class NativeReviewImages:
             return False
         if _is_structured_context_overflow_exception(error):
             reason = "provider context window refused the request containing this image; original retained"
+            target_ids = list(self.candidates)
         elif refusal := completed_image_refusal(error):
+            target_ids = [
+                image_id for image_id, candidate in self.candidates.items()
+                if (candidate["sha256"], slot.model, slot.session_profile) not in self.confirmed_digests
+                and not any(
+                    d.get("model") == slot.model and d.get("profile") == slot.session_profile
+                    for d in (self.facts[image_id].get("deliveries") or [])
+                )
+            ]
+            if not target_ids:
+                return False
             reason = f"provider refused the request containing this image: {refusal}; original retained"
         else:
             return False
-        for image_id, candidate in self.candidates.items():
+        for image_id in target_ids:
+            candidate = self.candidates[image_id]
             self.refusals[(image_id, slot.model, slot.session_profile)] = reason
             fact = self.facts[image_id]
             self._gap(fact, reason)

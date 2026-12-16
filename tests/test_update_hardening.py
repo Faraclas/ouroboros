@@ -187,3 +187,109 @@ def test_render_prompt_diff_caches_non_default_widths(tmp_path, monkeypatch):
     # The default width never re-runs git at all (the built body is reused).
     subject.render_prompt_diff()
     assert calls["count"] == 1
+
+
+def test_managed_resolver_cyber_pro_orphan_marker_and_non_cyber_refusal(tmp_path, monkeypatch):
+    import json
+    from ouroboros import commit_admission
+    from ouroboros.review_ledger import CouplingOutcome
+    from ouroboros.tools import git as owner, review_helpers
+    from ouroboros.tools.registry import ToolContext
+
+    repo, head = _init_repo(tmp_path)
+    (repo / "VERSION").write_text("1.0.0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add VERSION")
+    _git(repo, "checkout", "-q", "-b", "remote-sim")
+    (repo / "a.txt").write_text("remote change\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "remote edits a")
+    _git(repo, "checkout", "-q", head)
+    (repo / "a.txt").write_text("local change\n")
+    _point_at(monkeypatch, tmp_path, repo, head)
+    plan = update_merge.plan_managed_update_merge(fetch=False)
+    ok, msg, m0 = update_merge.materialize_assisted_merge_live(
+        head, plan["local_snapshot"], plan["target_sha"], plan["base_sha"],
+    )
+    assert ok, msg
+    tx = {
+        "phase": "assisted_resolution", "task_id": "resolver",
+        "pre_update_sha": plan["base_sha"], "pre_update_branch": head,
+        "local_snapshot": plan["local_snapshot"], "target_sha": plan["target_sha"],
+    }
+    update_merge.write_update_tx(tx)
+    meta = _authority_metadata(tx)
+    ctx = ToolContext(
+        repo_dir=repo, drive_root=tmp_path / "data", system_repo_dir=repo,
+        task_id="resolver", task_metadata=meta, emit_progress_fn=lambda *a: None,
+    )
+    monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
+    monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
+        "source": "index", "status": "not_applicable", "findings": [], "unavailable": []})
+    monkeypatch.setattr(owner, "_auto_push", lambda *a, **kw: "")
+    tests_ran = []
+    monkeypatch.setattr(owner, "_run_review_preflight_tests", lambda *a, **kw: tests_ran.append(True) or None)
+    monkeypatch.setattr(owner, "_managed_post_commit_tests_gate", lambda *a, **kw: "")
+    monkeypatch.setattr(owner, "_finish_managed_commit", lambda *a, **kw: "OK: managed committed")
+
+    def reviewer(_c, _m, **kw):
+        from ouroboros.review_dispatch import invoke_review_paid_stamp
+        invoke_review_paid_stamp(ctx._review_paid_stamp)
+        ctx._last_triad_raw_results = [{"slot_id": "critic", "status": "responded", "parsed": [], "raw_text": "[]"}]
+        return None, CouplingOutcome(verdict="PASS", status="responded"), "", []
+
+    monkeypatch.setattr(owner, "_run_parallel_review", reviewer)
+    (repo / "notes.md").write_text("clean\n>>>>>>> theirs\n")
+    (repo / "a.txt").write_text("resolved\n")
+
+    # Outside Cyber Pro: orphan marker refuses before review/commit.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "blocking")
+    refused = owner._repo_commit_push(ctx, "Managed merge", skip_advisory_review=True)
+    assert "PREFLIGHT_BLOCKED" in refused and "notes.md" in refused
+    assert not tests_ran
+
+    # In Cyber Pro: orphan marker warns before Git, mandatory tests STILL run, and continuation commits 2-parent merge.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "advisory")
+    update_merge.reestablish_merge_head(plan["target_sha"])
+    first = owner._repo_commit_push(ctx, "Managed merge", skip_advisory_review=True)
+    assert first.startswith("Review outcome returned before commit"), first
+    assert tests_ran == [True]
+    assert any("PREFLIGHT_BLOCKED" in str(w) and "notes.md" in str(w) for w in ctx._review_advisory)
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    landed = owner._repo_commit_push(
+        ctx, "Managed merge", review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "Cyber Pro continuation."},
+    )
+    assert landed == "OK: managed committed"
+    assert any("MANAGED_UPDATE_ERROR" in str(w) and "notes.md" in str(w) for w in ctx._review_advisory)
+    merged = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert _git(repo, "rev-list", "--parents", "-n", "1", merged).stdout.strip().split() == [
+        merged, plan["base_sha"], plan["target_sha"],
+    ]
+
+
+def test_conflict_marker_wider_prefix_and_single_staged_scan_reuse(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros.tools import git_plumbing as gp
+    from supervisor import update_candidate
+
+    assert gp.blob_has_conflict_markers(b"<<<<<<<<<< ours\nx\n==========\ny\n>>>>>>>>>> theirs\n")
+    assert not gp.blob_has_conflict_markers(b"Heading\n==========\nbody\n")
+
+    repo, head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    (repo / "VERSION").write_text("1.0.0\n")
+    (repo / "a.txt").write_text("resolved\n")
+    _git(repo, "add", "VERSION", "a.txt")
+    tree_sha = _git(repo, "write-tree").stdout.strip()
+    calls = []
+    orig_scan = gp.scan_staged_conflict_markers
+    monkeypatch.setattr(gp, "scan_staged_conflict_markers", lambda *a, **k: (calls.append(1) or orig_scan(*a, **k)))
+    ctx = SimpleNamespace(repo_dir=repo, _last_staged_marker_scan=None)
+    assert gp.staged_conflict_marker_preflight(repo, ctx) is None
+    assert len(calls) == 1
+    ok, err = gp.managed_marker_check_for(ctx, {"binding": {"tree_sha": tree_sha}})
+    assert ok and not err
+    assert len(calls) == 1  # exact tree_sha reused without second cat-file --batch
+    assert update_candidate.managed_assisted_marker_check() == (True, "")

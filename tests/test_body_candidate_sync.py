@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pathlib
+import sys
 
 import pytest
 
@@ -954,3 +955,433 @@ def test_resumed_review_consumers_keep_foreign_staged_work_out_of_commits(candid
     assert landed.startswith("OK: committed"), landed
     assert git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines() == ["change.py"]
     assert (repo / "foreign.txt").read_bytes() == b"owner wip\n"
+
+
+def _stub_review_commit_env(monkeypatch, owner, *, enforcement: str):
+    from ouroboros import commit_admission
+    from ouroboros.review_ledger import CouplingOutcome
+    from ouroboros.tools import review_helpers
+
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", enforcement)
+    monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
+    monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
+        "status": "not_applicable", "findings": [], "unavailable": []})
+    monkeypatch.setattr(owner, "_run_review_preflight_tests", lambda *a, **kw: None)
+    monkeypatch.setattr(owner, "_post_commit_result", lambda *a, **kw: None)
+    monkeypatch.setattr(owner, "_auto_push", lambda *a, **kw: "")
+    reviews = []
+
+    def reviewer(ctx, _msg, **kw):
+        from ouroboros.review_dispatch import invoke_review_paid_stamp
+        invoke_review_paid_stamp(ctx._review_paid_stamp)
+        reviews.append(kw["review_binding_fingerprint"])
+        ctx._last_triad_raw_results = [{"slot_id": "critic", "status": "responded", "parsed": [], "raw_text": "[]"}]
+        return None, CouplingOutcome(verdict="PASS", status="responded"), "", []
+
+    monkeypatch.setattr(owner, "_run_parallel_review", reviewer)
+    return reviews
+
+
+@pytest.mark.parametrize("enforcement", ["blocking", "advisory"])
+@pytest.mark.parametrize("explicit_paths", [False, True])
+def test_conflict_resolution_via_commit_reviewed_blocks_markers_and_partial_paths(
+    history, monkeypatch, enforcement, explicit_paths,
+):
+    import json
+    from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    authored = candidate_commit(candidate, files={"ouroboros/mod_a.py": "GEN = 'CAND'\n", "mine.py": "x = 1\n"})
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    accepted = peer(serving, "ouroboros/mod_a.py", "GEN = 'PEER'\n")
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    assert git(candidate, "diff", "--name-only", "--diff-filter=U") == "ouroboros/mod_a.py"
+    assert "<<<<<<<" in (candidate / "ouroboros/mod_a.py").read_text()
+
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement=enforcement)
+    (candidate / "mine.py").write_text("x = 2\n")
+    if explicit_paths:
+        partial = owner._repo_commit_push(ctx, "Merge", paths=["mine.py"], skip_advisory_review=True)
+        assert "GIT_PARTIAL_MERGE_BLOCKED" in partial and "ouroboros/mod_a.py" in partial
+        assert git(candidate, "diff", "--name-only", "--diff-filter=U") == "ouroboros/mod_a.py"
+        assert git(candidate, "rev-parse", "MERGE_HEAD") == accepted and not reviews
+
+    # Unresolved conflict markers must block before git add / tests / review while preserving MERGE_HEAD and UU.
+    paths_arg = ["ouroboros/mod_a.py", "mine.py"] if explicit_paths else None
+    marked = owner._repo_commit_push(ctx, "Merge", paths=paths_arg, skip_advisory_review=True)
+    assert "PREFLIGHT_BLOCKED" in marked and "ouroboros/mod_a.py" in marked
+    assert git(candidate, "diff", "--name-only", "--diff-filter=U") == "ouroboros/mod_a.py"
+    assert git(candidate, "rev-parse", "MERGE_HEAD") == accepted and not reviews
+    assert "<<<<<<<" in (candidate / "ouroboros/mod_a.py").read_text()
+
+    # Resolve conflict on disk without shell git add; commit_reviewed handles staging and merge commit.
+    (candidate / "ouroboros/mod_a.py").write_text("GEN = 'RESOLVED'\n")
+    first = owner._repo_commit_push(ctx, "Merge serving", paths=paths_arg, skip_advisory_review=True)
+    if enforcement == "blocking":
+        merged = git(candidate, "rev-parse", "HEAD")
+        assert first.startswith("OK: committed"), first
+        assert git(candidate, "rev-list", "--parents", "-n", "1", merged).split() == [merged, authored, accepted]
+        assert git(candidate, "show", "HEAD:ouroboros/mod_a.py") == "GEN = 'RESOLVED'"
+        return
+    assert first.startswith("Review outcome returned before commit"), first
+    assert git(candidate, "rev-parse", "HEAD") == authored
+    assert git(candidate, "rev-parse", "MERGE_HEAD") == accepted
+    assert not git(candidate, "diff", "--cached", "--name-only")
+    assert (candidate / "ouroboros/mod_a.py").read_text() == "GEN = 'RESOLVED'\n"
+    reference = json.loads(first.split("\n", 1)[1])["review_reference"]
+    # Re-introducing full OR orphan conflict markers after Advisory handback is caught cleanly.
+    for broken in ("<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n", "GEN = 'A'\n>>>>>>> theirs\n", "<<<<<<< ours\nGEN = 'A'\n"):
+        (candidate / "ouroboros/mod_a.py").write_text(broken)
+        reintroduced = owner._repo_commit_push(
+            ctx, "Merge serving", paths=paths_arg, review_reference=reference,
+            author_disposition={"disposition": "accepted", "rationale": "Checked."},
+        )
+        assert "PREFLIGHT_BLOCKED" in reintroduced and "ouroboros/mod_a.py" in reintroduced
+        assert git(candidate, "rev-parse", "HEAD") == authored and git(candidate, "rev-parse", "MERGE_HEAD") == accepted
+    # A lone Markdown '=======' underline is not a conflict marker.
+    (candidate / "ouroboros/mod_a.py").write_text("'''Title\n=======\n'''\nGEN = 'RESOLVED'\n")
+    landed = owner._repo_commit_push(
+        ctx, "Merge serving", paths=paths_arg, review_reference=reference,
+        author_disposition={"disposition": "accepted", "rationale": "Resolved conflict verified."},
+    )
+    merged = git(candidate, "rev-parse", "HEAD")
+    assert landed.startswith("OK: committed"), landed
+    assert git(candidate, "rev-list", "--parents", "-n", "1", merged).split() == [merged, authored, accepted]
+    committed_a = git(candidate, "show", "HEAD:ouroboros/mod_a.py")
+    assert "=======" in committed_a and "GEN = 'RESOLVED'" in committed_a
+    assert len(reviews) == 1
+
+
+@pytest.mark.parametrize("enforcement", ["blocking", "advisory"])
+@pytest.mark.parametrize("explicit_paths", [False, True])
+def test_deletion_conflict_resolution_commits_with_and_without_handback(
+    history, monkeypatch, enforcement, explicit_paths,
+):
+    import json
+    from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    authored = candidate_commit(
+        candidate, files={"ouroboros/mod_b.py": "GEN = 'CAND_MOD'\n"}, delete=("ouroboros/gone.py",),
+    )
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    accepted = candidate_commit(
+        serving, "peer delete/edit", files={"ouroboros/gone.py": "GEN = 'PEER_EDIT'\n"}, delete=("ouroboros/mod_b.py",),
+    )
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    assert set(git(candidate, "diff", "--name-only", "--diff-filter=U").splitlines()) == {
+        "ouroboros/gone.py", "ouroboros/mod_b.py",
+    }
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement=enforcement)
+    # Resolve both DU (gone.py) and UD (mod_b.py) conflicts by deleting both on disk.
+    for rel in ("ouroboros/gone.py", "ouroboros/mod_b.py"):
+        if (candidate / rel).exists():
+            (candidate / rel).unlink()
+    paths_arg = ["ouroboros/gone.py", "ouroboros/mod_b.py"] if explicit_paths else None
+    first = owner._repo_commit_push(ctx, "Resolve deletion conflicts", paths=paths_arg, skip_advisory_review=True)
+    if enforcement == "advisory":
+        assert first.startswith("Review outcome returned before commit"), first
+        assert git(candidate, "rev-parse", "MERGE_HEAD") == accepted
+        reference = json.loads(first.split("\n", 1)[1])["review_reference"]
+        first = owner._repo_commit_push(
+            ctx, "Resolve deletion conflicts", paths=paths_arg, review_reference=reference,
+            author_disposition={"disposition": "accepted", "rationale": "Deletions verified."},
+        )
+    merged = git(candidate, "rev-parse", "HEAD")
+    assert first.startswith("OK: committed"), first
+    assert len(reviews) == 1
+    assert git(candidate, "rev-list", "--parents", "-n", "1", merged).split() == [merged, authored, accepted]
+    assert "ouroboros/gone.py" not in git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert "ouroboros/mod_b.py" not in git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+
+
+def test_leading_space_unmerged_and_cyber_pro_marker_authority(history, monkeypatch):
+    import json
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    candidate_commit(candidate, files={" notes.md": "ours\n"})
+    accepted = candidate_commit(serving, "peer space note", files={" notes.md": "theirs\n"})
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    _stub_review_commit_env(monkeypatch, owner, enforcement="blocking")
+    blocked = owner._repo_commit_push(ctx, "Blocked", skip_advisory_review=True)
+    assert "PREFLIGHT_BLOCKED" in blocked and " notes.md" in blocked
+    assert git(candidate, "rev-parse", "MERGE_HEAD") == accepted
+
+    # In Cyber Pro, unmerged markers disclose a warning without vetoing based on index stage.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    first = owner._repo_commit_push(ctx, "Cyber merge", skip_advisory_review=True)
+    assert first.startswith("Review outcome returned before commit"), first
+    assert any("PREFLIGHT_BLOCKED" in str(w) and " notes.md" in str(w) for w in ctx._review_advisory), ctx._review_advisory
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    (candidate / " notes.md").write_text("clean\n")
+    landed = owner._repo_commit_push(
+        ctx, "Cyber merge", review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "Cleaned before landing."},
+    )
+    assert landed.startswith("OK: committed"), landed
+    assert accepted in git(candidate, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+
+
+def test_literal_pathspec_single_du_wip_and_ignored_addition_handback(history, monkeypatch):
+    import json
+    from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    # 1. Single DU deletion with disjoint unstaged WIP across Advisory handback commits 2-parent merge.
+    authored = candidate_commit(candidate, files={"peer1.txt": "base1\n", "wip.py": "w = 1\n"}, delete=("ouroboros/gone.py",))
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    accepted = candidate_commit(serving, "peer du+glob", files={"ouroboros/gone.py": "PEER\n", "peer[1].txt": "theirs\n"})
+    (candidate / "peer1.txt").write_text("unstaged peer1\n")
+    (candidate / "wip.py").write_text("w = 2\n")
+    (candidate / ".gitignore").write_text("__pycache__/\n*.pyc\nlocal-notes/\npeer*\n")
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    if (candidate / "ouroboros/gone.py").exists():
+        (candidate / "ouroboros/gone.py").unlink()
+    (candidate / "local-notes").mkdir(exist_ok=True)
+    (candidate / "local-notes/unrelated.txt").write_text("stay untracked\n")
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement="advisory")
+    from ouroboros.tools.git_plumbing import _ignored_merge_paths
+    first = owner._repo_commit_push(ctx, "Merge DU+ignored", paths=["ouroboros/gone.py", "peer[1].txt", ".gitignore"], skip_advisory_review=True)
+    assert first.startswith("Review outcome returned before commit"), first
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    assert _ignored_merge_paths(candidate, ["peer[1].txt"]) == ["peer[1].txt"]
+    landed = owner._repo_commit_push(
+        ctx, "Merge DU+ignored", paths=["ouroboros/gone.py", "peer[1].txt", ".gitignore"], review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "DU + ignored addition verified."},
+    )
+    merged = git(candidate, "rev-parse", "HEAD")
+    assert landed.startswith("OK: committed"), landed
+    assert len(reviews) == 1
+    assert git(candidate, "rev-list", "--parents", "-n", "1", merged).split() == [merged, authored, accepted]
+    assert git(candidate, "show", "HEAD:peer[1].txt") == "theirs"
+    assert git(candidate, "show", "HEAD:peer1.txt") == "base1"
+    assert "ouroboros/gone.py" not in git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert "local-notes/unrelated.txt" not in git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert (candidate / "peer1.txt").read_text() == "unstaged peer1\n"
+    assert (candidate / "wip.py").read_text() == "w = 2\n"
+
+
+@pytest.mark.parametrize("note_name", [
+    pytest.param("notes.md", id="portable"),
+    pytest.param(
+        "0:notes.md", id="colon",
+        marks=pytest.mark.skipif(sys.platform == "win32", reason="NTFS forbids ':' in tracked filenames"),
+    ),
+])
+def test_stage0_colon_filename_and_converged_dd_with_ignored_output(history, monkeypatch, note_name):
+    import json
+    from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    # Conflict on note_name + converged DD on ignored 'peer.txt'.
+    candidate_commit(serving, "add peer.txt", files={"peer.txt": "base\n"})
+    candidate_commit(serving, "add gitignore", files={".gitignore": "__pycache__/\n*.pyc\npeer*\n"})
+    assert "NOT committed" in _candidate_merge(ctx)
+    git(candidate, "commit", "-m", "sync base peer.txt")
+    authored = candidate_commit(candidate, files={note_name: "cand\n"}, delete=("peer.txt",))
+    (candidate / "peer.txt").write_text("unrelated local ignored output\n")
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    accepted = candidate_commit(serving, f"peer {note_name} + delete peer.txt", files={note_name: "theirs\n"}, delete=("peer.txt",))
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    (candidate / note_name).write_text("clean\n")
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement="advisory")
+    first = owner._repo_commit_push(ctx, f"Merge {note_name}", skip_advisory_review=True)
+    assert first.startswith("Review outcome returned before commit"), first
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    (candidate / note_name).write_text("<<<<<<< ours\n")
+    blocked = owner._repo_commit_push(
+        ctx, f"Merge {note_name}", review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "Check."},
+    )
+    assert "PREFLIGHT_BLOCKED" in blocked and note_name in blocked
+    (candidate / note_name).write_text("clean\n")
+    landed = owner._repo_commit_push(
+        ctx, f"Merge {note_name}", review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": f"Verified {note_name}."},
+    )
+    assert landed.startswith("OK: committed"), landed
+    assert len(reviews) == 1
+    assert git(candidate, "show", f"HEAD:{note_name}") == "clean"
+    assert "peer.txt" not in git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert (candidate / "peer.txt").read_text() == "unrelated local ignored output\n"
+
+
+def test_omitted_paths_single_du_with_disjoint_wip_and_cyber_preflight_ordering(history, monkeypatch):
+    import json
+    from ouroboros import commit_admission
+    from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    # 1. Omitted-path single DU deletion with unstaged pre-baseline foreign WIP commits 2-parent merge.
+    authored = candidate_commit(candidate, delete=("ouroboros/gone.py",))
+    (candidate / "foreign_wip.txt").write_bytes(b"preexisting foreign wip\n")
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    accepted = candidate_commit(serving, "peer mod gone", files={"ouroboros/gone.py": "GEN = 'PEER'\n"})
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    if (candidate / "ouroboros/gone.py").exists():
+        (candidate / "ouroboros/gone.py").unlink()
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement="advisory")
+    first = owner._repo_commit_push(ctx, "Omitted DU merge", skip_advisory_review=True)
+    assert first.startswith("Review outcome returned before commit"), first
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    landed = owner._repo_commit_push(
+        ctx, "Omitted DU merge", review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "DU deletion verified."},
+    )
+    merged = git(candidate, "rev-parse", "HEAD")
+    assert landed.startswith("OK: committed"), landed
+    assert len(reviews) == 1
+    assert git(candidate, "rev-list", "--parents", "-n", "1", merged).split() == [merged, authored, accepted]
+    assert (candidate / "foreign_wip.txt").read_bytes() == b"preexisting foreign wip\n"
+
+def test_cyber_pro_marker_warning_with_simultaneous_release_and_managed_proof(history, monkeypatch):
+    import json
+    from ouroboros import commit_admission
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    # Cyber Pro: Markdown marker warns even with simultaneous release failure AND still runs managed tests.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    _stub_review_commit_env(monkeypatch, owner, enforcement="advisory")
+    monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
+        "source": "index", "status": "blocked", "findings": ["release mismatch"], "unavailable": []})
+    monkeypatch.setattr(owner, "_managed_candidate_needs_proof", lambda _c: True)
+    tests_ran = []
+    monkeypatch.setattr(owner, "_run_review_preflight_tests", lambda *a, **kw: tests_ran.append(True) or None)
+    accepted2 = candidate_commit(serving, "peer md", files={"notes.md": "peer md\n"})
+    candidate_commit(candidate, files={"notes.md": "cand md\n"})
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    (candidate / "notes.md").write_text("clean?\n>>>>>>> theirs\n")
+    out = owner._repo_commit_push(ctx, "Cyber simultaneous", skip_advisory_review=True)
+    assert out.startswith("Review outcome returned before commit"), out
+    assert any("PREFLIGHT_BLOCKED" in str(w) and "notes.md" in str(w) for w in ctx._review_advisory)
+    assert any("release mismatch" in str(w) for w in ctx._review_advisory)
+    assert not tests_ran  # release_metadata_diagnostics blocked -> tests not run, yet marker still warned!
+
+    # Now with valid release metadata and managed proof needed, Cyber Pro marker warning STILL runs mandatory tests.
+    monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
+        "status": "not_applicable", "findings": [], "unavailable": []})
+    ref2 = json.loads(out.split("\n", 1)[1])["review_reference"]
+    landed2 = owner._repo_commit_push(
+        ctx, "Cyber managed proof", review_reference=ref2,
+        author_disposition={"disposition": "accepted", "rationale": "Verified in Cyber Pro."},
+    )
+    assert landed2.startswith("OK: committed"), landed2
+    assert tests_ran == [True]
+    assert accepted2 in git(candidate, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+
+
+def test_stat_only_mtime_touch_allows_abort_while_real_edit_still_refuses(history):
+    import os
+
+    serving, data, ctx, candidate = history
+    candidate_commit(candidate, files={"ouroboros/mod_a.py": "GEN = 'CAND'\n"})
+    (candidate / "wip.txt").write_bytes(b"disjoint wip\n")
+    candidate_commit(
+        serving, "peer conflict and clean",
+        files={"ouroboros/mod_a.py": "GEN = 'PEER'\n", "ouroboros/mod_b.py": "GEN = 'PEER_B'\n"},
+    )
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    # Identical-byte mtime bump (e.g., regenerated manifest) must abort cleanly and keep disjoint WIP.
+    mod_b = candidate / "ouroboros/mod_b.py"
+    st = mod_b.stat()
+    mod_b.write_bytes(mod_b.read_bytes())
+    os.utime(mod_b, (st.st_atime + 10, st.st_mtime + 10))
+    assert "aborted" in _candidate_merge(ctx, "abort")
+    assert (candidate / "wip.txt").read_bytes() == b"disjoint wip\n"
+    assert mod_b.read_bytes() == b"GEN = 'GEN_OLD'\n"
+
+    # A real post-start content edit on mod_b.py must still refuse abort and preserve the edit.
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    mod_b.write_bytes(b"GEN = 'POST_START_EDIT'\n")
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx, "abort")
+    assert mod_b.read_bytes() == b"GEN = 'POST_START_EDIT'\n"
+
+
+def test_rename_merge_excludes_ignored_old_name_and_blocks_partial_handback(history, monkeypatch):
+    import json
+    from ouroboros.mutation_attribution import advance_mutation_baseline, capture_mutation_baseline
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import git as owner
+
+    serving, data, ctx, candidate = history
+    base_body = "\n".join(f"line_{i}" for i in range(1, 10)) + "\n"
+    candidate_commit(serving, "add mod_rename", files={"ouroboros/old_mod.py": base_body})
+    candidate_commit(serving, "add gitignore", files={".gitignore": "__pycache__/\n*.pyc\nouroboros/old_mod.py\nignored_add.txt\n"})
+    assert "NOT committed" in _candidate_merge(ctx)
+    git(candidate, "commit", "-m", "sync old_mod")
+
+    # 1. Candidate renames old_mod.py -> new_mod.py cleanly; donor edits old_mod.py (auto-merges to new_mod.py)
+    #    + adds ignored_add.txt; local ignored artifact at old_mod.py must NEVER be attributed or staged.
+    git(candidate, "mv", "ouroboros/old_mod.py", "ouroboros/new_mod.py")
+    (candidate / "ouroboros/new_mod.py").write_text("\n".join(["cand_top", *[f"line_{i}" for i in range(2, 10)]]) + "\n")
+    git(candidate, "add", "ouroboros/new_mod.py")
+    git(candidate, "commit", "-m", "rename old_mod -> new_mod")
+    write_task_result(data, ctx.task_id, "running")
+    capture_mutation_baseline(data, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(candidate)}])
+    donor_body = "\n".join([*[f"line_{i}" for i in range(1, 9)], "donor_bottom"]) + "\n"
+    candidate_commit(serving, "donor edit old_mod + ignored_add", files={"ouroboros/old_mod.py": donor_body, "ignored_add.txt": "keep\n"})
+    git(serving, "add", "-f", "ignored_add.txt")
+    git(serving, "commit", "--amend", "--no-edit")
+    assert "NOT committed" in _candidate_merge(ctx)
+    (candidate / "ouroboros/old_mod.py").write_text("local ignored build artifact\n")
+    reviews = _stub_review_commit_env(monkeypatch, owner, enforcement="blocking")
+    landed = owner._repo_commit_push(ctx, "Merge rename + ignored_add", skip_advisory_review=True)
+    assert landed.startswith("OK: committed"), landed
+    tree_paths = git(candidate, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert "ignored_add.txt" in tree_paths
+    assert "ouroboros/new_mod.py" in tree_paths
+    assert "ouroboros/old_mod.py" not in tree_paths
+    assert (candidate / "ouroboros/old_mod.py").read_text() == "local ignored build artifact\n"
+
+    # 2. Competing rename conflict at renamed destination new_dest.py + other.py:
+    #    after Advisory handback resets index, omitting new_dest.py must fail GIT_PARTIAL_MERGE_BLOCKED.
+    candidate_commit(serving, "add orig_dest", files={"ouroboros/orig_dest.py": base_body})
+    assert "NOT committed" in _candidate_merge(ctx)
+    git(candidate, "commit", "-m", "sync orig_dest")
+    git(candidate, "mv", "ouroboros/orig_dest.py", "ouroboros/new_dest.py")
+    (candidate / "ouroboros/new_dest.py").write_text("\n".join(["line_1", "cand_line_2", *[f"line_{i}" for i in range(3, 10)]]) + "\n")
+    git(candidate, "add", "ouroboros/new_dest.py")
+    git(candidate, "commit", "-m", "rename orig_dest -> new_dest")
+    (candidate / "other.py").write_text("OTHER = 1\n")
+    advance_mutation_baseline(data, ctx.task_id, candidate, reason="part2")
+    donor_conflict = "\n".join(["line_1", "donor_line_2", *[f"line_{i}" for i in range(3, 10)]]) + "\n"
+    accepted = candidate_commit(serving, "donor conflict on orig_dest", files={"ouroboros/orig_dest.py": donor_conflict})
+    assert "CANDIDATE_MERGE_FAILED" in _candidate_merge(ctx)
+    (candidate / "ouroboros/new_dest.py").write_text("DEST = 'resolved'\n")
+    reviews_adv = _stub_review_commit_env(monkeypatch, owner, enforcement="advisory")
+    first = owner._repo_commit_push(
+        ctx, "Merge rename conflict", paths=["ouroboros/new_dest.py", "other.py"], skip_advisory_review=True,
+    )
+    assert first.startswith("Review outcome returned before commit"), first
+    ref = json.loads(first.split("\n", 1)[1])["review_reference"]
+    partial = owner._repo_commit_push(
+        ctx, "Merge rename conflict", paths=["other.py"], review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "Try partial."},
+    )
+    assert "GIT_PARTIAL_MERGE_BLOCKED" in partial and "ouroboros/new_dest.py" in partial
+    landed2 = owner._repo_commit_push(
+        ctx, "Merge rename conflict", paths=["ouroboros/new_dest.py", "other.py"], review_reference=ref,
+        author_disposition={"disposition": "accepted", "rationale": "Include renamed destination."},
+    )
+    assert landed2.startswith("OK: committed"), landed2
+    assert len(reviews_adv) == 1
+    assert git(candidate, "show", "HEAD:ouroboros/new_dest.py") == "DEST = 'resolved'"
+    assert git(candidate, "show", "HEAD:other.py") == "OTHER = 1"
+    assert accepted in git(candidate, "rev-list", "--parents", "-n", "1", git(candidate, "rev-parse", "HEAD")).split()

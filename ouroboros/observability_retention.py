@@ -230,8 +230,7 @@ def _walk_evidence_blob_shas(value: Any, out: Set[str]) -> None:
 
 
 def _collect_active_projects(root: pathlib.Path) -> Tuple[Set[str], bool]:
-    if not (root / "state" / "projects.json").exists():
-        return set(), True
+    # Only the registry owner can distinguish first use from lost authority.
     try:
         rows = projects_registry.list_reserved_projects(root, strict=True)
     except Exception:

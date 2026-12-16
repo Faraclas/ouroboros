@@ -63,6 +63,13 @@ _PROBE_INDEX = {"chat_id": "dialogue_room", "task_id": "dialogue_task", "parent_
                 "client_message_id": "dialogue_named", "kind": "dialogue_kind"}
 _TASK_KEYS = ("task_id", "parent_task_id", "root_task_id", "subagent_task_id")  # every identifier a task's row may carry
 SKIPPED_KINDS = ("invalid", "non_object")  # a line that is not JSON; valid JSON that is not an object
+WEB_INBOUND_INDEX_NAME = "dialogue_web_inbound"
+WEB_INBOUND_INDEX_DDL = (
+    f"CREATE INDEX IF NOT EXISTS {WEB_INBOUND_INDEX_NAME} "
+    "ON dialogue(stream, direction, json_extract(body,'$.source'), chat_id, seq) "
+    "WHERE stream='chat' AND direction='in' AND json_extract(body,'$.source')='web'"
+)
+_WEB_INBOUND_READY: set = set()  # (path, file_identity) pairs confirmed to hold dialogue_web_inbound
 _SCHEMA = """
 CREATE TABLE dialogue (
   stream TEXT NOT NULL, seq INTEGER NOT NULL, length INTEGER NOT NULL, segment INTEGER NOT NULL,
@@ -101,7 +108,7 @@ CREATE INDEX ledger_gen ON import_ledger(gen) WHERE gen IS NOT NULL;
 CREATE INDEX ledger_ordinal ON import_ledger(stream, ordinal_base) WHERE ordinal_base IS NOT NULL;
 CREATE INDEX ledger_pos ON import_ledger(stream, pos_base) WHERE pos_base IS NOT NULL;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"""
+""" + WEB_INBOUND_INDEX_DDL + ";\n"
 
 
 class Row(NamedTuple):
@@ -266,7 +273,36 @@ def create(root: Any, *, tier: Optional[str] = None) -> pathlib.Path:
             with contextlib.suppress(FileNotFoundError):
                 tmp.unlink()
         store.fsync_directory(target.parent)
+        if (ident := store.file_identity(target)) is not None:
+            _remember_web_inbound_ready((str(target), ident))
     return target
+
+
+def _remember_web_inbound_ready(key: Optional[Tuple[str, tuple]]) -> None:
+    if key is None:
+        return
+    if len(_WEB_INBOUND_READY) >= 256:
+        _WEB_INBOUND_READY.clear()
+    _WEB_INBOUND_READY.add(key)
+
+
+def ensure_web_inbound_index(root: Any, *, wait_sec: float = WAIT_SEC) -> bool:
+    """Create ``dialogue_web_inbound`` on an existing pre-upgrade store (writable upgrade only)."""
+    root = pathlib.Path(root)
+    target = path(root)
+    ident = store.file_identity(target)
+    if ident is None:
+        return False
+    key = (str(target), ident)
+    if key in _WEB_INBOUND_READY:
+        return True
+    with transaction(root, write=False, existing_only=True, wait_sec=wait_sec) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (WEB_INBOUND_INDEX_NAME,)).fetchone():
+            _remember_web_inbound_ready(key)
+            return True
+    with transaction(root, write=True, existing_only=True, wait_sec=wait_sec):
+        pass
+    return True
 
 
 def retier(root: Any) -> Optional[str]:
@@ -292,6 +328,16 @@ def retier(root: Any) -> Optional[str]:
     return current
 
 
+def prepare_history_read(root: Any) -> None:
+    """Run a normal history reader's lazy cutover before resolving room membership.
+
+    Evidence-only and archive readers intentionally do not call this method.
+    An empty root still needs no SQLite file.
+    """
+    if not present(root) and holds_dialogue_files(root):
+        ensure(root)
+
+
 def ensure(root: Any) -> pathlib.Path:
     """The store ready for use: present, or created and cut over from this root's own chain
     files (the first row or read of a child root pays for its own small files, never a boot;
@@ -300,19 +346,25 @@ def ensure(root: Any) -> pathlib.Path:
         from ouroboros.dialogue_import import cutover
 
         cutover(root)
+    else:
+        ensure_web_inbound_index(root)
     return path(root)
 
 
 @contextlib.contextmanager
-def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC) -> Iterator[sqlite3.Connection]:
+def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
+                existing_only: bool = False) -> Iterator[sqlite3.Connection]:
     """One transaction on the root's store (``store.connection`` + ``store.transaction``): the name
     lock around a name-tier access, ``StoreBusy`` on contention, the cutover for a root whose
     chain files were never cut over (its own files; unknown is never answered empty), an empty
-    in-memory schema for a read of a root that holds no dialogue at all."""
+    in-memory schema for a read of a root that holds no dialogue at all. An
+    existing-only lease never initializes or cuts over a missing store."""
     wait_sec = store.bounded_wait(wait_sec)
     root = pathlib.Path(root)
     identity = store.file_identity(path(root))  # one stat: the presence and the file its header's tier is kept for
     if identity is None:
+        if existing_only:
+            raise StoreLost(f"Existing dialogue store is unavailable: {path(root)}")
         if write or holds_dialogue_files(root):
             ensure(root)
         else:
@@ -326,8 +378,19 @@ def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC) -> Iterat
         try:  # a name-tier lease states its file again, behind the lock it may have waited for
             conn = stack.enter_context(store.connection(path(root), tier, wait_sec=wait_sec, opener=_open,
                                                         identity=identity if tier == TIER_ENFORCED else None))
+            ready_key = None
+            if write:
+                cur_id = identity if (tier == TIER_ENFORCED and identity is not None) else store.file_identity(path(root))
+                ready_key = (str(path(root)), cur_id) if cur_id is not None else None
             with store.transaction(conn, write=write):  # the lease set the wait a write's COMMIT spends
+                if write and (ready_key is None or ready_key not in _WEB_INBOUND_READY):
+                    if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (WEB_INBOUND_INDEX_NAME,)
+                    ).fetchone() is None:
+                        conn.execute(WEB_INBOUND_INDEX_DDL)
                 yield conn
+            if write and ready_key is not None:
+                _remember_web_inbound_ready(ready_key)
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
 

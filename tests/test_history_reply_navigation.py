@@ -89,6 +89,9 @@ def test_conversion_after_quote_moves_exact_history_id_not_earliest_task_row(tmp
 def test_available_progress_survives_every_chat_lookup_miss(tmp_path, chat_state, monkeypatch):
     if chat_state == "importing":
         from ouroboros import dialogue_import
+        from tests._registry_fixture import establish_empty_registry
+
+        establish_empty_registry(tmp_path)
         dialogue_test.seed(tmp_path, archives={"chat_20261013T110000.jsonl": [{
             "chat_id": 1, "ts": _ts(1), "direction": "in", "text": "archive"}]})
         dialogue_import.cutover(tmp_path)
@@ -241,13 +244,16 @@ def _rewrite(path, change):
 
 def test_a_malformed_unrelated_room_does_not_block_a_healthy_home(tmp_path):
     from ouroboros.projects_registry import _registry_path
+    from tests._registry_fixture import write_legacy_registry
+
     home, other = [create_project(tmp_path, name) for name in ("healthy-home", "broken-neighbour")]
     _, address = _save(tmp_path, chat_id=home["chat_id"], client_message_id="home-row")
 
     def break_routing(project_id):
-        def change(data):
-            next(row for row in data["projects"] if row["id"] == project_id)["routing_generation"] = -1
-        _rewrite(_registry_path(tmp_path), change)
+        # Model a malformed row in an older registry, not a contradictory edit to a certified revision.
+        data = json.loads(_registry_path(tmp_path).read_text(encoding="utf-8"))
+        next(row for row in data["projects"] if row["id"] == project_id)["routing_generation"] = -1
+        write_legacy_registry(tmp_path, data)
 
     break_routing(other["id"])  # its identity stays valid; only its own routing is malformed
     assert _read(tmp_path, around=address)[1]["anchor"] == {

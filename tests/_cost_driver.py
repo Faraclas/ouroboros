@@ -427,15 +427,19 @@ def _measure_boundaries(meter: CostMeter, srv: Any, result: Dict[str, Any], root
 
 
 def _heartbeats(root: pathlib.Path) -> None:
-    """The running tasks' workers' heartbeats, as a live install's would be when the producer boundaries
-    run: their rows keep the build's ``ts`` otherwise, and a build plus a boot that take longer than the
-    orphan grace (``task_status._ORPHAN_RUNNING_GRACE_SECONDS``, at k=100 under load) would send the
-    send boundary down the stale-orphan check, a path the small root never takes."""
+    """The running tasks' workers' heartbeats and the held supervisor's queue liveness stamp, as a live
+    install's would be when the producer and duty boundaries run: their rows keep the build's ``ts`` and
+    ``queue.alive`` keeps B5's ``ts`` otherwise, and a build plus a boot that take longer than the orphan
+    grace (``task_status._ORPHAN_RUNNING_GRACE_SECONDS``) or snapshot freshness window
+    (``_SNAPSHOT_OWNERSHIP_FRESH_SEC``, at k=30 under parallel load or k=100) would send the large root
+    down a stale fail-closed path that the small root never takes."""
     from ouroboros.task_results import write_task_result
     from ouroboros.utils import utc_now_iso
+    from supervisor import queue
 
     for task_id in CURRENT["running"]:
         write_task_result(root, task_id, "running", ts=utc_now_iso())
+    queue.persist_queue_snapshot(reason="heartbeat")
 
 
 def _addressed_stream(root: pathlib.Path, result: Dict[str, Any]) -> None:
@@ -746,6 +750,7 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
     from ouroboros.delegate_collection import body_runtime
     from ouroboros.headless import DRIVE_SETTLEMENTS_PER_PASS
     from ouroboros.maintenance import child
+    from supervisor import queue
 
     stop = threading.Event()
     k = int(facts.get("k") or 1)
@@ -780,10 +785,12 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
             before_rest()
             settled = entry[f"settle{attempt}"] = one_pass(f"D:{name}:settle{attempt}", one)
         before_rest()
+        queue.persist_queue_snapshot(reason="heartbeat")
         entry["rest"] = one_pass(f"D:{name}:rest", one)
         for phase, happen in ACTIVITIES.items():
             happen(root, name, k)
             before_rest()
+            queue.persist_queue_snapshot(reason="heartbeat")
             entry[phase] = one_pass(f"D:{name}:{phase}", one)
         companion = companions.get(name)
         if companion is None:
@@ -791,6 +798,7 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
         else:
             entry["companion"] = companion()
             before_rest()
+            queue.persist_queue_snapshot(reason="heartbeat")
             entry["work"] = one_pass(f"D:{name}:work", one)
         duties[name] = entry
 
@@ -802,6 +810,7 @@ def _measure_duties(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pa
     from ouroboros import maintenance
 
     for _attempt in range(3):
+        queue.persist_queue_snapshot(reason="heartbeat")
         if not maintenance.due(root):
             break
         tagged("D:maintenance-child:jobs", lambda: maintenance.run(root, should_stop=lambda: False))

@@ -923,6 +923,8 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     cost = usage.get("cost")
     fact = body_fact(system, system_repo=system, data_dir=drive, treat_as_body=False)
     degraded = [f"system_review_failed: {usage.get('reason_code')}"] if failed and not refused else []
+    if not failed and (usage.get("failure_code") or usage.get("reported_cause")):
+        degraded.append(f"terminal_cause: {usage.get('failure_code') or usage.get('reported_cause')}")
     after = _system_tree(system)
     if after != (tree, head):
         degraded.append(f"system_tree_moved_during_review: tree {tree[:12]}->{after[0][:12]} head {head[:12]}->{after[1][:12]}")
@@ -940,8 +942,14 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost if isinstance(cost, (int, float)) else None,
             "capability_delta": list(usage.get("capability_delta") or []),
             # A failed /review keeps its reason on the row, before the report text can be pruned.
-            **(review_failure_facts({"status": "error", "error": report,
-                                     "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
+            **(review_failure_facts({
+                "status": "error", "error": report,
+                "failure_code": str(usage.get("failure_code") or usage.get("reason_code") or ""),
+                "reported_cause": str(usage.get("reported_cause") or ""),
+                "usage": usage,
+            }) if failed else {
+                k: str(usage[k]) for k in ("failure_code", "reported_cause") if str(usage.get(k) or "").strip()
+            })}],
         "dispatch_refusal": {"kind": "reviewer_unavailable", "message": report} if refused else None,
         "degraded_reasons": degraded,
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",

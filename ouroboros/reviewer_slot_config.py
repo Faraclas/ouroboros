@@ -29,9 +29,7 @@ from __future__ import annotations
 
 import contextlib as _contextlib
 import contextvars as _contextvars
-import hashlib
 import json
-import re
 from ouroboros.settings_integrity import runtime_environ
 from ouroboros.model_slots import resolve_processing_preference
 import pathlib
@@ -240,6 +238,7 @@ def unlisted_review_row(snapshot: Any, selector: str) -> Optional[ConfiguredRevi
     ``None`` so typos still fail closed.
     """
     from ouroboros.provider_models import model_has_credentials, model_has_credentials_in_settings, parse_model_route
+    from ouroboros.review_dispatch import unlisted_critic_slot_id
 
     name = str(selector or "").strip()
     if not name:
@@ -251,25 +250,14 @@ def unlisted_review_row(snapshot: Any, selector: str) -> Optional[ConfiguredRevi
         return None
     if "::" not in name and "/" not in name:
         return None
-    has_creds = (
-        model_has_credentials(name)
-        if snapshot is None
-        else model_has_credentials_in_settings(name, dict(snapshot))
-    )
+    has_creds = model_has_credentials(name) if snapshot is None else model_has_credentials_in_settings(name, dict(snapshot))
     if not has_creds:
         return None
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:36] or "model"
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
     settings = _catalog_settings(snapshot)
+    pref = resolve_processing_preference(settings=dict(settings or {}) if hasattr(settings, "keys") else None)
     return ConfiguredReviewerSlot(
-        slot_id=f"critic_{safe}_{digest}",
-        kind=ROUTE_KIND_API,
-        target_id=name,
-        subagent_id="",
-        processing_preference=resolve_processing_preference(
-            settings=dict(settings or {}) if hasattr(settings, "keys") else None
-        ),
-        delivery=DELIVERY_NATIVE,
+        slot_id=unlisted_critic_slot_id(name), kind=ROUTE_KIND_API, target_id=name,
+        subagent_id="", processing_preference=pref, delivery=DELIVERY_NATIVE,
     )
 
 
@@ -493,7 +481,10 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
             ignored.append(name)
         else:
             seats.append(PoolSeat(slot, tuple(seat_parts(slot, coupling_only=True)), True))
-    advice_only_ok = (surface in {"plan", "plan_first", "change", "result"}) if allow_advice_only is None else allow_advice_only
+    advice_only_ok = (
+        surface in {"plan", "plan_first", "change", "result"}
+        or (strictness == "cyber_pro" and surface in {"own_body", "result_required"})
+    ) if allow_advice_only is None else allow_advice_only
     if not seats or (not any(not seat.additional for seat in seats) and not advice_only_ok):
         raise PanelCompositionError(f"REVIEW_PANEL_EMPTY: {counted_hint}; an added critic never satisfies quorum. No review was dispatched ($0).")
     if len(seats) > MAX_CONFIGURED_SUBAGENTS:
