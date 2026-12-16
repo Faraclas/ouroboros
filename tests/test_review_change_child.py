@@ -619,3 +619,50 @@ def test_cyber_child_review_status_lists_its_canonical_change_attempts(tree, tmp
     unread = status(repo_key=str(copy))
     assert unread['canonical_attempts_unreadable'] and 'unreadable' in unread['status_summary'], unread
     assert ('commit_reviewed', 'blocked') in rows(repo_key=str(copy))  # this drive's rows still shown
+
+
+def test_acting_child_pending_result_review_can_finish_under_advisory(tree, monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros import review_ledger as ledger
+    from ouroboros.tools import review_change, review_result
+
+    parent, child, project = tree
+    monkeypatch.setenv('OUROBOROS_REVIEW_ENFORCEMENT', 'advisory')
+    monkeypatch.setenv('OUROBOROS_TASK_REVIEW_MODE', 'auto')
+    reg = _registry(child)
+    schema = reg.get_schema_by_name('finish_task')
+    assert schema is not None and 'pending_review' in schema['function']['parameters']['properties']
+
+    answer = 'Child report for parent.'
+    diff_sha = review_result.result_subject(child, SimpleNamespace(answer=''),
+                                            governance_root=project, answer=answer).diff_sha
+    rec = ledger.build_wave_record({
+        'task_id': child.task_id,
+        'subject': {'root_kind': 'external', 'root': str(project), 'kind': 'result',
+                    'diff_sha': diff_sha, 'tree_sha': 'a' * 64},
+        'structured': {'results': []}, 'slot_executions': {},
+        'triad_raw': [{
+            'slot_id': 'independent', 'model': 'fake-review=fake-small', 'status': 'pending',
+            'operation_state': 'in_flight', 'operation_id': 'op-child-pend', 'parts': ['result'], 'additional': False,
+        }],
+    }, surface='result', record_id='rl-child-pend', drive_root=parent.drive_root)
+    ledger.write_record(parent.drive_root, rec)
+    monkeypatch.setattr(review_result, '_collect_running',
+                        lambda _c, _content, rid, _collect: {'state': 'pending', 'record_id': rid})
+    monkeypatch.setattr(review_change, 'run_review_change',
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('unexpected dispatch')))
+
+    holds = []
+    assert review_result.result_review_at_delivery(child, answer, {}, holds.append) is True
+    assert review_result.pending_review_choice_offered(child) is True
+    assert 'pending_review=finish' in holds[0]
+
+    finish_call = reg.execute('finish_task', {'action': 'finish', 'answer': answer, 'pending_review': 'finish'})
+    assert 'completion_requested' in finish_call
+    child._acceptance_pending_review_choice = child._completion_request['pending_review']
+    holds2 = []
+    assert review_result.result_review_at_delivery(child, answer, {}, holds2.append) is False
+    assert holds2 == []
+
+    monkeypatch.setenv('OUROBOROS_REVIEW_ENFORCEMENT', 'blocking')
+    assert review_result.pending_review_choice_offered(child) is False

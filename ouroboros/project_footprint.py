@@ -78,18 +78,26 @@ def record_workspace_creation(drive_root, project_id: str, path: str, base_sha: 
     store_observation(drive_root, project_id, record)
 
 
-def record_clone_creation(drive_root, project_id: str, path: str) -> None:
+def record_clone_creation(drive_root, project_id: str, path: str, *, expected_working_dir: str | None = None,
+                          expected_pending_source: dict | None = None) -> None:
     """Called only by successful clone producers, never by authored provenance."""
-    store_observation(drive_root, project_id, first_observation(path, source="clone_producer", origin="cloned"))
+    store_observation(drive_root, project_id, first_observation(path, source="clone_producer", origin="cloned"),
+                      expected_working_dir=expected_working_dir, expected_pending_source=expected_pending_source)
 
 
-def store_observation(drive_root, project_id: str, record: dict) -> None:
+def store_observation(drive_root, project_id: str, record: dict, *, expected_working_dir: str | None = None,
+                      expected_pending_source: dict | None = None) -> None:
     """Commit an existing producer's observation; never probe under the writer lock."""
     from ouroboros import projects_registry as registry
+    from ouroboros.project_management import ProjectManagementError
     with registry._file_write_lock(registry._registry_path(drive_root)):
         data = registry._load(drive_root, strict=True, project_id=project_id)
         row = next((p for p in data["projects"] if p["id"] == project_id), None)
         if row is not None:
+            if expected_working_dir is not None and str(row.get("working_dir") or "").strip() != str(expected_working_dir).strip():
+                raise ProjectManagementError("project_location_changed", "Project working location changed before provenance completed.", 409)
+            if expected_pending_source is not None and row.get("pending_source") != expected_pending_source:
+                raise ProjectManagementError("project_location_changed", "Project creation intent changed before provenance completed.", 409)
             append_observation(row, record)
             registry._save(drive_root, data)
 

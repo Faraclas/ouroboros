@@ -877,14 +877,14 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
     ctx._review_open_peers = []
 
     def _mutate(state):
-        from ouroboros.review_ledger import counted_pending
+        from ouroboros.review_ledger import wave_pending
         from ouroboros.review_state_custody import _attempt_review_roster_rows
 
         expired = state.expire_stale_attempts(now_ts=_utc_now())
         rows = [
             item for item in state.get_active_attempts(repo_key=repo_key)
             if item.tool_name in REVIEWED_MUTATIVE_TOOLS
-            and counted_pending(_attempt_review_roster_rows(item), pending=True)
+            and wave_pending(_attempt_review_roster_rows(item), pending=True)
         ]
         return ReviewStateMutation(rows, changed=bool(expired))
 
@@ -1002,14 +1002,14 @@ PREFLIGHT_STATUSES = ("performed", "not_performed", "skipped")
 
 
 def preflight_reviewer_error(selector: str) -> str:
-    """``commit_reviewed(preflight_reviewer=…)`` names one ENABLED catalog row, a pool member
-    or not; an unknown or disabled row is the caller's argument error ("" = the row stands)."""
+    """``commit_reviewed(preflight_reviewer=…)`` names one ENABLED catalog row, ``"main"``,
+    or a configured unlisted API model; disabled, ambiguous, or unknown selectors fail."""
     from ouroboros import reviewer_slot_config as slots
 
     try:
-        slots.catalog_review_row(None, selector)
+        slots.resolve_reviewer_selector(None, selector, allow_unlisted=True)
     except ValueError as exc:
-        return f"preflight_reviewer {selector!r} is not an enabled catalog row ({exc})"
+        return f"preflight_reviewer {selector!r} is not an enabled catalog row or configured API model ({exc})"
     return ""
 
 
@@ -1040,8 +1040,9 @@ def compose_commit_panel(ctx: ToolContext, reviewers: Sequence[str], reason: str
     from ouroboros.tools import git as git_mod
 
     request = rc.parse_request({"root": "system_repo", "subject": "index", "reviewers": list(reviewers), "reason": reason})
-    return rc.compose_panel(request, body=True,
-                            strictness=review_strictness(get_review_enforcement(), git_mod._current_runtime_mode()))
+    strictness = review_strictness(get_review_enforcement(), git_mod._current_runtime_mode())
+    return rc.compose_panel(request, body=True, strictness=strictness,
+                            allow_advice_only=True if strictness == "cyber_pro" else False)
 
 
 def release_diagnostics(ctx: ToolContext, paths: Optional[List[str]], source: str) -> Dict[str, Any]:

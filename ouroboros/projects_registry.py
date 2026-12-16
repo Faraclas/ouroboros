@@ -875,12 +875,13 @@ def main_lane_chat(chat_id: int) -> bool:
 
 
 def project_thread_chat_ids(drive_root: Any) -> frozenset:
-    """Per-frame lens over :func:`project_thread_partition` for the live bus.
+    """Per-frame lens over :func:`project_thread_partition` for outbound room classification.
 
-    The broadcast choke (``supervisor.message_bus``) stamps every outbound
-    frame whose final ``chat_id`` is a reserved Project thread, so the browser
-    can keep a project it has not learned yet out of Main. Returns an empty
-    frozenset when strict authority is unavailable (never serves stale/unproven rows).
+    On the built-in WebSocket server, ``ouroboros.gateway.ws._classify_room_frame``
+    stamps ``project_thread=True`` at live socket fan-out (skipping registry I/O when
+    no clients are connected); ``supervisor.message_bus`` stamps via
+    :func:`stamp_project_thread` only for other sinks and internal quiz checks.
+    Returns an empty frozenset when strict authority is unavailable.
     """
     partition = project_thread_partition(drive_root)
     return partition if partition is not None else frozenset()
@@ -888,16 +889,15 @@ def project_thread_chat_ids(drive_root: Any) -> frozenset:
 
 def stamp_project_thread(drive_root: Any, payload: Dict[str, Any]) -> None:
     """Set ``project_thread=True`` iff the payload's FINAL chat_id is a reserved
-    Project thread. Called by the live broadcast choke (``supervisor.message_bus``)
-    AFTER the envelope literal is built (constant-key assignment — the WS
-    envelope-parity scanner forbids ``**`` widening inside the literal), so
-    Main's fan-out can reject a not-yet-learned Project frame. Registry
-    MEMBERSHIP, never a numeric range: external transport ids (Telegram) are
-    not members and stay unstamped.
+    Project thread (for non-WS sinks or internal bus logic; live WS fan-out uses
+    ``gateway.ws._classify_room_frame``). Registry MEMBERSHIP, never a numeric
+    range: external transport ids (Telegram) are not members and stay unstamped.
     """
     try:
+        from ouroboros.contracts.chat_id_policy import is_project_chat_id
+
         chat_id = int(payload.get("chat_id") or 0)
-        if drive_root is not None and chat_id in project_thread_chat_ids(drive_root):
+        if drive_root is not None and is_project_chat_id(chat_id) and chat_id in project_thread_chat_ids(drive_root):
             payload["project_thread"] = True
     except Exception:
         log.debug("Project thread lens failed", exc_info=True)
@@ -1038,6 +1038,7 @@ def create_project(
     admission_basis: Optional[dict] = None,
     parent_id: str = "",
     external_conversation_name: str | None = None,
+    pending_source: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Register an active room with deterministic chat id and an optional folder.
     The unpersisted ``created`` flag distinguishes this registration from replay."""
@@ -1047,10 +1048,14 @@ def create_project(
     cognition = main_cognition()
     ensure_project_cognition(drive_root, baseline=cognition)
     from ouroboros.project_footprint import first_observation
+    from ouroboros import project_registry_recovery
+
+    project_registry_recovery.settle_recoverable_staged(drive_root)
     observation = (first_observation(str(working_dir), source="project_registered")
                    if working_dir and not get_reserved_project(drive_root, pid, strict=True) else None)
     with _file_write_lock(_registry_path(drive_root)), \
             project_admission_guard(drive_root, admission_basis) if admission_basis is not None else nullcontext():
+        project_registry_recovery.settle_recoverable_staged(drive_root, _locked=True)
         data = _load(drive_root, strict=True, project_id=pid)
         for existing in data["projects"]:
             if existing.get("id") == pid:
@@ -1086,6 +1091,8 @@ def create_project(
         }
         if observation:
             entry["footprint"] = [observation]
+        if isinstance(pending_source, dict) and pending_source:
+            entry["pending_source"] = dict(pending_source)
         data["projects"].append(entry)
         _save(drive_root, data)
         log.info("Project registered: %s (chat_id=%s)", pid, entry["chat_id"])
@@ -1094,7 +1101,8 @@ def create_project(
 
 def update_project(
     drive_root: Any, project_id: str, *, only_if_empty: tuple = (),
-    admission_basis: Optional[dict] = None, **updates: Any,
+    admission_basis: Optional[dict] = None, clear_pending_source: bool = False,
+    expected_pending_source: Optional[dict] = None, extra_observation: Optional[dict] = None, **updates: Any,
 ) -> Optional[Dict[str, Any]]:
     """Update mutable fields. v6.59.0 adds the additive source-provenance facts:
     ``provenance`` (attached|cloned|genesis|none — how the working_dir came to be),
@@ -1126,6 +1134,8 @@ def update_project(
         for entry in data["projects"]:
             if entry.get("id") != pid or entry.get("lifecycle") != PROJECT_ACTIVE:
                 continue
+            if expected_pending_source is not None and entry.get("pending_source") != expected_pending_source:
+                raise ProjectAdmissionError("project_routing_fence_changed", "The Project changed during task preparation.")
             for key, value in updates.items():
                 if key not in allowed or (key in only_if_empty and str(entry.get(key) or "").strip()):
                     continue
@@ -1140,12 +1150,19 @@ def update_project(
                 entry[key] = value
                 if key == "working_dir" and observation and value == target:
                     append_observation(entry, observation)
+            if extra_observation:
+                append_observation(entry, extra_observation)
             if "provenance" in updates and entry.get("working_dir"):
                 # Preserve the source fact WITH its location. Later location
                 # changes must not relabel a different path as this old clone.
                 append_observation(entry, {"id": uuid.uuid4().hex, "path": entry["working_dir"],
                     "recorded_at": utc_now_iso(), "source": "project_source", "origin": entry.get("provenance", "unknown"),
                     "clone_url": entry.get("clone_url", ""), "observation": None})
+            if clear_pending_source or (
+                "provenance" in updates
+                and not ((entry.get("pending_source") or {}).get("kind") == "with_workspace" and not entry.get("working_dir"))
+            ):
+                entry.pop("pending_source", None)
             _save(drive_root, data)
             return dict(entry)
     return None
@@ -1342,29 +1359,36 @@ def reconcile_projects(drive_root: Any) -> int:
 
 
 def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
-                             *, return_project: bool = False, admission_basis: Optional[dict] = None) -> Any:
+                             *, return_project: bool = False, admission_basis: Optional[dict] = None,
+                             expected_pending_source: Optional[dict] = None,
+                             finalize_genesis: bool = False) -> Any:
     """Choose the existing folder or provision only while the folder is empty.
 
     Preparation callers can consume the exact chosen row with return_project;
     reading again after provisioning would lose an intervening rebind/ABA.
     """
+    from ouroboros.project_management import ProjectManagementError
+
     entry = create_project(drive_root, project_id, admission_basis=admission_basis)
     if not str(entry.get("working_dir") or "").strip() and entry.get("working_dir_configured") is not True:
         try:
+            from ouroboros.project_footprint import first_observation
             from ouroboros.subagent_worktrees import provision_genesis_project
 
             handle = provision_genesis_project(
                 repo_dir=repo_dir, task_id=f"project_{entry['id']}", data_dir=drive_root,
                 dir_name=str(entry.get("name") or ""),
             )
+            obs = first_observation(str(handle.path), source="genesis_producer", origin="project_created")
+            obs["base_sha"] = handle.base_sha
+            extra = {"provenance": "genesis"} if finalize_genesis else {}
             entry = update_project(drive_root, entry["id"], working_dir=str(handle.path),
                                    only_if_empty=("working_dir",),
-                                   admission_basis=project_admission_basis(entry["id"], entry))
-            try:
-                from ouroboros.project_footprint import record_workspace_creation
-                record_workspace_creation(drive_root, project_id, str(handle.path), handle.base_sha)
-            except (OSError, ValueError):
-                log.warning('Workspace %s bound; origin recording failed', handle.path, exc_info=True)
+                                   admission_basis=project_admission_basis(entry["id"], entry),
+                                   expected_pending_source=expected_pending_source,
+                                   extra_observation=obs, **extra)
+        except (ProjectAdmissionError, ProjectManagementError):
+            raise
         except Exception:
             log.warning("Project workspace provisioning failed for %s", project_id, exc_info=True)
             entry = None
@@ -1402,7 +1426,8 @@ def projects_summary(drive_root: Any, *, limit: int = 50, chat_id: Any = None,
     else:
         projects = list_sidebar_projects(drive_root)
         facts = {room["chat_id"]: room for room in ds.rooms(drive_root)} if projects else {}
-    projects = [_with_dialogue_facts(project, facts.get(project["chat_id"])) for project in projects]
+    projects = [{k: v for k, v in _with_dialogue_facts(project, facts.get(project["chat_id"])).items()
+                 if k != "pending_source"} for project in projects]
     projects.sort(key=lambda project: str(project.get("last_active_at") or ""), reverse=True)
     by_id = {project["id"]: project for project in projects}
     if chat_id is None and include_pinned:

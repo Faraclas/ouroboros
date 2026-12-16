@@ -1036,6 +1036,21 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     }, allow_empty=allow_empty, had_summary=bool(summary))
 
 
+def _pending_review_allowed(ctx: ToolContext) -> bool:
+    from ouroboros.presence_authority import presence_ceiling_from_context
+    from ouroboros.task_results import resolve_task_lineage
+
+    if resolve_task_lineage(
+        getattr(ctx, "task_id", ""), metadata=getattr(ctx, "task_metadata", {}),
+        parent_task_id=getattr(ctx, "parent_task_id", None),
+    )["is_root_task"]:
+        return True
+    if presence_ceiling_from_context(ctx) is not None:
+        return False
+    reg = getattr(ctx, "_tool_registry", None)
+    return bool(reg is not None and reg._acting_can_review_own_result())
+
+
 def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "finish_task",
                              allow_empty: bool = False, reply_later: bool = False, had_summary: bool = False) -> str:
     import copy
@@ -1070,11 +1085,8 @@ def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "
         error = "pending_review must be wait or finish"
     elif request.get("swarm_comparison") is not None and not isinstance(request["swarm_comparison"], str):
         error = "swarm_comparison must be text"
-    elif request.get("pending_review") is not None and not resolve_task_lineage(
-        getattr(ctx, "task_id", ""), metadata=getattr(ctx, "task_metadata", {}),
-        parent_task_id=getattr(ctx, "parent_task_id", None),
-    )["is_root_task"]:
-        error = "pending_review is available only on root tasks"
+    elif request.get("pending_review") is not None and not _pending_review_allowed(ctx):
+        error = "pending_review is available only on root tasks (or acting children authorized for review_change without a Presence ceiling)"
     if error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text="ERROR: COMPLETION_ARGUMENT: " + error))
     staged = {key: copy.deepcopy(value) for key, value in request.items() if value is not None}

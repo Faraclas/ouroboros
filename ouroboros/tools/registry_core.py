@@ -377,6 +377,10 @@ class ToolRegistry:
 
     def set_context(self, ctx: ToolContext) -> None:
         self._ctx = ctx
+        try:
+            ctx._tool_registry = self
+        except Exception:
+            pass
 
     def register(self, entry: ToolEntry, *, origin: str = "") -> None:
         """Register one task-scoped entry without mutating the base catalog."""
@@ -483,25 +487,43 @@ class ToolRegistry:
             return acting_tool_names_for_context(self._ctx, self._entries)
         return frozenset(set(self.available_tools()) | set(META_TOOL_NAMES))
 
+    def _entry_allowed(self, e: ToolEntry, *, acting_subagent: bool, local_readonly_subagent: bool,
+                       disabled: frozenset[str], acting_names: Optional[frozenset[str]] = None) -> bool:
+        return (
+            not _alias_hidden(self._ctx, e)
+            and e.name not in disabled
+            and _presence_tool_allowed(self._ctx, e.name)
+            and _builtin_tool_availability(e.name, self._ctx)[0]
+            and (not local_readonly_subagent or self._readonly_tool_allowed(e.name))
+            and (not acting_subagent or e.name in (acting_names if acting_names is not None
+                                                  else acting_tool_names_for_context(self._ctx, self._entries)))
+        )
+
     def available_tools(self) -> List[str]:
         acting_subagent = self._is_acting_subagent()
         local_readonly_subagent = self._is_local_readonly_subagent()
         # A consciousness-origin task keeps its full schema set (dispatch-only policy, В31=B).
         disabled = frozenset() if registry_guards.disabled_tools_dispatch_only(self._ctx) else _disabled_tools(self._ctx)
-        return [
-            e.name
-            for e in self._entries.values()
-            if not _alias_hidden(self._ctx, e)
-            if e.name not in disabled  # declarative tool policy (task_contract.disabled_tools)
-            if _presence_tool_allowed(self._ctx, e.name)
-            if _builtin_tool_availability(e.name, self._ctx)[0]
-            if not local_readonly_subagent or self._readonly_tool_allowed(e.name)
-            if not acting_subagent or e.name in acting_tool_names_for_context(self._ctx, self._entries)
-        ]
+        acting_names = acting_tool_names_for_context(self._ctx, self._entries) if acting_subagent else None
+        return [e.name for e in self._entries.values()
+                if self._entry_allowed(e, acting_subagent=acting_subagent, local_readonly_subagent=local_readonly_subagent,
+                                       disabled=disabled, acting_names=acting_names)]
+
+    def _acting_can_review_own_result(self) -> bool:
+        from ouroboros.presence_authority import presence_ceiling_from_context
+
+        entry = self._entries.get("review_change")
+        if entry is None or not self._is_acting_subagent() or presence_ceiling_from_context(self._ctx) is not None:
+            return False
+        disabled = frozenset() if registry_guards.disabled_tools_dispatch_only(self._ctx) else _disabled_tools(self._ctx)
+        return self._entry_allowed(entry, acting_subagent=True, local_readonly_subagent=False, disabled=disabled)
 
     def _schema_for_entry(self, entry: ToolEntry) -> Dict[str, Any]:
         schema = entry.schema
-        if entry.name == "finish_task" and (self._is_local_readonly_subagent() or self._is_acting_subagent()):
+        if entry.name == "finish_task" and (
+            self._is_local_readonly_subagent()
+            or (self._is_acting_subagent() and not self._acting_can_review_own_result())
+        ):
             schema = copy.deepcopy(schema)
             schema["parameters"]["properties"].pop("pending_review", None)
         if self._is_local_readonly_subagent():

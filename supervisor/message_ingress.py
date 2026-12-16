@@ -704,8 +704,7 @@ def handle_web_message(
             # Positive call-entry evidence, never the acceptance stamp alone; a deferred dispatch is still pending.
             echo.update(delivery_facts(row, thread_id))
             echo.update(projection_fields(row))
-            bus.stamp_project_thread(bus.DATA_DIR, echo)
-            self._broadcast_fn(echo)
+            self._broadcast_room_frame(echo)
     finally:
         if dispatch is not None and handed:
             if fresh:

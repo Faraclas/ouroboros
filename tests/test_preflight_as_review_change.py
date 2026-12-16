@@ -103,6 +103,22 @@ def test_an_unknown_or_disabled_row_is_refused_before_any_wave(h: Harness, monke
     assert h.wave.calls == [] and h.written == {}
 
 
+def test_a_disabled_row_named_by_its_raw_model_handle_is_refused_even_when_provider_has_creds(h: Harness, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://example.invalid/v1")
+    from tests.review_pool_rosters import pool_roster, set_review_pool
+    set_review_pool(monkeypatch, pool_roster({
+        "subagent_id": "disabled-raw",
+        "enabled": False,
+        "recommended_use": "Disabled",
+        "route": {"kind": "api_model", "target_id": "openai-compatible::gpt-5.4"},
+    }))
+    _edit(h)
+    text = h.tool(root="system_repo", subject="worktree", surface="preflight", reviewers=["openai-compatible::gpt-5.4"])
+    assert text.startswith("⚠️ TOOL_ARG_ERROR (review_change): ") and "switched off" in text
+    assert h.wave.calls == [] and h.written == {}
+
+
 def test_an_unparseable_answer_is_performed_never_a_pass(h: Harness, monkeypatch) -> None:  # noqa: F811
     _roster(monkeypatch)
     _edit(h)

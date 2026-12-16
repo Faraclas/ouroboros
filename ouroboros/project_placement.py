@@ -14,8 +14,10 @@ log = logging.getLogger(__name__)
 
 def placement_basis(drive_root: Any, task_id: str, project_id: str) -> dict:
     """Capture the destination before transport or asynchronous project naming."""
+    from ouroboros import project_registry_recovery
     from ouroboros.projects_registry import project_id_for_task, project_admission_view
 
+    project_registry_recovery.settle_recoverable_staged(drive_root)
     bound = project_id_for_task(drive_root, task_id, strict=True)
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 

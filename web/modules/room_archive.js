@@ -9,9 +9,12 @@ export function createRoomArchive(historyButton, { fetchPage, retryHistory }) {
     button.className = historyButton.className;
     button.type = 'button';
     button.hidden = true;
-    button.textContent = tr('history.archive.open', 'Open read-only archive');
+    const syncButtonLabel = () => { button.textContent = tr('history.archive.open', 'Open read-only archive'); };
+    syncButtonLabel();
     button.setAttribute('aria-haspopup', 'dialog');
     historyButton.after(button);
+    const win = doc.defaultView;
+    win?.addEventListener('ouro:language-changed', syncButtonLabel);
     let active = null;
 
     function finish(current) {
@@ -74,6 +77,7 @@ export function createRoomArchive(historyButton, { fetchPage, retryHistory }) {
         const status = make('p', 'room-archive-status');
         status.setAttribute('role', 'status');
         const rows = make('div', 'document-reader-markdown');
+        rows.setAttribute('data-i18n-authored', '');
         const newest = control(tr('history.archive.newest', 'Newest saved messages'));
         const more = control(tr('history.archive.older', 'Older saved messages'));
         const retry = control(tr('history.archive.retry', 'Retry archive page'));
@@ -122,6 +126,7 @@ export function createRoomArchive(historyButton, { fetchPage, retryHistory }) {
                     const option = make('option', '', entry.room === 'main'
                         ? tr('history.archive.main', 'Main') : entry.name);
                     option.value = entry.room;
+                    if (entry.room !== 'main') option.setAttribute('data-i18n-authored', '');
                     (entry.room === 'main' ? roomSelect : historical).append(option);
                 }
                 const limits = Array.isArray(page.limits) ? page.limits : [];
@@ -147,8 +152,13 @@ export function createRoomArchive(historyButton, { fetchPage, retryHistory }) {
                     const author = row.role === 'user' ? tr('history.archive.owner', 'You')
                         : row.role === 'assistant' ? tr('history.archive.agent', 'Ouroboros')
                             : row.role === 'system' ? tr('history.archive.system', 'System') : '';
-                    if (row.ts || author) item.append(make('p', 'document-reader-meta', [author, row.ts].filter(Boolean).join(' · ')));
+                    if (row.ts || author) {
+                        const meta = make('p', 'document-reader-meta', [author, row.ts].filter(Boolean).join(' · '));
+                        meta.setAttribute('data-i18n-authored', '');
+                        item.append(meta);
+                    }
                     const text = make('p', 'room-archive-text', row.text);
+                    text.setAttribute('data-i18n-authored', '');
                     item.append(text);
                     return item;
                 });
@@ -190,13 +200,17 @@ export function createRoomArchive(historyButton, { fetchPage, retryHistory }) {
     button.addEventListener('click', open);
     return {
         observeFailure(reason) {
-            if (reason === unavailable) button.hidden = false;
+            if (reason === unavailable) {
+                syncButtonLabel();
+                button.hidden = false;
+            }
         },
         clear() {
             button.hidden = true;
             close();
         },
         destroy() {
+            win?.removeEventListener('ouro:language-changed', syncButtonLabel);
             close();
             button.remove();
         },

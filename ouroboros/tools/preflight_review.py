@@ -80,7 +80,7 @@ def _preflight_review_params() -> Dict[str, Any]:
     return {
         "type": "object",
         "properties": {
-            "reviewer": _param("string", "One ENABLED catalog row (id or handle), a review-pool member or not. "
+            "reviewer": _param("string", "One ENABLED catalog row (id or handle), 'main', or a configured unlisted API model. "
                                          "Required unless deterministic_only."),
             "commit_message": _param("string", "The intended commit message; the goal when goal is empty."),
             "goal": _param("string", "What the change is meant to achieve."),
@@ -99,8 +99,8 @@ def _preflight_review_params() -> Dict[str, Any]:
 
 
 _PREFLIGHT_DESCRIPTION = (
-    "Optional paid early look at the system worktree by ONE named enabled catalog row, in the review pool or "
-    "not; deterministic_only is the free diagnostic form. Reads the system "
+    "Optional paid early look at the system worktree by ONE named enabled catalog row, 'main', or a configured "
+    "unlisted API model; deterministic_only is the free diagnostic form. Reads the system "
     "worktree via review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), also used by "
     "commit_reviewed(preflight_reviewer=...). Informational, never a gate or an answer for the commit panel; "
     "unchanged worktree reuses its settled record free. No tests here; commit_reviewed runs them. "

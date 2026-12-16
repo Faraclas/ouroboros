@@ -55,6 +55,13 @@ def test_live_off_refuses_schedule_and_session_but_same_task_review_runs(monkeyp
     monkeypatch.setattr(plan_review_runtime, "LLMClient", lambda *a, **k: object())
     with task_settings_scope(snapshot(task)):
         admitted, _ = runtime.select_subagent_snapshot(config.runtime_settings(), subagent_id="session")
+        update_project_cognition(config.DATA_DIR, "alpha", subagents_mode="auto")
+        assert live_subagents_mode() == "auto"
+        # Project Auto admits multiple configured siblings through real scheduling; Off refuses.
+        s1 = registry.execute_result("schedule_subagent", {"subagent_id": "critic", "objective": "branch 1", "expected_output": "out 1"})
+        s2 = registry.execute_result("schedule_subagent", {"subagent_id": "session", "objective": "branch 2", "expected_output": "out 2"})
+        assert "Subagent request queued" in s1.text
+        assert "Subagent request queued" in s2.text
         for mode in ("auto", "swarm", "off", "auto"):
             update_project_cognition(config.DATA_DIR, "alpha", subagents_mode=mode)
             assert live_subagents_mode() == mode

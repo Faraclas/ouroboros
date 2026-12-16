@@ -32,7 +32,7 @@ def test_adviser_neither_vetoes_nor_keeps_wave_pending(additional, signal):
                    additional=additional and r["slot_id"] == "critic") for r in rows]
     record = ledger.build_wave_record(_facts(rows, rows=plans), surface="change").to_dict()
     assert record["verdict"]["aggregate"] == ("PASS" if additional else "NOT_PERFORMED" if signal == "pending" else "FAIL")
-    assert record["state"] == ("pending" if not additional and signal == "pending" else "settled")
+    assert record["state"] == ("pending" if signal == "pending" else "settled")
     assert record["rows"][-1]["additional"] is additional
     assert record["verdict"]["per_row"]["critic"] == signal
     assert record["panel"]["not_reached"] == [], "an answer still in flight is awaiting, not unreachable"

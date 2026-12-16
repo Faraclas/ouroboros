@@ -317,6 +317,28 @@ class _Observation:
     identity_ok: bool
     seal_ok: bool
     in_flight_staged: bool
+    recoverable_first_staged: bool = False
+
+
+def _is_recoverable_first_create_staged(
+    root: pathlib.Path, *, profile_status: str, init_id: str, install_id: str,
+    root_token: str, staged_env: Dict[str, Any],
+) -> bool:
+    if (
+        staged_env.get("revision") != 1
+        or staged_env.get("legacy_base_digest")
+        or staged_env.get("mode") != "save"
+        or seal_path(root).exists()
+        or restore_path(root).exists()
+        or not _identity_matches(staged_env.get("identity", ""), profile_status, init_id, install_id, root_token)
+    ):
+        return False
+    if _bindings_have_evidence(root) or _shelves_have_evidence(root):
+        return False
+    try:
+        return dhe.could_lack_project_history(root)
+    except dhe.ProjectHistoryImportPending:
+        return False
 
 
 def _observe(root: pathlib.Path) -> _Observation:
@@ -342,33 +364,13 @@ def _observe(root: pathlib.Path) -> _Observation:
         except RegistryUnavailableError:
             pass
 
-    identity_ok = (
-        c_kind == "certified"
-        and c_env is not None
-        and _identity_matches(
-            c_env.get("identity", ""),
-            profile_status,
-            init_id,
-            install_id,
-            root_token,
-        )
-    )
+    identity_ok = c_kind == "certified" and c_env is not None and _identity_matches(
+        c_env.get("identity", ""), profile_status, init_id, install_id, root_token)
     seal_ok = identity_ok and c_env is not None and _seal_matches(root, c_env)
 
     in_flight = False
-    if (
-        p_state == "present"
-        and s_kind == "staged"
-        and s_env is not None
-        and s_env["digest"] == p_digest
-        and _identity_matches(
-            s_env.get("identity", ""),
-            profile_status,
-            init_id,
-            install_id,
-            root_token,
-        )
-    ):
+    if p_state == "present" and s_kind == "staged" and s_env is not None and s_env["digest"] == p_digest and _identity_matches(
+        s_env.get("identity", ""), profile_status, init_id, install_id, root_token):
         if c_kind == "certified" and c_env is not None:
             in_flight = (
                 identity_ok
@@ -380,23 +382,17 @@ def _observe(root: pathlib.Path) -> _Observation:
             in_flight = (c_kind in ("absent", "empty_witness") and s_env["revision"] == 1
                          and not seal_path(root).exists())
 
+    recoverable_first = (not in_flight and p_state == "missing" and c_kind == "absent"
+                         and s_kind == "staged" and s_env is not None
+                         and _is_recoverable_first_create_staged(root, profile_status=profile_status,
+                             init_id=init_id, install_id=install_id, root_token=root_token, staged_env=s_env))
+
     return _Observation(
-        root=root,
-        profile_status=profile_status,
-        profile_identity=profile_id,
-        primary_state=p_state,
-        primary_raw=p_raw,
-        primary_digest=p_digest,
-        primary_data=p_data,
-        primary_rows_ok=p_rows_ok,
-        committed_kind=c_kind,
-        committed_env=c_env,
-        staged_kind=s_kind,
-        staged_env=s_env,
-        identity_ok=identity_ok,
-        seal_ok=seal_ok,
-        in_flight_staged=in_flight,
-    )
+        root=root, profile_status=profile_status, profile_identity=profile_id, primary_state=p_state,
+        primary_raw=p_raw, primary_digest=p_digest, primary_data=p_data, primary_rows_ok=p_rows_ok,
+        committed_kind=c_kind, committed_env=c_env, staged_kind=s_kind, staged_env=s_env,
+        identity_ok=identity_ok, seal_ok=seal_ok, in_flight_staged=in_flight,
+        recoverable_first_staged=recoverable_first)
 
 
 def _classify(obs: _Observation) -> str:
@@ -427,6 +423,8 @@ def _classify(obs: _Observation) -> str:
             and obs.staged_env.get("legacy_base_digest") == obs.primary_digest
         ):
             return "rolled_back_staged_legacy"
+        if obs.recoverable_first_staged:
+            return "staged_first_create"
         return "ambiguous_staged"
 
     if obs.committed_kind == "revoked":
@@ -639,6 +637,7 @@ def _revoke_certified(root: pathlib.Path, *, reason: str, cert: Optional[Dict[st
 
 _READ_ERRORS: Dict[str, Tuple[str, str]] = {
     "ambiguous_staged": ("ambiguous_staged_commit", "Project registry has an unresolved staged commit"),
+    "staged_first_create": ("ambiguous_staged_commit", "Project registry has an unresolved first-creation staged commit"),
     "certificate_revoked": ("certificate_revoked", "Project registry certificate was revoked"),
     "certificate_corrupt": ("certificate_corrupt", "Project registry committed carrier is corrupt"),
     "certificate_identity_mismatch": ("certificate_identity_mismatch", "Project registry certificate does not belong to this profile"),
@@ -717,12 +716,7 @@ def save(drive_root: Any, data: Dict[str, Any]) -> None:
     verdict = _classify(obs)
 
     if verdict == "in_flight_staged" and obs.staged_env is not None:
-        _commit_certified(
-            root, identity=obs.profile_identity, lineage=obs.staged_env["lineage"],
-            revision=obs.staged_env["revision"], payload_text=obs.staged_env["payload"],
-            digest=obs.staged_env["digest"], legacy_base_digest=obs.staged_env.get("legacy_base_digest", ""),
-            mode="reconcile_staged",
-        )
+        _settle_staged_observation(root, obs, verdict)
         obs = _observe(root)
         verdict = _classify(obs)
     elif verdict in ("rolled_back_staged_certified", "rolled_back_staged_legacy"):
@@ -817,22 +811,43 @@ def _restore_exact(
         payload_text=payload_text, replace_primary=False,
         legacy_base_digest=cert.get("legacy_base_digest", ""), mode="restore", clear_restore=False,
     )
-    receipt = {
-        "format": RESTORE_FORMAT,
-        "kind": "exact_registry_restored",
-        "lineage": cert["lineage"],
-        "revision": cert["revision"],
-        "digest": cert["digest"],
-        "primary": primary_id,
-        "restored_from": restored_from,
-        "restored_at": utc_now_iso(),
-    }
+    receipt = {"format": RESTORE_FORMAT, "kind": "exact_registry_restored", "lineage": cert["lineage"],
+               "revision": cert["revision"], "digest": cert["digest"], "primary": primary_id,
+               "restored_from": restored_from, "restored_at": utc_now_iso()}
     _atomic_write_synced(restore_path(root), machine_json(receipt).encode("utf-8"))
-    log.warning(
-        "Project registry exact revision restored (reason=%s, lineage=%s, rev=%s)",
-        restored_from, cert["lineage"], cert["revision"],
-    )
+    log.warning("Project registry exact revision restored (reason=%s, lineage=%s, rev=%s)",
+                restored_from, cert["lineage"], cert["revision"])
     return _outcome("restored", f"{restored_from}_primary", restored=True, revision=cert["revision"])
+
+
+def _settle_staged_observation(root: pathlib.Path, obs: _Observation, verdict: str) -> Dict[str, Any]:
+    assert obs.staged_env is not None
+    if verdict == "staged_first_create":
+        _atomic_write_synced(primary_path(root), obs.staged_env["payload"].encode("utf-8"))
+    _commit_certified(
+        root, identity=obs.profile_identity, lineage=obs.staged_env["lineage"],
+        revision=obs.staged_env["revision"], payload_text=obs.staged_env["payload"],
+        digest=obs.staged_env["digest"], legacy_base_digest=obs.staged_env.get("legacy_base_digest", ""),
+        mode="reconcile_staged",
+    )
+    return _outcome("settled_staged", "reconcile_staged", revision=obs.staged_env["revision"])
+
+
+def settle_recoverable_staged(drive_root: Any, *, _locked: bool = False) -> bool:
+    """Settle a clean same-profile first-creation ``.staged`` intent before mutation reads."""
+    root = pathlib.Path(drive_root)
+    if primary_path(root).exists() or not staged_path(root).exists():
+        return False
+    if not _locked:
+        from ouroboros.projects_registry import _file_write_lock
+
+        with _file_write_lock(primary_path(root)):
+            return settle_recoverable_staged(root, _locked=True)
+    obs = _observe(root)
+    if _classify(obs) != "staged_first_create" or obs.staged_env is None:
+        return False
+    _settle_staged_observation(root, obs, "staged_first_create")
+    return True
 
 
 def reconcile(drive_root: Any, *, _locked: bool = False) -> Dict[str, Any]:
@@ -852,14 +867,8 @@ def reconcile(drive_root: Any, *, _locked: bool = False) -> Dict[str, Any]:
     obs = _observe(root)
     verdict = _classify(obs)
 
-    if verdict == "in_flight_staged" and obs.staged_env is not None:
-        _commit_certified(
-            root, identity=obs.profile_identity, lineage=obs.staged_env["lineage"],
-            revision=obs.staged_env["revision"], payload_text=obs.staged_env["payload"],
-            digest=obs.staged_env["digest"], legacy_base_digest=obs.staged_env.get("legacy_base_digest", ""),
-            mode="reconcile_staged",
-        )
-        return _outcome("settled_staged", "reconcile_staged", revision=obs.staged_env["revision"])
+    if verdict in ("in_flight_staged", "staged_first_create") and obs.staged_env is not None:
+        return _settle_staged_observation(root, obs, verdict)
 
     if verdict == "rolled_back_staged_certified" and obs.committed_env is not None:
         _unlink_synced(staged_path(root))

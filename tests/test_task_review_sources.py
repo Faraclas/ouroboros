@@ -409,3 +409,26 @@ def test_full_safe_refusal_survives_substrate_parser_and_ledger(tmp_path):
     stored = rl.write_record(tmp_path, record)
     refs = [source for source in stored["rows"][0]["source_refs"] if source["role"] == "failure"]
     assert refs and tail.encode() in rl.read_source(tmp_path, "failure-reader", refs[0])
+
+
+def test_slash_bearing_unlisted_critic_uses_path_safe_seat_id_over_task_review_route(tmp_path, monkeypatch):
+    from ouroboros import reviewer_slot_config as slots
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+    set_review_pool(monkeypatch, pool_roster(pool_seat("review-1", "openai-compatible::claude-opus-5.5")))
+    panel = slots.compose_review_panel(["openrouter/vendor/model-x"], surface="change", strictness="advisory")
+    seat = panel.seats[0].slot
+    assert "/" not in seat.slot_id and seat.model == "openrouter/vendor/model-x"
+
+    record = _gate_record("review-reader")
+    record.rows[0]["seat_id"] = seat.slot_id
+    record.rows[0]["model"] = seat.model
+    source = rl.retain_text_source(tmp_path, "review-reader", record_id=record.record_id, seat_id=seat.slot_id,
+                                   role="response", part="change,coupling", text="Independent critic answer.\n")
+    record.rows[0]["source_refs"].append(source)
+    written = rl.write_record(tmp_path, record)
+    with client_for(tmp_path) as client:
+        resp = client.get(source_url("review-reader", written, source).replace("/sol?", f"/{seat.slot_id}?"))
+        assert resp.status_code == 200
+        assert "Independent critic answer." in resp.text

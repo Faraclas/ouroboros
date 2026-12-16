@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import logging
+import re
 import threading
 from typing import Any, Callable, Iterator
 
@@ -53,6 +55,13 @@ def slot_id_for_row(index: int, *, prefix: str = SLOT_ID_PREFIX) -> str:
     the route and the effort are PROPERTIES of a row, never its name.
     """
     return f"{prefix}_{int(index)}"
+
+
+def unlisted_critic_slot_id(name: str) -> str:
+    """Path-safe seat identity minted once for an unlisted configured API critic."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:36] or "model"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"critic_{safe}_{digest}"
 
 
 class ReviewPaidStamp:

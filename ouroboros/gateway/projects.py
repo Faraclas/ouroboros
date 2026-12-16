@@ -294,8 +294,8 @@ async def api_projects_list(request: Request) -> JSONResponse:
 
         drive_root = request_drive_root(request)
         if "chat_id" in request.query_params:
-            return JSONResponse({"projects": projects_summary(drive_root, chat_id=request.query_params["chat_id"])})
-        return JSONResponse({"projects": projects_summary(drive_root, limit=200)})
+            return JSONResponse({"projects": [_public_project_row(r) for r in projects_summary(drive_root, chat_id=request.query_params["chat_id"])]})
+        return JSONResponse({"projects": [_public_project_row(r) for r in projects_summary(drive_root, limit=200)]})
     except Exception as exc:
         return json_exception(exc)
 
@@ -382,6 +382,11 @@ async def api_project_resource_detach(request: Request) -> JSONResponse:
     return await _project_management_write(request, "detach")
 
 
+def _public_project_row(row: dict) -> dict:
+    """Strip internal transient fields outside the declared ProjectEntry ABI."""
+    return {k: v for k, v in row.items() if k != "pending_source"} if isinstance(row, dict) and "pending_source" in row else row
+
+
 async def api_projects_create(request: Request) -> JSONResponse:
     """POST /api/projects — create a project from one of FOUR sources (v6.59.0):
 
@@ -400,17 +405,9 @@ async def api_projects_create(request: Request) -> JSONResponse:
     try:
         import asyncio
 
-        from ouroboros.project_facts import (
-            explicit_project_id_ok,
-            project_id_from_display_name,
-            sanitize_project_id,
-        )
+        from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
         from ouroboros.projects_registry import (
-            PROJECT_NAME_MAX,
-            create_project,
-            ensure_project_workspace,
-            update_project,
-        )
+            PROJECT_NAME_MAX, create_project, ensure_project_workspace, project_admission_basis, update_project)
         from ouroboros.utils import utc_now_iso
 
         body = await request.json()
@@ -453,10 +450,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
         git_url = str(body.get("git_url") or "").strip()
         with_workspace = bool(body.get("with_workspace"))
         if sum(1 for flag in (bool(attach_path), bool(git_url), with_workspace) if flag) > 1:
-            return JSONResponse(
-                {"error": "choose ONE source: path= (attach) | git_url= (clone) | with_workspace (genesis)"},
-                status_code=400,
-            )
+            return JSONResponse({"error": "choose ONE source: path= (attach) | git_url= (clone) | with_workspace (genesis)"}, status_code=400)
         drive_root = request_drive_root(request)
         repo_dir = request_repo_dir(request)
 
@@ -465,102 +459,115 @@ async def api_projects_create(request: Request) -> JSONResponse:
         # existing row would leave the registry lying (clone_url=B, working_dir=A)
         # and the fresh clone dangling. Source-less create stays idempotent.
         from ouroboros.projects_registry import get_project
+        from ouroboros import project_registry_recovery
+        from ouroboros.project_sources import build_pending_create_source, matches_pending_create_source
 
-        _existing = get_project(drive_root, sanitize_project_id(raw_id), strict=True)
-        if _existing and (attach_path or git_url or with_workspace):
-            return JSONResponse(
-                {
-                    "error": (
-                        f"project {sanitize_project_id(raw_id)!r} already exists"
-                        " — pick another name/id (re-sourcing an existing project is not supported)"
-                    ),
-                    "error_code": "project_exists",
-                },
-                status_code=409,
-            )
+        pid = sanitize_project_id(raw_id)
 
+        def _lookup_for_create():
+            project_registry_recovery.settle_recoverable_staged(drive_root)
+            return get_project(drive_root, pid, strict=True)
+
+        _existing = await asyncio.to_thread(_lookup_for_create)
+        resuming_sourced = matches_pending_create_source(
+            _existing, attach_path=attach_path, git_url=git_url, with_workspace=with_workspace,
+            init_git=bool(body.get("init_git")), system_repo_dir=repo_dir, drive_root=drive_root)
+        resume_basis = project_admission_basis(_existing["id"], _existing) if resuming_sourced else None
+        saved_pending_src = dict(_existing.get("pending_source") or {}) if resuming_sourced else None
+        if _existing and (attach_path or git_url or with_workspace) and not resuming_sourced:
+            return JSONResponse({"error": f"project {pid!r} already exists — pick another name/id (re-sourcing an existing project is not supported)",
+                                 "error_code": "project_exists"}, status_code=409)
         if not _existing:
             from ouroboros.project_management import check_new_project_parent
-
-            await asyncio.to_thread(check_new_project_parent, drive_root,
-                                    sanitize_project_id(raw_id), body.get("parent_id", ""))
+            await asyncio.to_thread(check_new_project_parent, drive_root, pid, body.get("parent_id", ""))
         working_dir, provenance, clone_url = "", "none", ""
         init_git_skipped: list = []
         init_git_warnings: list = []
         init_git_record = None
         if attach_path:
-            from ouroboros.project_sources import (
-                attach_snapshot_init,
-                validate_attach_path,
-            )
+            from ouroboros.project_sources import attach_snapshot_init, validate_attach_path
             from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
 
-            resolved, error = validate_attach_path(
-                attach_path, system_repo_dir=repo_dir, drive_root=drive_root
-            )
+            resolved, error = validate_attach_path(attach_path, system_repo_dir=repo_dir, drive_root=drive_root)
             if error:
                 return JSONResponse({"error": error}, status_code=400)
             if bool(body.get("init_git")):
                 if not (resolved / '.git').exists():
                     from ouroboros.project_footprint import first_observation
                     init_git_record = await asyncio.to_thread(first_observation, str(resolved / '.git'), source='git_initialized', origin='project_created')
+                elif resuming_sourced and isinstance(saved_pending_src, dict):
+                    init_git_record = saved_pending_src.get("init_git_record")
                 # The explicit choice may create a standalone repository inside
                 # an existing one. Validate that resulting worktree geometry.
                 init_error, init_git_skipped = await asyncio.to_thread(attach_snapshot_init, resolved, warnings=init_git_warnings)
                 if init_error:
                     return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
             try:
-                resolved = await asyncio.to_thread(
-                    validate_workspace_root, resolved, system_repo_dir=repo_dir, drive_root=drive_root
-                )
+                resolved = await asyncio.to_thread(validate_workspace_root, resolved, system_repo_dir=repo_dir, drive_root=drive_root)
             except WorkspaceRootError as exc:
                 return JSONResponse({"error": str(exc), **({'created_git_path': init_git_record['path']} if init_git_record else {})}, status_code=400)
             working_dir, provenance = str(resolved), "attached"
         elif git_url:
-            from ouroboros.project_sources import clone_project_repo
+            import pathlib
+            existing_dir = str((_existing or {}).get("working_dir") or "").strip()
+            if resuming_sourced and existing_dir and pathlib.Path(existing_dir).is_dir():
+                working_dir, provenance, clone_url = existing_dir, "cloned", git_url
+            else:
+                from ouroboros.project_sources import clone_project_repo
 
-            cloned, code, detail = await asyncio.to_thread(clone_project_repo, git_url, raw_id)
-            if code:
-                status = 401 if code == "auth_required" else 400
-                return JSONResponse({"error": detail, "error_code": code}, status_code=status)
-            working_dir, provenance, clone_url = cloned, "cloned", git_url
+                cloned, code, detail = await asyncio.to_thread(clone_project_repo, git_url, raw_id)
+                if code:
+                    status = 401 if code == "auth_required" else 400
+                    return JSONResponse({"error": detail, "error_code": code}, status_code=status)
+                working_dir, provenance, clone_url = cloned, "cloned", git_url
 
-        entry = create_project(
-            drive_root,
-            sanitize_project_id(raw_id),
-            name=name,
-            working_dir=working_dir,
-            origin="owner_ui",
-            parent_id=body.get("parent_id", ""),
-            external_conversation_name=body.get("external_conversation_name"),
-        )
+        sourced_request = bool(attach_path or git_url or with_workspace)
+        pending_src = build_pending_create_source(
+            attach_path=attach_path, git_url=git_url, with_workspace=with_workspace,
+            resolved_path=working_dir if attach_path else "", working_dir=working_dir,
+            init_git=bool(body.get("init_git")), init_git_record=init_git_record)
+        entry = dict(_existing) if resuming_sourced else create_project(
+            drive_root, pid, name=name, working_dir=working_dir, origin="owner_ui",
+            parent_id=body.get("parent_id", ""), external_conversation_name=body.get("external_conversation_name"),
+            pending_source=pending_src)
+        if not resuming_sourced and sourced_request and entry.get("created") is False:
+            if not matches_pending_create_source(
+                entry, attach_path=attach_path, git_url=git_url, with_workspace=with_workspace,
+                init_git=bool(body.get("init_git")), system_repo_dir=repo_dir, drive_root=drive_root):
+                return JSONResponse({"error": f"project {pid!r} already exists — pick another name/id (re-sourcing an existing project is not supported)",
+                                     "error_code": "project_exists"}, status_code=409)
+        expected_basis = resume_basis if resuming_sourced else (project_admission_basis(entry["id"], entry) if sourced_request else None)
+        expected_pending_src = saved_pending_src if resuming_sourced else ((dict(entry.get("pending_source") or {}) or None) if sourced_request else None)
+        expected_wdir = (working_dir if resuming_sourced else str(entry.get("working_dir") or "")) if sourced_request else None
         if git_url and working_dir:
             from ouroboros.project_footprint import record_clone_creation
-            await asyncio.to_thread(record_clone_creation, drive_root, entry['id'], working_dir)
+            await asyncio.to_thread(record_clone_creation, drive_root, entry['id'], working_dir,
+                                    expected_working_dir=expected_wdir, expected_pending_source=expected_pending_src)
         if init_git_record:
             from ouroboros.project_footprint import store_observation
-            await asyncio.to_thread(store_observation, drive_root, entry['id'], init_git_record)
+            await asyncio.to_thread(store_observation, drive_root, entry['id'], init_git_record,
+                                    expected_working_dir=expected_wdir, expected_pending_source=expected_pending_src)
         if with_workspace:
-            workspace = ensure_project_workspace(drive_root, entry["id"], repo_dir)
+            provisioned = await asyncio.to_thread(
+                ensure_project_workspace, drive_root, entry["id"], repo_dir, return_project=True,
+                admission_basis=expected_basis, expected_pending_source=expected_pending_src, finalize_genesis=True)
+            if not provisioned or not str(provisioned.get("working_dir") or "").strip():
+                return JSONResponse({"error": "Project room was saved, but its Git workspace could not be provisioned; retry the same create request to finish provisioning.",
+                                     "error_code": "workspace_provisioning_incomplete", "project_id": entry["id"], "retryable": True}, status_code=503)
+            entry = provisioned
+            workspace = str(entry.get("working_dir") or "").strip()
             if workspace:
                 working_dir, provenance = workspace, "genesis"
         if working_dir and not str(entry.get("working_dir") or "").strip():
-            # create_project was idempotent for an existing row — bind the folder now.
-            update_project(drive_root, entry["id"], working_dir=working_dir)
-        if _existing and provenance == "none":
-            # Source-less repeat create of an EXISTING project is a pure idempotent
-            # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
-            # (registry docstring + ARCHITECTURE) and must not be clobbered to
-            # "none" (triad r1 scope critical: a folder-bearing attached project
-            # would be relabeled provenance=none).
-            return JSONResponse({"project": entry})
-        stamped = update_project(
-            drive_root, entry["id"],
-            provenance=provenance,
-            clone_url=clone_url,
-            trusted_at=utc_now_iso() if provenance in ("attached", "cloned") else str(entry.get("trusted_at") or ""),
-        )
-        payload: dict = {"project": stamped or entry}
+            entry = update_project(drive_root, entry["id"], working_dir=working_dir,
+                                   admission_basis=expected_basis, expected_pending_source=expected_pending_src) or entry
+        if not sourced_request and (_existing or entry.get("created") is False):
+            return JSONResponse({"project": _public_project_row(entry)})
+        stamped = entry if (with_workspace and entry.get("provenance") == "genesis") else update_project(
+            drive_root, entry["id"], admission_basis=expected_basis, expected_pending_source=expected_pending_src,
+            provenance=provenance, clone_url=clone_url,
+            trusted_at=utc_now_iso() if provenance in ("attached", "cloned") else str(entry.get("trusted_at") or ""))
+        payload: dict = {"project": _public_project_row(stamped or entry)}
         if init_git_warnings:
             from ouroboros.utils import append_jsonl
             payload["init_git_warnings"] = init_git_warnings
@@ -584,6 +591,8 @@ async def api_projects_create(request: Request) -> JSONResponse:
 
         if isinstance(exc, ProjectManagementError):
             return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=exc.status_code)
+        if isinstance(exc, ProjectAdmissionError):
+            return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=409)
         return json_exception(exc)
 
 
@@ -690,7 +699,7 @@ async def api_project_update(request: Request) -> JSONResponse:
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)
         _broadcast_projects_changed(str((entry or {}).get("id") or project_id), (entry or {}).get("chat_id"))
-        return JSONResponse({"project": entry})
+        return JSONResponse({"project": _public_project_row(entry)})
     except Exception as exc:
         return json_exception(exc)
 
@@ -829,15 +838,18 @@ async def api_project_from_task(request: Request) -> JSONResponse:
                 {"error": f"id {raw_id!r} is not filesystem-clean (lowercase alphanumeric/_/-/., <=64 chars)"},
                 status_code=400,
             )
+        import asyncio
         drive_root = request_drive_root(request)
         origin = _owner_task_origin(drive_root, task_id)
-        basis = placement_basis(drive_root, task_id, sanitize_project_id(raw_id))
+        basis = await asyncio.to_thread(placement_basis, drive_root, task_id, sanitize_project_id(raw_id))
         bound = project_id_for_task(drive_root, task_id, strict=True)
         if bound and not str(body.get("name") or "").strip():
             outcome = move_task_to_project(
                 drive_root, task_id, sanitize_project_id(raw_id), origin=origin, basis=basis,
                 running=workers.RUNNING, pending=workers.PENDING, initiated_by="owner",
             )
+            if isinstance(outcome.get("project"), dict):
+                outcome = {**outcome, "project": _public_project_row(outcome["project"])}
             return JSONResponse(outcome)
         supplied_name = str(body.get("name") or "").strip()
         if len(supplied_name) > PROJECT_NAME_MAX:
@@ -904,6 +916,8 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         )
         if outcome["project"].get("created"):
             _emit_naming_reason(drive_root, task_id, project_name, reason)
+        if isinstance(outcome.get("project"), dict):
+            outcome = {**outcome, "project": _public_project_row(outcome["project"])}
         return JSONResponse(outcome)
     except ProjectAdmissionError as exc:
         return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=409)

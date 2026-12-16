@@ -355,8 +355,11 @@ def deliver_as_owner_message(
         if row.get("ingress_accepted") is True:
             echo["ingress_accepted"] = True  # the row's own fact: live matches history replay
         try:
-            stamp_project_thread(message_bus.DATA_DIR, echo)
-            bridge.broadcast(echo)
+            if hasattr(bridge, "broadcast_room_frame"):
+                bridge.broadcast_room_frame(echo)
+            else:
+                stamp_project_thread(message_bus.DATA_DIR, echo)
+                bridge.broadcast(echo)
         except Exception:
             log.debug("Owner message echo failed for %s", client_message_id, exc_info=True)
     else:

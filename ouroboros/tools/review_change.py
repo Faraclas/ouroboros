@@ -308,7 +308,8 @@ def _verify_revisions(root: pathlib.Path, request: ReviewChangeRequest) -> None:
 # --- Panel ------------------------------------------------------------------------
 
 def compose_panel(request: ReviewChangeRequest, *, body: bool = False, strictness: Optional[str] = None,
-                  required_root: bool = False, chosen_by: str = "ouroboros") -> ComposedPanel:
+                  required_root: bool = False, chosen_by: str = "ouroboros",
+                  allow_advice_only: Optional[bool] = None) -> ComposedPanel:
     """The shared strictness policy, applied to this change's own-body fact.
 
     ``required_root`` is the host fact that this result wave is a Required root
@@ -329,7 +330,7 @@ def compose_panel(request: ReviewChangeRequest, *, body: bool = False, strictnes
         panel = compose_review_panel(request.reviewers, request.reason, surface=surface,
             strictness=strictness or review_strictness(get_review_enforcement(), get_runtime_mode()),
             reviewer_effort=request.reviewer_effort, coupling_only=request.coupling_only,
-            chosen_by=chosen_by or "ouroboros")
+            chosen_by=chosen_by or "ouroboros", allow_advice_only=allow_advice_only)
     except ReviewChangeArgumentError:
         raise
     except ValueError as exc:
@@ -653,15 +654,28 @@ def subject_facts(frozen: Any, retention: Optional[Dict[str, Any]] = None) -> Di
 def _assigned_verdict(record: Any, rows: List[Dict[str, Any]], outcome: Dict[str, Any]) -> Dict[str, Any]:
     """The decision over the ASSIGNED seats only; added seats never count. The
     quorum is ``adaptive_quorum`` of the assigned seats — one number, as the gate's."""
-    from ouroboros.review_ledger import seat_open
+    from ouroboros.review_ledger import reduce_wave_verdict, wave_pending
 
     reason = str(outcome.get("block_reason") or "")
-    verdict = reduce_verdict(
-        rows, quorum_required=adaptive_quorum(len(rows)) if rows else 0,
-        gate_blocked=bool(outcome.get("blocked")) and reason not in _ROW_STATED_BLOCKS, gate_reason=reason,
-        dispatch_refusal=record.dispatch_refusal, pending=any(seat_open(row) for row in rows))
-    verdict["per_row"] = {**{str(s.get("seat_id") or ""): row_verdict(s) for s in record.rows}, **verdict["per_row"]}
-    return verdict
+    if not rows and record.rows:
+        is_pending = wave_pending(record.rows, pending=bool(outcome.get("pending")), lost_is_terminal=True)
+        return reduce_wave_verdict(
+            record.rows,
+            gate_blocked=bool(outcome.get("blocked")) and not (reason == "review_late_result_pending" and not is_pending),
+            gate_reason=reason,
+            dispatch_refusal=record.dispatch_refusal,
+            pending=is_pending,
+        )
+    is_pending = wave_pending(record.rows, lost_is_terminal=True)
+    return reduce_wave_verdict(
+        record.rows,
+        quorum_required=adaptive_quorum(len(rows)) if rows else 0,
+        gate_blocked=bool(outcome.get("blocked")) and reason not in _ROW_STATED_BLOCKS and not (
+            reason == "review_late_result_pending" and not is_pending),
+        gate_reason=reason,
+        dispatch_refusal=record.dispatch_refusal,
+        pending=is_pending,
+    )
 
 
 def _finish_record(record: Any, wave: _Wave, outcome: Dict[str, Any], *, reuse_key: str,
@@ -1214,8 +1228,8 @@ _DESCRIPTION = (
     "Rules follow the subject: the body is read against the body "
     "layer, anything else against the universal core checklist. Panel: Blocking own-body reviews widen to the whole "
     "pool; Advisory may narrow with a reason (missing reason is a typed $0 refusal); Cyber Pro composes freely. "
-    "Other repositories allow composed panels. Omitted means the whole pool; an enabled unticked row is an added "
-    "critic. surface=preflight seats exactly the ONE enabled catalog row you name (pool member or "
+    "Other repositories allow composed panels. Omitted means the whole pool; an enabled unticked row or configured unlisted model is an added "
+    "critic (heard, not counted). surface=preflight seats exactly the ONE enabled catalog row, 'main', or configured unlisted model you name (pool member or "
     "not): an optional early look, never the commit panel. subject=system with surface=system is /review: one row "
     "(default: the Main model) reads the whole system against BIBLE.md and returns a report. subject=result "
     "(surface=result) reviews THIS task's result instead of a change: the reply (answer, default your latest reply), "
@@ -1262,8 +1276,7 @@ def get_tools() -> List[ToolEntry]:
         "goal": _string("What the change is meant to achieve."),
         "scope": _string("What the change deliberately covers."),
         "author_questions": _names("Your own questions to the reviewers, passed verbatim."),
-        "reviewers": _names("Pool seats (counted) or enabled catalog rows outside the pool (added critics), by id "
-                            "or handle (see the panel rule)."),
+        "reviewers": _names("Pool seats (counted), or enabled catalog rows outside the pool / 'main' / configured unlisted API models (added critics, heard not counted; except subject=system, which accepts only an enabled catalog row and defaults to Main when omitted), by id, handle or model route."),
         "reason": _string("Why this panel; required for Advisory narrowing, recorded with it."),
         "coupling_only": _names("Extra critics for the coupling question only; outside the quorum."),
         "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": (

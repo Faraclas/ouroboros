@@ -173,6 +173,10 @@ _ROOM_FRAMES = frozenset({
 })
 
 
+def _without_project_thread(msg: dict) -> dict:
+    return {k: v for k, v in msg.items() if k != "project_thread"} if "project_thread" in msg else msg
+
+
 def _classify_room_frame(msg: dict, chat_id: int, unaddressed_task_log: bool) -> dict | None:
     """BLOCKING (registry/state reads): run off the loop. Withhold unless the room is decided."""
     from ouroboros.projects_registry import main_lane_chat, project_thread_partition
@@ -183,8 +187,8 @@ def _classify_room_frame(msg: dict, chat_id: int, unaddressed_task_log: bool) ->
         # browser has never learned. Only the host's positive owner binding proves
         # otherwise (the same attribution execution routing uses); anything else
         # is withheld rather than sent to the shared socket as Main.
-        return msg if not unaddressed_task_log and main_lane_chat(chat_id) else None
-    return {**msg, "project_thread": True} if chat_id in partition else msg
+        return _without_project_thread(msg) if not unaddressed_task_log and main_lane_chat(chat_id) else None
+    return {**msg, "project_thread": True} if chat_id in partition else _without_project_thread(msg)
 
 
 async def _partition_frame(msg: dict) -> dict | None:
@@ -204,8 +208,8 @@ async def _partition_frame(msg: dict) -> dict | None:
         chat_id = int(raw_id)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not unaddressed_task_log and (chat_id <= 0 or chat_id == WEB_UI_CHAT_ID):
-        return msg
+    if not unaddressed_task_log and chat_id <= WEB_UI_CHAT_ID:
+        return _without_project_thread(msg)
     return await asyncio.to_thread(_classify_room_frame, msg, chat_id, unaddressed_task_log)
 
 
@@ -279,6 +283,9 @@ def broadcast_ws_sync(msg: dict) -> bool:
         coro.close()
         return False
     return True
+
+
+broadcast_ws_sync._ws_classifies_room_frames = True
 
 
 async def _dispatch_extension_message(

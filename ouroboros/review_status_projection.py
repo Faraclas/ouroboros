@@ -428,7 +428,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
     ca = projection.get("selected_attempt")
     current = f"Current advisory: {projection['effective_status']}"
     if ca and ca.status in ("blocked", "failed"):
-        from ouroboros.review_ledger import NOT_PERFORMED_PHRASES
+        from ouroboros.review_ledger import ADVICE_NOT_PERFORMED_PHRASES, NOT_PERFORMED_PHRASES
 
         counts_only = "The commit gate counts only a PASS/FAIL answer"
         reason_map = {
@@ -441,6 +441,9 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "change_unanswered": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counts_only}; "
                 "retry the commit — each seat's error is recorded in the attempt."),
+            "advice_only": f"Review NOT_PERFORMED: {ADVICE_NOT_PERFORMED_PHRASES['advice_only']}. {counts_only}.",
+            "advice_partial": f"Review NOT_PERFORMED: {ADVICE_NOT_PERFORMED_PHRASES['advice_partial']}. {counts_only}.",
+            "advice_failed": f"Review NOT_PERFORMED: {ADVICE_NOT_PERFORMED_PHRASES['advice_failed']}. {counts_only}.",
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
                 "The pending result settles into the ledger when it lands; retry the commit afterwards."),

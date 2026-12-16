@@ -256,3 +256,125 @@ def test_unresolved_partition_io_does_not_block_the_event_loop(tmp_path, monkeyp
         assert read_threads and loop_thread not in read_threads
 
     asyncio.run(verify())
+
+
+def test_message_bus_to_ws_avoids_duplicate_partition_and_ignores_spoofed_stamp(tmp_path, monkeypatch):
+    from supervisor import message_bus
+    from tests.test_message_bus import _make_bridge
+
+    project = projects_registry.create_project(tmp_path, 'pine', name='Pine')
+    project_chat = int(project['chat_id'])
+    monkeypatch.setattr(message_bus, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(ws, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(message_bus, 'log_chat', lambda *a, **k: {'row_id': 1})
+
+    calls = []
+    real_partition = projects_registry.project_thread_partition
+
+    def counted_partition(drive_root):
+        calls.append(drive_root)
+        return real_partition(drive_root)
+
+    monkeypatch.setattr(projects_registry, 'project_thread_partition', counted_partition)
+
+    bridge = _make_bridge(monkeypatch)
+    bridge._broadcast_fn = ws.broadcast_ws_sync
+
+    # 1) With no WS clients connected, message_bus -> broadcast_ws_sync performs zero partition checks.
+    async def check_no_clients():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = []
+        bridge.send_message(project_chat, 'quiet room', task_id='t-1', is_progress=True)
+        bridge.send_message(1, 'quiet main', task_id='t-2', is_progress=True)
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(check_no_clients())
+    finally:
+        ws._event_loop = None
+    assert calls == []
+
+    # 2) With a connected WS client, Main uses zero partition checks and a Project message uses exactly one.
+    delivered = []
+
+    async def send_text(text):
+        delivered.append(json.loads(text))
+
+    async def check_with_client():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = [SimpleNamespace(send_text=send_text)]
+        bridge.send_message(1, 'main', task_id='t-main', is_progress=True)
+        bridge.send_message(project_chat, 'room', task_id='t-proj', is_progress=True)
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(check_with_client())
+    finally:
+        ws._event_loop = None
+        ws._ws_clients = []
+    assert len(calls) == 1
+    assert [f.get('project_thread') for f in delivered] == [None, True]
+
+    # 3) Spoofed project_thread on a Main/unregistered frame is stripped at WS fan-out, and
+    # card_delivery / task_decision / message_ingress all share the WS-sink skip (1 call per Project frame).
+    from ouroboros.gateway import task_decision
+    from supervisor import card_delivery
+
+    delivered.clear()
+    calls.clear()
+    monkeypatch.setattr(task_decision, 'log_chat', lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(card_delivery, 'publish_event', lambda *a, **k: None)
+    monkeypatch.setattr(card_delivery, 'record_publication', lambda *a, **k: None)
+    monkeypatch.setattr(message_bus, 'accept_local_message', lambda _b, _r, text, **kw: ({
+        'text': text, 'ts': '2026-12-16T00:00:00Z', 'ingress_accepted': True,
+    }, False))
+    monkeypatch.setattr(message_bus, 'get_bridge', lambda: bridge)
+    monkeypatch.setattr(bridge, 'enqueue_local_message', lambda *a, **k: None)
+    monkeypatch.setattr('supervisor.message_ingress.hand_over', lambda *a, **k: None)
+    monkeypatch.setattr('ouroboros.dialogue_store.complete_dispatch', lambda *a, **k: None)
+
+    async def check_all_producers():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = [SimpleNamespace(send_text=send_text)]
+        ws.broadcast_ws_sync({'type': 'chat', 'chat_id': 1, 'content': 'spoof', 'project_thread': True})
+        card_delivery.send_card(bridge, {'card_id': 'c1', 'kind': 'notice', 'title': 'T', 'fallback_text': 'hi'},
+                                project_chat, task_id='t-card', interactive=False)
+        task_decision.deliver_as_owner_message(tmp_path, project_chat, 'decision reply', 'td-1')
+        bridge.handle_web_message('owner echo', client_message_id='web-1', chat_id=project_chat, project_id='pine')
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(check_all_producers())
+    finally:
+        ws._event_loop = None
+        ws._ws_clients = []
+    assert len(calls) == 3  # 0 for spoofed chat 1 + 1 each for card, task_decision, message_ingress
+    assert [f.get('project_thread') for f in delivered] == [None, True, True, True]
+
+    # 4) send_quiz skips registry lookup for Main and lets WS classify the quiz + pointer frames cleanly.
+    delivered.clear()
+    calls.clear()
+    monkeypatch.setattr(message_bus, 'publish_event', lambda *a, **k: None)
+    monkeypatch.setattr('supervisor.log_addressing.resolve_quiz_publication', lambda _dr, _tid, _prior, cid: cid)
+    monkeypatch.setattr('ouroboros.owner_quiz.record_publication', lambda _dr, _tid, _qid, cid: {
+        'publication_chat_id': cid, 'question': 'Q?', 'options': ['A', 'B'],
+        'stake': '', 'assumption': 'A', 'state': 'open',
+    })
+    monkeypatch.setattr('ouroboros.owner_quiz.quiz_states', lambda *_a, **_k: {})
+
+    async def check_quiz_producers():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = [SimpleNamespace(send_text=send_text)]
+        assert bridge.send_quiz(1, quiz_id='qz-main', question='Q?', options=[{'label': 'A'}, {'label': 'B'}],
+                                assumption='A', task_id='t-qz1')[0]
+        assert bridge.send_quiz(project_chat, quiz_id='qz-proj', question='Q?', options=[{'label': 'A'}, {'label': 'B'}],
+                                assumption='A', task_id='t-qz2')[0]
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(check_quiz_producers())
+    finally:
+        ws._event_loop = None
+        ws._ws_clients = []
+    assert [f.get('project_thread') for f in sorted(delivered, key=lambda x: (str(x.get('type') or ''), str(x.get('quiz_id') or '')))] == [None, None, True]
+    assert len(calls) == 1  # Main quiz: 0; Project quiz: 1 WS partition check (plus 1 single project lookup for name)

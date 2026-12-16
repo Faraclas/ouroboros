@@ -164,8 +164,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # description also explains that a new wait after timeout needs a new key.
     # Rolled for the decision-quality review fixes: escalate's description names a helper's
     # proposal as a fork source and makes a set-aside position one of the options; nothing else changed.
+    # Rolled for Project Agent Autonomy: escalate's description clarifies not to escalate for choices
+    # already authorized by configuration or Auto (configured reviewers, unlisted critics, swarms).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "c624c58e06228b4f0079bcbaafac846c6eb2a59ade38300a2d7fd528895a39fb"
+        "8dd1a86f6e489a9af4c0df4055ad09ddd327d5681bf6c7d8ef9fa6e8a67f900e"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

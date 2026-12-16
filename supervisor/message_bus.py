@@ -200,6 +200,17 @@ class LocalChatBridge:
         if self._broadcast_fn:
             self._broadcast_fn(payload)
 
+    def broadcast_room_frame(self, payload: dict) -> None:
+        if not self._broadcast_fn:
+            return
+        # WebSocket fanout classifies frames off-loop inside _classify_room_frame (and skips
+        # all registry I/O when no clients are connected); other sinks keep the producer stamp.
+        if not getattr(self._broadcast_fn, "_ws_classifies_room_frames", False):
+            stamp_project_thread(DATA_DIR, payload)
+        self.broadcast(payload)
+
+    _broadcast_room_frame = broadcast_room_frame
+
     def set_wake_event(self, event: Any) -> None:
         """Attach a shared wake event so intake wakes on control-lane events too."""
         self._wake_event = event
@@ -491,8 +502,7 @@ class LocalChatBridge:
                 payload.update(meta)
             # Last writer on the FINAL chat_id: meta cannot spoof/erase the stamp.
             payload.pop("project_thread", None)
-            stamp_project_thread(DATA_DIR, payload)
-            self._broadcast_fn(payload)
+            self._broadcast_room_frame(payload)
         if not is_a2a_chat_id(chat_id):
             event = {
                 "chat_id": int(chat_id or 0),
@@ -635,7 +645,6 @@ class LocalChatBridge:
             "action": action,
             "chat_id": int(chat_id or 0),
         }
-        stamp_project_thread(DATA_DIR, payload)
         if activity_id:
             payload["activity_id"] = str(activity_id)
         if client_message_id:
@@ -645,8 +654,7 @@ class LocalChatBridge:
         if kind:
             payload["kind"] = str(kind)
 
-        if self._broadcast_fn:
-            self._broadcast_fn(payload)
+        self._broadcast_room_frame(payload)
         publish_event(CHAT_TYPING, {
             "chat_id": int(chat_id or 0),
             "action": str(action or ""),
@@ -708,9 +716,7 @@ class LocalChatBridge:
         if stored:
             from ouroboros.chat_references import projection_fields
             msg.update(projection_fields(stored))
-        stamp_project_thread(DATA_DIR, msg)
-        if self._broadcast_fn:
-            self._broadcast_fn(msg)
+        self._broadcast_room_frame(msg)
         publish_event(CHAT_PHOTO, {
             "chat_id": int(chat_id or 0),
             "transport": self.chat_transport(chat_id),
@@ -771,9 +777,7 @@ class LocalChatBridge:
         if stored:
             from ouroboros.chat_references import projection_fields
             msg.update(projection_fields(stored))
-        stamp_project_thread(DATA_DIR, msg)
-        if self._broadcast_fn:
-            self._broadcast_fn(msg)
+        self._broadcast_room_frame(msg)
         publish_event(CHAT_VIDEO, {
             "chat_id": int(chat_id or 0),
             "transport": self.chat_transport(chat_id),
@@ -853,9 +857,7 @@ class LocalChatBridge:
         if stored:
             from ouroboros.chat_references import projection_fields
             msg.update(projection_fields(stored))
-        stamp_project_thread(DATA_DIR, msg)
-        if self._broadcast_fn:
-            self._broadcast_fn(msg)
+        self._broadcast_room_frame(msg)
         publish_event(CHAT_DOCUMENT, {
             "chat_id": int(chat_id or 0),
             "transport": self.chat_transport(chat_id),
@@ -909,9 +911,7 @@ class LocalChatBridge:
         if stored:
             from ouroboros.chat_references import projection_fields
             msg.update(projection_fields(stored))
-        stamp_project_thread(DATA_DIR, msg)
-        if self._broadcast_fn:
-            self._broadcast_fn(msg)
+        self._broadcast_room_frame(msg)
         publish_event(CHAT_LINKS, {
             "chat_id": int(chat_id or 0),
             "transport": self.chat_transport(chat_id),
@@ -920,6 +920,14 @@ class LocalChatBridge:
             "ts": ts,
         })
         return True, "ok"
+
+    def _broadcast_quiz_frame(self, msg: dict) -> None:
+        if not self._broadcast_fn:
+            return
+        if getattr(self._broadcast_fn, "_ws_classifies_room_frames", False):
+            self._broadcast_fn({k: v for k, v in msg.items() if k != "project_thread"})
+        else:
+            self._broadcast_fn(msg)
 
     def send_quiz(
         self,
@@ -1005,14 +1013,16 @@ class LocalChatBridge:
             msg["materials"] = materials
         if host_facts:
             msg["host_facts"] = str(host_facts)  # the envelope literal keeps constant keys (contract scan)
-        stamp_project_thread(DATA_DIR, msg)
+        from ouroboros.contracts.chat_id_policy import is_project_chat_id
         project = None
-        if msg.get("project_thread"):
+        if is_project_chat_id(int(chat_id or 0)):
             try:
                 from ouroboros.projects_registry import list_reserved_projects
 
-                project = next((row for row in list_reserved_projects(DATA_DIR)
+                project = next((row for row in list_reserved_projects(DATA_DIR, strict=True)
                                 if row.get("chat_id") == int(chat_id)), None)
+                if project is not None:
+                    msg["project_thread"] = True
             except Exception:
                 log.debug("Quiz project lookup failed", exc_info=True)
         try:
@@ -1044,8 +1054,7 @@ class LocalChatBridge:
             if delivery := question_delivery_projection(quiz_states(DATA_DIR, str(task_id)).get(qid)):
                 lifecycle["question_delivery"] = delivery
                 msg["question_delivery"] = delivery
-        if self._broadcast_fn:
-            self._broadcast_fn(msg)
+        self._broadcast_quiz_frame(msg)
         quiz_transport = self.chat_transport(chat_id)
         publish_event(CHAT_QUIZ, {
             "chat_id": int(chat_id or 0),
@@ -1165,8 +1174,7 @@ class LocalChatBridge:
         if self._broadcast_fn and not is_a2a_chat_id(event.get("chat_id")):
             # Task-scoped events arrive addressed (supervisor/log_addressing.py); an unaddressable one keeps the chat-0 default (Main admits it).
             frame = {"type": "log", "data": event, "chat_id": int(event.get("chat_id") or 0)}
-            stamp_project_thread(DATA_DIR, frame)
-            self._broadcast_fn(frame)
+            self._broadcast_room_frame(frame)
 
     def ui_send(
         self,

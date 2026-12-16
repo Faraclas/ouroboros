@@ -262,9 +262,15 @@ def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str
 
     for row in rows if rows is not None else _result_rows(ctx):
         recorded = row.get("subject") or {}
-        if (str(recorded.get("tree_sha") or "") != subject.tree_sha or row.get("state") != state
-                or str(recorded.get("diff_sha") or "") == subject.diff_sha
-                or str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED"):
+        if str(recorded.get("tree_sha") or "") != subject.tree_sha or str(recorded.get("diff_sha") or "") == subject.diff_sha:
+            continue
+        if state == "settled":
+            if not _row_counted_settled(row):
+                continue
+        elif state == "pending":
+            if row.get("state") != "pending" or _row_counted_settled(row) or str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED":
+                continue
+        elif row.get("state") != state or str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED":
             continue
         text = _retained_subject_text(ctx, str(recorded.get("diff_sha") or ""))
         if text.startswith(_SUBJECT_HEAD):
@@ -457,25 +463,47 @@ def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
         return []
 
 
+def _row_counted_settled(row: Dict[str, Any]) -> bool:
+    agg = str((row.get("verdict") or {}).get("aggregate") or "")
+    if row.get("state") == "settled":
+        return agg != "NOT_DISPATCHED"
+    return (
+        row.get("state") == "pending"
+        and int((row.get("panel") or {}).get("seats") or 0) > 0
+        and agg in {"PASS", "FAIL", "QUORUM_FAILED"}
+    )
+
+
 def settled_result_record(ctx: Any, subject_sha: str, rows: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """This task's settled result review of exactly this subject (by the mind or the host), else ``None``."""
+    """This task's settled result review of exactly this subject (counted authority first, else advice), else ``None``."""
     from ouroboros import review_ledger as ledger
 
-    for row in rows if rows is not None else _result_rows(ctx):
-        if (str((row.get("subject") or {}).get("diff_sha") or "") == subject_sha and row.get("state") == "settled"
-                and str((row.get("verdict") or {}).get("aggregate") or "") != "NOT_DISPATCHED"):
-            try:
-                return ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
-            except ValueError:
-                return None
+    candidates = [
+        row for row in (rows if rows is not None else _result_rows(ctx))
+        if str((row.get("subject") or {}).get("diff_sha") or "") == subject_sha and _row_counted_settled(row)
+    ]
+    ordered = sorted(candidates, key=lambda r: int((r.get("panel") or {}).get("seats") or 0) > 0, reverse=True)
+    for row in ordered:
+        try:
+            record = ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
+            if record is not None and str((record.get("verdict") or {}).get("reason") or "") != "advice_failed":
+                if record.get("state") == "pending" and any(
+                    ledger.seat_open(seat) for seat in (record.get("rows") or []) if not seat.get("additional")
+                ):
+                    continue
+                return record
+        except ValueError:
+            return None
     return None
 
 
-def running_result_review(rows: List[Dict[str, Any]], subject_sha: str) -> str:
+def running_result_review(rows: List[Dict[str, Any]], subject_sha: str, *, counted_only: bool = False) -> str:
     """The record id of this task's result review of exactly this subject that is still running, else ``""``."""
     for row in rows:
         if (str((row.get("subject") or {}).get("diff_sha") or "") == subject_sha
-                and row.get("state") == "pending" and row.get("record_id")):
+                and row.get("state") == "pending" and row.get("record_id")
+                and (not counted_only or (int((row.get("panel") or {}).get("seats") or 0) > 0
+                                          and not _row_counted_settled(row)))):
             return str(row["record_id"])
     return ""
 
@@ -518,11 +546,25 @@ def _bind_review_run(llm_trace: Dict[str, Any], record: Dict[str, Any], subject_
     asked, so the review of this exact answer stands for the current request too."""
     runs = llm_trace.setdefault("review_runs", [])
     record_id = str(record.get("record_id") or "")
+    seats = int((record.get("panel") or {}).get("seats") or 0)
+    if seats > 0:
+        for run in runs:
+            if (isinstance(run, dict) and run.get("surface") == RESULT_KIND
+                    and run.get("binding_hash") == subject_sha and run.get("panel_id") != record_id
+                    and not run.get("superseded_by_revision") and int(run.get("seats") or 0) == 0
+                    and str(run.get("reason") or "") in {"advice_only", "advice_partial", "advice_failed"}):
+                run["superseded_by_revision"] = record_id
     bound = next((run for run in runs if isinstance(run, dict) and run.get("panel_id") == record_id), None)
     if bound is not None:
         if earlier_request:
             bound.update(binding_hash=subject_sha, earlier_request=True)
-        if bound.get("binding_hash") == subject_sha:
+        if bound.get("binding_hash") == subject_sha and (
+            seats > 0 or not any(
+                isinstance(r, dict) and r.get("surface") == RESULT_KIND and r.get("binding_hash") == subject_sha
+                and not r.get("superseded_by_revision") and int(r.get("seats") or 0) > 0
+                for r in runs
+            )
+        ):
             bound.pop("superseded_by_revision", None)  # the exact subject it reviewed is current again
         return bound
     verdict = dict(record.get("verdict") or {})
@@ -531,7 +573,8 @@ def _bind_review_run(llm_trace: Dict[str, Any], record: Dict[str, Any], subject_
     bound = {"surface": RESULT_KIND, "authority": "host_root", "panel_id": record_id, "record_id": record_id,
              "binding_hash": subject_sha, "aggregate_signal": signal, "aggregate": aggregate,
              "degraded": signal == "DEGRADED", "reason": str(verdict.get("reason") or ""),
-             "critical_count": len(verdict.get("critical_findings") or []), "enforcement": enforcement,
+             "seats": seats, "critical_count": len(verdict.get("critical_findings") or []),
+             "enforcement": enforcement,
              "dispatch_refusal": str((record.get("dispatch_refusal") or {}).get("kind") or ""),
              **({"earlier_request": True} if earlier_request else {})}
     runs.append(bound)
@@ -548,10 +591,30 @@ def _blocking_enforcement() -> bool:
     return review_enforcement_blocks(get_review_enforcement()) and not runtime_mode_at_least(get_runtime_mode(), "cyber_pro")
 
 
+def _pending_record_advice_only(ctx: Any, record_id: str) -> bool:
+    from ouroboros import review_ledger as ledger
+
+    if not record_id:
+        return False
+    try:
+        rec = ledger.load_record(ledger.ledger_root(ctx), record_id) or {}
+    except ValueError:
+        return False
+    rows = rec.get("rows") or []
+    return bool(rows) and not any(not r.get("additional") for r in rows)
+
+
 def pending_review_choice_offered(ctx: Any) -> bool:
-    """While a result review of this answer is still running, a nonblocking install lets the mind
-    choose ``pending_review=finish``: deliver now, the reviewers settle later."""
-    return bool(getattr(ctx, "_result_review_pending", "")) and not _blocking_enforcement()
+    """While a result review of this answer is still running, a nonblocking install
+    (or, under Blocking, an Auto root's advice-only wave with no Required floor) lets the mind
+    choose ``pending_review=finish``."""
+    if not getattr(ctx, "_result_review_pending", ""):
+        return False
+    return not _blocking_enforcement() or (
+        _is_root(ctx)
+        and bool(getattr(ctx, "_result_review_pending_advice_only", False))
+        and not required_root_wave(ctx)
+    )
 
 
 def _findings_text(record: Dict[str, Any], *, blocking: bool) -> str:
@@ -624,6 +687,9 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
             log.warning("Required result review of Presence %s not dispatched: %s", getattr(ctx, "task_id", ""), exc)
             return False
         record = settled_result_record(ctx, subject.diff_sha)
+        if record is not None and owed and int((record.get("panel") or {}).get("seats") or 0) <= 0:
+            record = settled_result_record(ctx, subject.diff_sha,
+                                           [r for r in _result_rows(ctx) if int((r.get("panel") or {}).get("seats") or 0) > 0])
     if record is not None:
         earlier = str((record.get("subject") or {}).get("diff_sha") or "") != subject.diff_sha
         _bind_review_run(llm_trace, record, subject.diff_sha, "blocking" if _blocking_enforcement() else "advisory",
@@ -642,7 +708,8 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     the mind before delivery: a PASS delivers; otherwise its findings are shown once (``hold(text)``), then
     Advisory and Cyber Pro deliver on the mind's next decision while Blocking holds until a review passes
     the result or the task stops. A review of this result the mind started that is still running is
-    collected the same way: the delivery waits for it unless a nonblocking install's mind chose
+    collected the same way: delivery waits unless a nonblocking install — or, under
+    Blocking, an Auto root's advice-only wave with no Required floor — chose
     ``pending_review=finish``. When the only review of this exact answer judged an earlier request (its owner's
     words changed since), the host shows the new words once and asks whether they change what was asked; a
     delivery after that keeps that review for this result (owner, 18.10). A child is never forced; Presence
@@ -667,7 +734,12 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     except ReviewChangeArgumentError:
         return False
     _supersede_other_result_runs(llm_trace, subject.diff_sha)
-    record = settled_result_record(ctx, subject.diff_sha, rows)
+    active_rows = [r for r in rows if int((r.get("panel") or {}).get("seats") or 0) > 0] if required else rows
+    record = settled_result_record(ctx, subject.diff_sha, active_rows)
+    running_counted = running_result_review(rows, subject.diff_sha, counted_only=True)
+    if record is not None and int((record.get("panel") or {}).get("seats") or 0) == 0 and running_counted:
+        # An in-flight counted wave governs over a settled advice-only opinion for the same result.
+        record = None
     refused = getattr(ctx, "_result_review_refused", None) or {}
     if record is None and subject.diff_sha in refused:
         if not (required and _blocking_enforcement()):
@@ -677,19 +749,20 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
         # A raised ceiling lets the owed review run now (below).
     # The only review of this exact answer may have judged an earlier request (the owner's words changed since):
     # one still running is collected at $0 under its own subject, a settled one is asked about once (owner, 18.10).
-    running = running_result_review(rows, subject.diff_sha) if record is None else ""
+    running = (running_counted or ("" if required else running_result_review(rows, subject.diff_sha))) if record is None else ""
     collect, earlier = subject, None
     if record is None and not running:
-        pending = earlier_request_subject(ctx, subject, rows, state="pending")
+        pending = earlier_request_subject(ctx, subject, active_rows, state="pending")
         if pending is not None:
             running, collect = str(pending[0].get("record_id") or ""), pending[1]
-        elif (settled := earlier_request_subject(ctx, subject, rows, state="settled")) is not None:
-            earlier = settled_result_record(ctx, settled[1].diff_sha, rows)
+        elif (settled := earlier_request_subject(ctx, subject, active_rows, state="settled")) is not None:
+            earlier = settled_result_record(ctx, settled[1].diff_sha, active_rows)
     if getattr(ctx, "_presence_completion", None):
         return _presence_result_review(ctx, content, llm_trace, subject, record or earlier,
                                        owed=required and not running and earlier is None)
     if running:
         ctx._result_review_pending = running
+        ctx._result_review_pending_advice_only = _pending_record_advice_only(ctx, running)
         if (pending_review_choice_offered(ctx)
                 and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
             return False  # the mind chose to finish; the reviewers settle later and leave a mark
@@ -710,13 +783,18 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
                         raise
                     # The round settled (or left custody) after the lookup: its record is read again below,
                     # and a Required result that no settled review covers gets the host's own review.
-                    covered = settled_result_record(ctx, collect.diff_sha) is not None
+                    covered_rec = settled_result_record(ctx, collect.diff_sha)
+                    if covered_rec is not None and required and int((covered_rec.get("panel") or {}).get("seats") or 0) <= 0:
+                        covered_rec = settled_result_record(
+                            ctx, collect.diff_sha, [r for r in _result_rows(ctx) if int((r.get("panel") or {}).get("seats") or 0) > 0])
+                    covered = covered_rec is not None
                     outcome = dispatch() if required and not covered else {"state": "settled"}
         except ReviewChangeArgumentError as exc:
             log.warning("Required result review of %s not dispatched: %s", getattr(ctx, "task_id", ""), exc)
             return False
         if outcome.get("state") == "pending":
             ctx._result_review_pending = str(outcome.get("record_id") or "pending")
+            ctx._result_review_pending_advice_only = _pending_record_advice_only(ctx, str(outcome.get("record_id") or ""))
             if (pending_review_choice_offered(ctx)
                     and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
                 return False  # the mind chose to finish; the reviewers settle later and leave a mark
@@ -726,7 +804,11 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
                     if pending_review_choice_offered(ctx) else ""))
             return True
         ctx._result_review_pending = ""
+        ctx._result_review_pending_advice_only = False
         record = settled_result_record(ctx, collect.diff_sha)
+        if record is not None and required and int((record.get("panel") or {}).get("seats") or 0) <= 0:
+            record = settled_result_record(ctx, collect.diff_sha,
+                                           [r for r in _result_rows(ctx) if int((r.get("panel") or {}).get("seats") or 0) > 0])
         if record is None and outcome.get("record_id"):
             # A $0 refusal (the result reviews' paid-cycle allowance is spent) is bound as it is: no review
             # of this result can run, so it is shown once and never holds the delivery again.

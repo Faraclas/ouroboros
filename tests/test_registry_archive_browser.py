@@ -102,6 +102,7 @@ def test_archive_offer_room_selection_and_return(subscription_ui, tmp_path):
             expect(modal).to_have_count(0)
             expect(button).to_be_focused()
             expect(page.locator('#chat-messages')).not_to_contain_text('The pears are ripe.')
+            page.screenshot(path=str(out / f'returned-{width}-{theme}.png'), animations='disabled')
             page.close()
     assert not registry._registry_path(root).exists()
 
@@ -237,3 +238,119 @@ def test_archive_discloses_room_selection_limits(subscription_ui, tmp_path, monk
             _assert_no_horizontal_overflow(page, modal)
             page.screenshot(path=str(out / f'bindings-with-room-{width}-{theme}.png'), animations='disabled')
             page.close()
+
+
+def test_archive_preserves_authored_words_and_room_names_on_non_english_install(subscription_ui, tmp_path):
+    from playwright.sync_api import expect
+
+    root = tmp_path / 'i18n-archive'
+    room = registry.create_project(root, 'settings-room', name='Settings')
+    registry.bind_task_to_project(root, 'settings-task', room['id'], origin={'absent': 'system'})
+    ds.append(root, 'chat', {
+        'direction': 'out', 'role': 'system', 'ts': '2026-06-12T09:29:00Z', 'chat_id': 1,
+        'type': 'project_started', 'project_id': room['id'], 'project_name': 'Settings', 'text': 'Settings',
+    })
+    for chat_id, text, extra in [
+        (1, 'Settings', {}),
+        (1, 'Unmatched authored archive prose.', {}),
+        (room['chat_id'], 'Download', {'project_id': room['id'], 'task_id': 'settings-task'}),
+        (room['chat_id'], 'Unmatched historical room prose.', {'project_id': room['id']}),
+    ]:
+        ds.append(root, 'chat', dict(chat_id=chat_id, text=text, ts='2026-06-12T09:30:00Z',
+                                     source='web', direction='in', client_message_id=f'msg-{chat_id}-{text[:8]}', **extra))
+    registry._registry_path(root).unlink()
+    registry._registry_witness_path(root).unlink()
+    registry.reconcile_projects(root)
+
+    translated = {
+        'language': 'ru',
+        'english': False,
+        'revision': 1,
+        'entries': {
+            'Settings': {'text': 'Настройки', 'provenance': 'imported'},
+            'Download': {'text': 'Скачать', 'provenance': 'imported'},
+            'Open read-only archive': {'text': 'Открыть архив', 'provenance': 'imported'},
+            'code:history.archive.open': {'text': 'Открыть архив', 'provenance': 'imported'},
+            'code:history.archive.title': {'text': 'Неполный архив чата', 'provenance': 'imported'},
+            'code:history.archive.description': {'text': 'Только чтение.', 'provenance': 'imported'},
+            'code:history.archive.close': {'text': 'Закрыть архив', 'provenance': 'imported'},
+            'code:history.archive.words': {'text': 'Сохранённые сообщения', 'provenance': 'imported'},
+            'code:history.archive.room': {'text': 'Сохранённая комната', 'provenance': 'imported'},
+            'code:history.archive.historical': {'text': 'Исторические комнаты', 'provenance': 'imported'},
+            'code:history.archive.main': {'text': 'Главная', 'provenance': 'imported'},
+            'code:history.archive.owner': {'text': 'Вы', 'provenance': 'imported'},
+            'code:history.archive.loading': {'text': 'Чтение сообщений…', 'provenance': 'imported'},
+        },
+    }
+
+    ui = subscription_ui
+    out = diagnostic_directory(tmp_path, 'registry-archive-i18n')
+    with TestClient(_make_server(root)) as client:
+        def serve(route):
+            url = urlsplit(route.request.url)
+            assert route.request.method == 'GET'
+            res = client.get(url.path + ('?' + url.query if url.query else ''))
+            route.fulfill(status=res.status_code, body=res.content, content_type='application/json')
+
+        misses = []
+        page = ui['new_page'](viewport={'width': 1440, 'height': 900}, color_scheme='dark')
+        page.add_init_script("localStorage.setItem('ouroboros.theme','dark')")
+        page.route('**/api/ui/i18n', lambda route: route.fulfill(json=translated))
+        page.route('**/api/ui/i18n/missing', lambda route: (
+            misses.extend(item.get('key', '') for item in (route.request.post_data_json or {}).get('items', [])),
+            route.fulfill(json={'ok': True}),
+        ))
+        page.route('**/api/chat/history*', serve)
+        page.route('**/api/chat/archive*', serve)
+        page.goto(ui['url'], wait_until='domcontentloaded')
+        page.wait_for_function("() => document.documentElement.lang === 'ru'")
+
+        button = page.get_by_role('button', name='Открыть архив')
+        button.click()
+        modal = page.get_by_role('dialog', name='Неполный архив чата')
+        expect(modal).to_be_visible()
+        expect(modal.locator('.document-reader-close')).to_have_text('Закрыть архив')
+        expect(modal.locator('.room-archive-picker > span')).to_have_text('Сохранённая комната')
+
+        # Authored Main messages remain untouched even when matching dictionary keys or prose.
+        expect(modal.locator('.document-reader-markdown')).to_contain_text('Settings')
+        expect(modal.locator('.document-reader-markdown')).to_contain_text('Unmatched authored archive prose.')
+        expect(modal.locator('.document-reader-markdown')).not_to_contain_text('Настройки')
+        # Historical room option stays untranslated and carries data-i18n-authored; Main chrome option translates.
+        hist_opt = modal.locator(f'select.ui-control option[value="{room["chat_id"]}"]')
+        expect(hist_opt).to_have_text('Settings')
+        expect(hist_opt).to_have_attribute('data-i18n-authored', '')
+        expect(modal.locator('select.ui-control option[value="main"]')).to_have_text('Главная')
+        page.screenshot(path=str(out / 'non-english-main.png'), animations='disabled')
+
+        select = modal.get_by_role('combobox', name='Сохранённая комната')
+        select.select_option(str(room['chat_id']))
+        expect(modal.locator('.document-reader-markdown')).to_contain_text('Download')
+        expect(modal.locator('.document-reader-markdown')).to_contain_text('Unmatched historical room prose.')
+        expect(modal.locator('.document-reader-markdown')).not_to_contain_text('Скачать')
+        _assert_no_horizontal_overflow(page, modal)
+        page.screenshot(path=str(out / 'non-english-room.png'), animations='disabled')
+
+        # Switching language live updates the archive button label via ouro:language-changed.
+        modal.locator('.document-reader-close').click()
+        expect(modal).to_be_hidden()
+        page.unroute('**/api/ui/i18n')
+        page.route('**/api/ui/i18n', lambda route: route.fulfill(json={
+            'language': 'ru', 'english': False, 'revision': 2,
+            'entries': {**translated['entries'], 'code:history.archive.open': {'text': 'Архив (обновлён)', 'provenance': 'imported'}},
+        }))
+        page.evaluate("""() => {
+            const entry = performance.getEntriesByType('resource').find(r => r.name.includes('i18n.js'));
+            return import(entry.name).then(m => m.refreshDictionary());
+        }""")
+        expect(page.get_by_role('button', name='Архив (обновлён)')).to_be_visible()
+
+        # Wait past MISS_FLUSH_MS (1500ms) so any leaked DOM misses flush through /api/ui/i18n/missing.
+        page.wait_for_timeout(1800)
+        joined_misses = '\n'.join(misses)
+        assert 'Unmatched authored archive prose.' not in joined_misses, misses
+        assert 'Unmatched historical room prose.' not in joined_misses, misses
+        assert '2026-06-12T09:30:00Z' not in joined_misses, misses
+        assert 'Settings' not in misses, misses
+        assert 'Download' not in misses, misses
+        page.close()

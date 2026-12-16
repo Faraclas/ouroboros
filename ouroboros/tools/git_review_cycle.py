@@ -36,12 +36,12 @@ def _review_custody_pending(ctx: ToolContext, *, counted_only: bool = False) -> 
     scope_raw = getattr(ctx, "_last_scope_raw_result", {}) or {}
     scope_rows = list(scope_raw.get("raw_results") or [scope_raw]) if isinstance(scope_raw, dict) else []
     if counted_only:
-        from ouroboros.review_ledger import build_rows, counted_pending
+        from ouroboros.review_ledger import build_rows, wave_pending
 
         structured = getattr(ctx, "_last_review_structured", {}) or {}
         rows = build_rows({"triad_raw": triad, "structured": structured})
-        return counted_pending(rows if structured.get("rows") else [*rows, *scope_rows],
-                               pending=bool(getattr(ctx, "_review_custody_lost", False)))
+        return wave_pending(rows if structured.get("rows") else [*rows, *scope_rows],
+                            pending=bool(getattr(ctx, "_review_custody_lost", False)))
     if bool(getattr(ctx, "_review_custody_lost", False)):
         return True
     return any(row.get("late_result_pending") or row.get("operation_state") in {"in_flight", "custody_lost"}

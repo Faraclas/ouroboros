@@ -56,8 +56,11 @@ def send_card(bridge: Any, record: Dict[str, Any], chat_id: int, *, task_id: str
             record_publication(bus.DATA_DIR, identity["card_id"], int(chat_id), address=str(frame.get("row_address") or ""))
         except (OSError, TimeoutError, ValueError):
             pass
-    stamp_project_thread(bus.DATA_DIR, frame)
-    bridge.broadcast(frame)
+    if hasattr(bridge, "broadcast_room_frame"):
+        bridge.broadcast_room_frame(frame)
+    else:
+        stamp_project_thread(bus.DATA_DIR, frame)
+        bridge.broadcast(frame)
     transport = bridge.chat_transport(chat_id)
     publish_event(CHAT_CARD, {**identity, "chat_id": int(chat_id), "transport": transport,
                               "fallback_text": fallback, "interactive": bool(interactive),

@@ -215,3 +215,50 @@ def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str
         shutil.rmtree(tmp, ignore_errors=True)
         return "", "clone_failed", f"rename into place failed: {exc}"
     return str(dest), "", ""
+
+
+def build_pending_create_source(
+    *, attach_path: str = "", git_url: str = "", with_workspace: bool = False,
+    resolved_path: str = "", working_dir: str = "", init_git: bool = False,
+    init_git_record: Optional[dict] = None,
+) -> Optional[dict]:
+    """Structured source intent recorded on rev-1 creation until provenance finishes."""
+    if with_workspace:
+        return {"kind": "with_workspace"}
+    if git_url:
+        return {"kind": "git_url", "git_url": git_url, "working_dir": str(working_dir or "").strip()}
+    if attach_path and resolved_path:
+        out: dict = {"kind": "attach_path", "path": resolved_path, "init_git": bool(init_git)}
+        if isinstance(init_git_record, dict) and init_git_record:
+            out["init_git_record"] = dict(init_git_record)
+        return out
+    return None
+
+
+def matches_pending_create_source(
+    existing: Optional[dict], *, attach_path: str = "", git_url: str = "",
+    with_workspace: bool = False, init_git: bool = False,
+    system_repo_dir: Any = None, drive_root: Any = None,
+) -> bool:
+    """Whether a sourced POST /api/projects retries an unfinished create of the same room."""
+    saved = (existing or {}).get("pending_source")
+    if not existing or not isinstance(saved, dict):
+        return False
+    kind = saved.get("kind")
+    cur_dir = str(existing.get("working_dir") or "").strip()
+    if with_workspace:
+        if kind != "with_workspace" or existing.get("working_dir_configured") is True:
+            return False
+        if not cur_dir:
+            return True
+        return any(
+            isinstance(item, dict) and item.get("source") == "genesis_producer" and item.get("path") == cur_dir
+            for item in (existing.get("footprint") or [])
+        )
+    if git_url:
+        saved_dir = str(saved.get("working_dir") or "").strip()
+        return kind == "git_url" and saved.get("git_url") == git_url and bool(saved_dir) and cur_dir == saved_dir
+    if attach_path and kind == "attach_path" and bool(saved.get("init_git")) == bool(init_git):
+        resolved, error = validate_attach_path(attach_path, system_repo_dir=system_repo_dir, drive_root=drive_root)
+        return not error and str(resolved) == saved.get("path") and cur_dir in ("", str(resolved))
+    return False

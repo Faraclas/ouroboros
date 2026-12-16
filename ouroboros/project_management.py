@@ -94,6 +94,7 @@ def update_project_location(drive_root: Any, project_id: str, *, working_dir: st
             row["resources"] = resources_for_project(row)
             if observation:
                 append_observation(row, observation)
+            row.pop("pending_source", None)
             row.update(working_dir=target, working_dir_configured=True,
                        routing_generation=row["routing_generation"] + 1)
             _view(row, projects=data["projects"])
@@ -277,6 +278,7 @@ def _view(row: dict, *, include_notes: bool = True, projects: list[dict] | None 
     from ouroboros.project_cleanup_context import MANAGED_PROJECT_IDS
     view['cleanup_allowed'] = row['id'] not in MANAGED_PROJECT_IDS
     view.pop('cleanup_lease', None)
+    view.pop('pending_source', None)
     if not include_notes:
         view.pop('cleanup_request', None)
         view.pop('cleanup_history', None)

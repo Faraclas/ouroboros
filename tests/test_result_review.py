@@ -401,6 +401,176 @@ def test_a_mind_reviewed_result_is_bound_at_delivery_in_auto_without_a_second_wa
     assert review["status"] == "pass" and review["source"] == "result_review"
     assert _objective_axis(review) == {"status": "pass", "source": "result_review", "review_status": "pass"}
 
+    # A later advice-only opinion on the exact same answer must not displace the counted PASS/FAIL.
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_dispatch import unlisted_critic_slot_id
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "10")
+    critic_id = unlisted_critic_slot_id("openai-compatible::gpt-6.2-sol")
+    orig_golden_rows = shared._golden_rows()
+    monkeypatch.setitem(shared.GOLDEN_USAGE, critic_id, shared.GOLDEN_USAGE["s1"])
+    monkeypatch.setattr(shared, "_golden_rows", lambda: (lambda d: {**orig_golden_rows(d), critic_id: orig_golden_rows(d)["s1"]}))
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://example.invalid/v1")
+    advice = run_review_change(ctx, subject="result", answer=answer, reviewers=["openai-compatible::gpt-6.2-sol"])
+    assert advice["aggregate"] == "NOT_PERFORMED"
+    assert ledger.load_record(ctx.drive_root, advice["record_id"])["verdict"]["reason"] == "advice_only"
+    trace2 = {"tool_calls": []}
+    assert result_review_at_delivery(ctx, answer, trace2, lambda text: None) is False
+    assert _review_axis(trace2)["status"] == "pass"
+    fail_answer = "Failed answer."
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends, {"t1": CRITICAL}))
+    assert run_review_change(ctx, subject="result", answer=fail_answer)["aggregate"] == "FAIL"
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
+    advice2 = run_review_change(ctx, subject="result", answer=fail_answer, reviewers=["openai-compatible::gpt-6.2-sol"])
+    assert advice2["aggregate"] == "NOT_PERFORMED"
+    trace3, holds = {"tool_calls": []}, []
+    assert result_review_at_delivery(ctx, fail_answer, trace3, holds.append) is True
+    assert _review_axis(trace3)["status"] == "fail" and holds
+
+    # Settled advice-only opinion must not suppress an in-flight pending counted wave on the same result hash.
+    from ouroboros.tools import review_change as rc_mod, review_result as rr_mod
+    interleave_answer = "Answer with advice first then pending counted."
+    advice_only = run_review_change(ctx, subject="result", answer=interleave_answer, reviewers=["openai-compatible::gpt-6.2-sol"])
+    assert advice_only["aggregate"] == "NOT_PERFORMED"
+    diff_sha = rr_mod.result_subject(ctx, SimpleNamespace(answer=""), governance_root=ctx.repo_dir, answer=interleave_answer).diff_sha
+    pend_counted = ledger.build_wave_record({
+        "task_id": ctx.task_id,
+        "subject": {"root_kind": "external", "root": str(ctx.repo_dir), "kind": "result", "diff_sha": diff_sha, "tree_sha": "e" * 64},
+        "structured": {"results": []}, "slot_executions": {},
+        "triad_raw": [{"slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "pending",
+                       "operation_state": "in_flight", "operation_id": "op-counted-inflight", "parts": ["result"], "additional": False}],
+    }, surface="result", record_id="rl-counted-inflight", drive_root=ctx.drive_root)
+    ledger.write_record(ctx.drive_root, pend_counted)
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "blocking")
+    collects, dispatches, holds_i = [], [], []
+    monkeypatch.setattr(rr_mod, "_collect_running", lambda _c, _content, rid, _col: collects.append(rid) or {"state": "pending", "record_id": rid})
+    monkeypatch.setattr(rc_mod, "run_review_change", lambda *a, **k: dispatches.append(a) or {"state": "settled"})
+    assert result_review_at_delivery(ctx, interleave_answer, {"tool_calls": []}, holds_i.append) is True
+    assert collects == ["rl-counted-inflight"] and dispatches == [] and "pending_review=finish" not in holds_i[0]
+
+
+def test_result_review_counted_precedence_and_mixed_wave_and_required_floor(tmp_path, monkeypatch):
+    from ouroboros import review_ledger as ledger
+    from ouroboros.outcomes import _objective_axis, _review_axis
+    from ouroboros.review_dispatch import unlisted_critic_slot_id
+    from ouroboros.tools import review_result as rr_mod
+    from ouroboros.tools.review_change import run_review_change
+    from ouroboros.tools.review_result import result_review_at_delivery
+
+    ctx = _floor_ctx(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "10")
+    monkeypatch.setenv("OUROBOROS_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://example.invalid/v1")
+    critic_id = unlisted_critic_slot_id("openai-compatible::gpt-6.2-sol")
+    orig_golden_rows = shared._golden_rows()
+    monkeypatch.setitem(shared.GOLDEN_USAGE, critic_id, shared.GOLDEN_USAGE["s1"])
+    monkeypatch.setattr(shared, "_golden_rows", lambda: (lambda d: {**orig_golden_rows(d), critic_id: orig_golden_rows(d)["s1"]}))
+    sends: list[dict] = []
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
+
+    # 1) Advice-only bound on delivery first, then counted PASS on the exact same answer -> supersedes advice run -> PASS.
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "auto")
+    same_ans = "Answer delivered with advice first, then counted PASS."
+    adv_first = run_review_change(ctx, subject="result", answer=same_ans, reviewers=["openai-compatible::gpt-6.2-sol"])
+    assert adv_first["aggregate"] == "NOT_PERFORMED"
+    same_trace, same_holds = {"tool_calls": []}, []
+    assert result_review_at_delivery(ctx, same_ans, same_trace, same_holds.append) is True
+    assert _review_axis(same_trace)["status"] == "degraded"
+    assert run_review_change(ctx, subject="result", answer=same_ans)["aggregate"] == "PASS"
+    assert result_review_at_delivery(ctx, same_ans, same_trace, same_holds.append) is False
+    assert _review_axis(same_trace)["status"] == "pass"
+    assert _objective_axis(_review_axis(same_trace)) == {"status": "pass", "source": "result_review", "review_status": "pass"}
+
+    # 2) Detached mixed wave: counted seat settles PASS while adviser remains pending -> Blocking delivery consumes PASS.
+    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "blocking")
+    mixed_ans = "Answer with settled counted PASS and live adviser."
+    mixed_sha = rr_mod.result_subject(ctx, SimpleNamespace(answer=""), governance_root=ctx.repo_dir, answer=mixed_ans).diff_sha
+    mixed_rec = ledger.build_wave_record({
+        "task_id": ctx.task_id,
+        "subject": {"root_kind": "external", "root": str(ctx.repo_dir), "kind": "result", "diff_sha": mixed_sha, "tree_sha": "f" * 64},
+        "structured": {"results": []}, "slot_executions": {},
+        "triad_raw": [
+            {"slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "pending",
+             "operation_state": "in_flight", "operation_id": "op-counted-mixed", "parts": ["result"], "additional": False},
+            {"slot_id": critic_id, "model": "openai-compatible/gpt-6.2-sol", "status": "pending",
+             "operation_state": "in_flight", "operation_id": "op-adviser-mixed", "parts": ["result"], "additional": True},
+        ],
+    }, surface="result", record_id="rl-mixed-settled-counted", drive_root=ctx.drive_root)
+    ledger.write_record(ctx.drive_root, mixed_rec)
+    settled_mixed = ledger.settle_from_collected(ctx.drive_root, "rl-mixed-settled-counted", [{
+        "slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "responded", "operation_id": "op-counted-mixed",
+        "answers": {"result": {"status": "responded", "verdict": "PASS", "findings": []}},
+    }])
+    assert settled_mixed["state"] == "pending" and settled_mixed["verdict"]["aggregate"] == "PASS"
+    mixed_trace, mixed_holds = {"tool_calls": []}, []
+    assert result_review_at_delivery(ctx, mixed_ans, mixed_trace, mixed_holds.append) is False
+    assert mixed_holds == [] and _review_axis(mixed_trace)["status"] == "pass"
+
+    # 3) First write already has counted answered + adviser in_flight -> state stays pending so adviser settles later,
+    #    AND a newer counted FAIL with adviser open beats an older settled counted PASS on the same result hash.
+    adv_pending_first = ledger.build_wave_record({
+        "task_id": ctx.task_id,
+        "subject": {"root_kind": "external", "root": str(ctx.repo_dir), "kind": "result", "diff_sha": mixed_sha, "tree_sha": "f" * 64},
+        "structured": {"results": []}, "slot_executions": {},
+        "triad_raw": [
+            {"slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "responded", "operation_id": "op-counted-fail-first",
+             "parts": ["result"], "additional": False,
+             "answers": {"result": {"status": "responded", "verdict": "FAIL", "findings": [CRITICAL]}}},
+            {"slot_id": critic_id, "model": "openai-compatible/gpt-6.2-sol", "status": "pending",
+             "operation_state": "in_flight", "operation_id": "op-adviser-still-live", "parts": ["result"], "additional": True},
+        ],
+    }, surface="result", record_id="rl-newer-mixed-fail", drive_root=ctx.drive_root)
+    assert adv_pending_first.state == "pending" and adv_pending_first.verdict["aggregate"] == "FAIL"
+    ledger.write_record(ctx.drive_root, adv_pending_first)
+    settled_adv = ledger.settle_from_collected(ctx.drive_root, "rl-newer-mixed-fail", [{
+        "slot_id": critic_id, "model": "openai-compatible/gpt-6.2-sol", "status": "responded",
+        "operation_id": "op-adviser-still-live",
+        "answers": {"result": {"status": "responded", "verdict": "PASS", "findings": []}},
+    }])
+    assert settled_adv["state"] == "settled" and settled_adv["verdict"]["aggregate"] == "FAIL"
+    assert ledger.load_record(ctx.drive_root, "rl-newer-mixed-fail")["rows"][1]["status"] == "responded"
+
+    older_sha = rr_mod.result_subject(ctx, SimpleNamespace(answer=""), governance_root=ctx.repo_dir, answer="Older PASS then newer mixed FAIL.").diff_sha
+    ledger.write_record(ctx.drive_root, ledger.build_wave_record({
+        "task_id": ctx.task_id,
+        "subject": {"root_kind": "external", "root": str(ctx.repo_dir), "kind": "result", "diff_sha": older_sha, "tree_sha": "0" * 64},
+        "structured": {"results": []}, "slot_executions": {},
+        "triad_raw": [{"slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "responded", "operation_id": "op-old-pass",
+                       "parts": ["result"], "additional": False,
+                       "answers": {"result": {"status": "responded", "verdict": "PASS", "findings": []}}}],
+    }, surface="result", record_id="rl-older-settled-pass", drive_root=ctx.drive_root))
+    ledger.write_record(ctx.drive_root, ledger.build_wave_record({
+        "task_id": ctx.task_id,
+        "subject": {"root_kind": "external", "root": str(ctx.repo_dir), "kind": "result", "diff_sha": older_sha, "tree_sha": "0" * 64},
+        "structured": {"results": []}, "slot_executions": {},
+        "triad_raw": [
+            {"slot_id": "t1", "model": "openai/gpt-5.6-sol", "status": "responded", "operation_id": "op-new-fail",
+             "parts": ["result"], "additional": False,
+             "answers": {"result": {"status": "responded", "verdict": "FAIL", "findings": [CRITICAL]}}},
+            {"slot_id": critic_id, "model": "openai-compatible/gpt-6.2-sol", "status": "pending",
+             "operation_state": "in_flight", "operation_id": "op-new-adv", "parts": ["result"], "additional": True},
+        ],
+    }, surface="result", record_id="rl-newer-pending-adv-fail", drive_root=ctx.drive_root))
+    assert rr_mod.settled_result_record(ctx, older_sha)["record_id"] == "rl-newer-pending-adv-fail"
+
+    # 4) Retained advice-only record under Auto does NOT cover Required floor after restart; exact counted record does at $0.
+    monkeypatch.setattr(rr_mod, "produced_material", lambda *_a, **_k: {"workspace": "", "files": [{"kind": "artifact", "path": "app.py", "sha256": "a" * 64, "size": 10}], "effects": []})
+    req_ans = "Answer reviewed under Auto with advice only before Required restart."
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "auto")
+    assert run_review_change(ctx, subject="result", answer=req_ans, reviewers=["openai-compatible::gpt-6.2-sol"])["aggregate"] == "NOT_PERFORMED"
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "required")
+    monkeypatch.setattr(ctx, "task_metadata", {"origin_class": "owner"})
+    req_trace, req_holds = {"tool_calls": []}, []
+    monkeypatch.setattr(rr_mod, "required_material", lambda *_a, **_k: True)
+    before_sends = len(sends)
+    assert result_review_at_delivery(ctx, req_ans, req_trace, req_holds.append) is False
+    assert len(sends) > before_sends and _review_axis(req_trace)["status"] == "pass"
+    before_reuse = len(sends)
+    assert result_review_at_delivery(ctx, req_ans, {"tool_calls": []}, lambda _t: None) is False
+    assert len(sends) == before_reuse
+
 
 def test_an_advisory_finish_over_findings_is_the_authors_own_decision(tmp_path, monkeypatch):
     from ouroboros.outcomes import _objective_axis, _review_axis

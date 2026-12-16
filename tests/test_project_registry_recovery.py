@@ -870,3 +870,122 @@ def test_legacy_named_shelf_and_pending_history_stay_protected_against_shelf_wri
     assert "TOOL_ERROR" in kb_out
     assert not (pending_root / "projects" / "research-notes").exists()
     assert not prr.primary_path(pending_root).exists()
+
+
+def test_first_creation_crash_after_staging_settles_on_boot_without_weakening_conflicts(tmp_path):
+    """If a fresh install stops after writing rev-1 .staged before primary projects.json,
+    reconcile() settles the exact staged intent on boot; foreign identity, conflicting local
+    evidence, and later-revision or legacy-base staged crashes stay ambiguous."""
+    from ouroboros import dialogue_store as ds
+
+    # 1) Clean same-profile first creation interrupted before primary write settles on boot.
+    fresh = tmp_path / "fresh_crash"
+    _init_profile(fresh, "profile-first-create")
+    # Build an exact rev-1 registry payload by saving once on a reference profile, then deleting primary/committed/seal.
+    pr.create_project(fresh, name="Alpha", project_id="alpha")
+    exact_bytes = prr.primary_path(fresh).read_bytes()
+    exact_text = exact_bytes.decode("utf-8")
+    exact_obj = json.loads(exact_text)
+    staged_env = {
+        "format": prr.COMMITTED_FORMAT,
+        "status": "staged",
+        "identity": "init:profile-first-create",
+        "lineage": exact_obj["registry_lineage"],
+        "revision": 1,
+        "digest": prr._sha256_bytes(exact_bytes),
+        "mode": "save",
+        "legacy_base_digest": "",
+        "payload": exact_text,
+    }
+    prr.primary_path(fresh).unlink()
+    prr.committed_path(fresh).unlink()
+    prr.seal_path(fresh).unlink()
+    prr.staged_path(fresh).write_text(json.dumps(staged_env), encoding="utf-8")
+
+    # Unlocked strict reads refuse before boot reconcile settles it.
+    with pytest.raises(pr.RegistryUnavailableError) as exc_info:
+        pr.list_reserved_projects(fresh, strict=True)
+    assert exc_info.value.kind == "ambiguous_staged_commit"
+
+    # Boot reconcile settles the first-creation intent cleanly.
+    assert pr.reconcile_projects(fresh) == 0
+    assert prr.primary_path(fresh).read_bytes() == exact_bytes
+    assert not prr.staged_path(fresh).exists()
+    assert prr.seal_path(fresh).exists()
+    assert pr.get_reserved_project(fresh, "alpha", strict=True)["name"] == "Alpha"
+    # Subsequent writes advance normally on the settled lineage.
+    pr.create_project(fresh, name="Beta", project_id="beta")
+    assert pr.get_reserved_project(fresh, "beta", strict=True)["name"] == "Beta"
+
+    # 2) Negative controls: conflicting evidence, non-empty legacy_base_digest, or foreign identity stay ambiguous.
+    for case_name, setup_fn in [
+        ("foreign_identity", lambda r, env: {**env, "identity": "init:other-profile"}),
+        ("legacy_base_present", lambda r, env: {**env, "legacy_base_digest": "a" * 64}),
+        ("bindings_conflict", lambda r, env: (prr.bindings_path(r).write_text(json.dumps({"bindings": {"t1": {"project_id": "alpha"}}}), encoding="utf-8"), env)[1]),
+        ("shelf_conflict", lambda r, env: ((r / "projects" / "alpha").mkdir(parents=True, exist_ok=True), env)[1]),
+        ("dialogue_conflict", lambda r, env: (ds.append(r, "chat", {"ts": "2026-12-16T00:00:00Z", "chat_id": project_chat_id("alpha"), "source": "web", "direction": "in", "text": "hi"}), env)[1]),
+        ("pending_import_conflict", lambda r, env: ((r / "logs").mkdir(parents=True, exist_ok=True), (r / "logs" / "chat.jsonl").write_text('{"chat_id":1,"text":"hi"}\n', encoding="utf-8"), env)[2]),
+    ]:
+        bad_root = tmp_path / case_name
+        _init_profile(bad_root, "profile-first-create")
+        bad_env = setup_fn(bad_root, dict(staged_env))
+        prr.staged_path(bad_root).parent.mkdir(parents=True, exist_ok=True)
+        prr.staged_path(bad_root).write_text(json.dumps(bad_env), encoding="utf-8")
+        outcome = prr.reconcile(bad_root)
+        assert outcome["status"] == "incomplete", case_name
+        assert outcome["reason"] == "ambiguous_staged_commit", case_name
+        assert not prr.primary_path(bad_root).exists(), case_name
+
+
+def test_first_creation_write_crash_recovers_on_retry_while_get_stays_passive(tmp_path, monkeypatch):
+    """An interrupted first POST /api/projects after .staged sync leaves GET passive (503)
+    while an ordinary POST retry reuses the same id or appends a different id without reconcile."""
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from starlette.applications import Starlette
+    from ouroboros.gateway import projects as gw_projects
+    from ouroboros.gateway import _helpers as gw_helpers
+
+    root = tmp_path / "retry_create"
+    _init_profile(root, "profile-retry-create")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    real_atomic = prr._atomic_write_synced
+
+    def fail_first_primary(target, raw):
+        if pathlib.Path(target) == prr.primary_path(root):
+            raise OSError("simulated ENOSPC before primary write")
+        return real_atomic(target, raw)
+
+    monkeypatch.setattr(prr, "_atomic_write_synced", fail_first_primary)
+    app = Starlette(routes=[Route("/api/projects", endpoint=gw_projects.api_projects_list, methods=["GET"]),
+                            Route("/api/projects", endpoint=gw_projects.api_projects_create, methods=["POST"])])
+    for mod in (gw_helpers, gw_projects):
+        monkeypatch.setattr(mod, "request_drive_root", lambda _req: root)
+        monkeypatch.setattr(mod, "request_repo_dir", lambda _req: repo)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.post("/api/projects", json={"id": "alpha", "name": "Alpha"}).status_code == 500
+    assert prr.staged_path(root).exists() and not prr.primary_path(root).exists()
+    get_resp = client.get("/api/projects")  # GET stays passive and fails closed.
+    assert get_resp.status_code == 500
+    assert prr.staged_path(root).exists() and not prr.primary_path(root).exists()
+    monkeypatch.setattr(prr, "_atomic_write_synced", real_atomic)
+    beta_resp = client.post("/api/projects", json={"id": "beta", "name": "Beta"})
+    assert beta_resp.status_code == 200 and beta_resp.json()["project"]["id"] == "beta"
+    assert pr.get_reserved_project(root, "alpha", strict=True)["name"] == "Alpha"
+    assert pr.get_reserved_project(root, "beta", strict=True)["name"] == "Beta"
+    alpha_retry = client.post("/api/projects", json={"id": "alpha", "name": "Alpha"})
+    assert alpha_retry.status_code == 200 and alpha_retry.json()["project"]["name"] == "Alpha"
+    root2 = tmp_path / "retry_same"
+    _init_profile(root2, "profile-retry-same")
+    for mod in (gw_helpers, gw_projects):
+        monkeypatch.setattr(mod, "request_drive_root", lambda _req: root2)
+    monkeypatch.setattr(prr, "_atomic_write_synced", lambda t, r: (_ for _ in ()).throw(OSError("ENOSPC"))
+                        if pathlib.Path(t) == prr.primary_path(root2) else real_atomic(t, r))
+    assert client.post("/api/projects", json={"id": "gamma", "name": "Gamma"}).status_code == 500
+    monkeypatch.setattr(prr, "_atomic_write_synced", real_atomic)
+    same_retry = client.post("/api/projects", json={"id": "gamma", "name": "Gamma"})
+    assert same_retry.status_code == 200
+    assert same_retry.json()["project"]["name"] == "Gamma"
+    assert pr.create_project(root2, "gamma")["created"] is False
