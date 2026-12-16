@@ -253,8 +253,11 @@ def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: s
         from ouroboros.review_substrate import ReviewActorRecord
         from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
-        actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status=status,
-                                  usage=dict(usage or {}), error=error)
+        actor = ReviewActorRecord(
+            slot_id=slot.slot_id, model=slot.model, status=status, usage=dict(usage or {}), error=error,
+            failure_code=str((usage or {}).get("failure_code") or ""),
+            reported_cause=str((usage or {}).get("reported_cause") or ""),
+        )
         record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot})
     except Exception:
         log.debug("deep self-review last-execution write failed", exc_info=True)
@@ -402,6 +405,10 @@ def _delivery_incomplete(delivery: str, usage: Dict[str, Any]) -> str:
         reported = str(usage.get("native_incomplete") or "")
         if reported == "required_source_coverage_incomplete":
             reported = ""
+        if reported in {"empty_answer", "provider_error"} and usage.get("reported_cause"):
+            code = str(usage.get("failure_code") or "").strip()
+            prefix = f"{reported} ({code})" if code else reported
+            return f"{prefix}: {usage['reported_cause']}"
         return reported or "none"
     return "unobserved"
 
@@ -733,8 +740,21 @@ def _run_retrieving_review(
         # receives (with the executor's proven custody facts, so a failed
         # execution stays visible). BudgetExceeded is recorded, then propagates
         # to the agent's budget rail like every other budget refusal.
+        from ouroboros.review_records import review_exception_failure_facts
+
         custody = {**executor.failure_custody(), "deep_review_memory": memory}
-        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}")
+        exc_http = next((v for v in (getattr(exc, "status_code", None), getattr(getattr(exc, "response", None), "status_code", None), custody.get("provider_status_code")) if isinstance(v, int) and not isinstance(v, bool)), None)
+        exc_facts = review_exception_failure_facts(
+            exc, failure_custody=custody, http_status=exc_http, error_msg=str(exc),
+            slot=getattr(getattr(executor, "assignment", None), "slot", None) or slot,
+            requested_max_tokens=_DEEP_MAX_OUTPUT_TOKENS, include_exc_attributes=False,
+        )
+        if exc_facts.get("failure_code") and not custody.get("failure_code"):
+            custody["failure_code"] = exc_facts["failure_code"]
+        if exc_facts.get("reported_cause") and not custody.get("reported_cause"):
+            custody["reported_cause"] = exc_facts["reported_cause"]
+        err_text = custody.get("reported_cause") or f"{type(exc).__name__}: {exc}"
+        _record_execution(slot, custody, status="error", error=err_text)
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, exc, usage=custody, prompt_ref=prompt_ref)  # #1578
@@ -743,7 +763,8 @@ def _run_retrieving_review(
         if isinstance(exc, BudgetExceeded):
             raise
         log.error("Deep self-review failed: %s", exc, exc_info=True)
-        return _failed(f"❌ Deep self-review failed: {type(exc).__name__}: {exc}",
+        human_err = custody.get("reported_cause") or f"{type(exc).__name__}: {exc}"
+        return _failed(f"❌ Deep self-review failed: {human_err}",
                        reason_code="deep_self_review_error", usage=custody)
     usage = dict(attempt.usage or {})
     # Attached FIRST: the usage handed to every «Выполняется как» record below
@@ -756,14 +777,25 @@ def _run_retrieving_review(
     # deltas below are appended to THIS record's copy.
     usage["capability_delta"] = list(usage.get("capability_delta") or [])
     text = str(attempt.raw_text or "")
+    if not text.strip() or str(usage.get("native_incomplete") or "") in {"empty_answer", "provider_error"}:
+        from ouroboros.review_records import empty_response_failure_facts
+
+        upstream = empty_response_failure_facts(usage, attempt.message)
+        if upstream.get("failure_code"):
+            usage["failure_code"] = upstream["failure_code"]
+        if upstream.get("reported_cause"):
+            usage["reported_cause"] = upstream["reported_cause"]
     if not text.strip():
+        fail_cause = usage.get("reported_cause") or "empty response"
         # An empty product is an ERROR row in «Выполняется как» — never
         # recorded as a responded review.
-        _record_execution(slot, usage, status="error", error="empty response")
+        _record_execution(slot, usage, status="error", error=fail_cause)
         from ouroboros.triad_review import emit_review_execution_error
 
-        emit_review_execution_error(usage_ctx, assignment, "empty response", usage=usage, prompt_ref=prompt_ref)
-        return _failed("⚠️ Model returned an empty response for the deep self-review.",
+        emit_review_execution_error(usage_ctx, assignment, fail_cause, usage=usage, prompt_ref=prompt_ref)
+        human_msg = (f"⚠️ {usage['reported_cause']}" if usage.get("reported_cause")
+                     else "⚠️ Model returned an empty response for the deep self-review.")
+        return _failed(human_msg,
                        reason_code="deep_self_review_error", usage=usage)
     if delivery == "native_tool_rounds":
         detail = _native_read_coverage(usage, repo_dir)

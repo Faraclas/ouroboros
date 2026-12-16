@@ -282,6 +282,126 @@ def reviewer_input_limit(window: int, reserve: int) -> int:
             else max(0, int(window) - reserve))
 
 
+def _window_limit(raw: Any, kind: str):
+    from collections.abc import Mapping
+    from ouroboros.context_window import WindowLimit
+
+    if isinstance(raw, WindowLimit):
+        return raw if raw.tokens > 0 else None
+    if isinstance(raw, Mapping):
+        tok = raw.get("tokens")
+        if isinstance(tok, int) and not isinstance(tok, bool) and tok > 0:
+            return WindowLimit(tok, str(raw.get("kind") or kind), str(raw.get("source") or ""), str(raw.get("observed_at") or ""))
+    return None
+
+
+def window_usable_input(window: Any, output_allowance: int) -> int:
+    """Usable input budget via ``WindowRecord.usable`` for live or serialized ``ReviewerWindow``."""
+    from collections.abc import Mapping
+    from dataclasses import replace
+    from ouroboros.context_window import WindowRecord
+
+    reserve = max(0, int(output_allowance or 0))
+    if isinstance(window, WindowRecord):
+        return int(replace(window, reserve=reserve).usable or 0)
+    if isinstance(window, ReviewerWindow):
+        return reviewer_input_limit(window.sizing_window(0), reserve)
+    win_map = window if isinstance(window, Mapping) else {}
+    rec = win_map.get("window_record")
+    if isinstance(rec, WindowRecord):
+        if rec.boundary is not None:
+            return int(replace(rec, reserve=reserve).usable or 0)
+    elif isinstance(rec, Mapping):
+        rebuilt = WindowRecord(
+            route_fp=str(rec.get("route_fp") or ""),
+            input=_window_limit(rec.get("input"), "input"),
+            total=_window_limit(rec.get("total"), "total"),
+            output=_window_limit(rec.get("output"), "output"),
+            reserve=reserve,
+        )
+        if rebuilt.boundary is not None:
+            return int(rebuilt.usable or 0)
+    wt = win_map.get("window_tokens")
+    return max(0, int(wt) - reserve) if isinstance(wt, int) and not isinstance(wt, bool) and wt > 0 else 0
+
+
+def previous_request_matches_slot(
+    previous_request: Any, *, model: str = "", profile: str = "",
+    use_local: Optional[bool] = None, model_route: Any = None,
+) -> bool:
+    """Whether a previous request's route matches the current slot before comparing its limit."""
+    from collections.abc import Mapping
+
+    if not isinstance(previous_request, Mapping):
+        return False
+    prev_model = str(previous_request.get("requested_model") or "").strip()
+    if model and prev_model and prev_model != str(model).strip():
+        return False
+    if "requested_profile" in previous_request and str(previous_request.get("requested_profile") or "") != str(profile or ""):
+        return False
+    if use_local is not None and "use_local" in previous_request and bool(previous_request.get("use_local")) != bool(use_local):
+        return False
+    prev_route = previous_request.get("window_route")
+    if isinstance(prev_route, Mapping) and isinstance(model_route, Mapping) and (prev_route or model_route):
+        if dict(prev_route) != dict(model_route):
+            return False
+    return True
+
+
+def effective_reviewer_output_allowance(
+    model: str,
+    requested: int,
+    *,
+    use_local: Optional[bool] = None,
+    model_role: str = "",
+    credential_profile_id: Optional[str] = None,
+    model_route: Any = None,
+) -> int:
+    """Actual per-send output reserve using the dispatch sizing owner (local cap included)."""
+    from ouroboros.provider_models import review_model_uses_local
+    from ouroboros.response_limits import response_allowance
+
+    req = max(0, int(requested or 0))
+    local_flag = review_model_uses_local(model) if use_local is None else bool(use_local)
+    if local_flag:
+        from ouroboros.llm_local import local_context_limits
+        _ctx_len, local_cap = local_context_limits(req)
+        req = min(req, max(0, int(local_cap or 0)))
+    return response_allowance(
+        model, req, use_local=local_flag, model_role=model_role,
+        credential_profile_id=credential_profile_id, model_route=model_route or None,
+    )
+
+
+def slot_usable_input_for_previous_request(
+    window: Any,
+    previous_request: Any,
+    *,
+    model: str,
+    requested_max_tokens: int,
+    profile: str = "",
+    use_local: Optional[bool] = None,
+    model_route: Any = None,
+    slot_id: str = "",
+) -> tuple[int, int, Optional[int]]:
+    """Return ``(usable_input, output_allowance, previous_prompt_tokens)`` when routes match."""
+    from collections.abc import Mapping
+
+    if not previous_request_matches_slot(
+        previous_request, model=model, profile=profile, use_local=use_local, model_route=model_route,
+    ):
+        return 0, 0, None
+    prev_tokens = previous_request.get("prompt_tokens") if isinstance(previous_request, Mapping) else None
+    if not isinstance(prev_tokens, int) or isinstance(prev_tokens, bool) or prev_tokens <= 0:
+        return 0, 0, None
+    reserve = effective_reviewer_output_allowance(
+        model, requested_max_tokens, use_local=use_local,
+        model_role=f"reviewer:{slot_id}" if slot_id else "",
+        credential_profile_id=profile or None, model_route=model_route,
+    )
+    return window_usable_input(window, reserve), reserve, prev_tokens
+
+
 def observed_binding(window: Any, binding: Optional[dict]) -> dict:
     """``binding`` plus the account route ``window`` was observed on, unless one is already carried."""
     binding = dict(binding or {})

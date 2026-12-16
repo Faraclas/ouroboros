@@ -369,30 +369,32 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
 
     for record in parsed.actor_records:
         if record.status == "error":
+            cause_suffix = f" ({record.reported_cause})" if record.reported_cause else ""
             advisory_warns.append(
-                f"[{record.model_id}] Model unavailable this round (transport error). "
+                f"[{record.model_id}] Model unavailable this round (transport error){cause_suffix}. "
                 "Full raw response preserved in triad_raw_results (status='error')."
             )
             structured_advisory.append(_review_entry(
                 severity="advisory",
                 item="review_model_unavailable",
                 reason=(
-                    f"Model unavailable this round (transport error): {record.model_id}. "
+                    f"Model unavailable this round (transport error): {record.model_id}{cause_suffix}. "
                     "Full raw response preserved in triad_raw_results actor record."
                 ),
                 model=record.model_id,
             ))
             continue
         if record.status == "parse_failure":
+            cause_suffix = f" ({record.reported_cause})" if record.reported_cause else ""
             advisory_warns.append(
-                f"[{record.model_id}] Could not parse structured review output (parse_failure). "
+                f"[{record.model_id}] Could not parse structured review output (parse_failure){cause_suffix}. "
                 "Full raw response preserved in triad_raw_results (status='parse_failure')."
             )
             structured_advisory.append(_review_entry(
                 severity="advisory",
                 item="review_model_parse_failure",
                 reason=(
-                    f"Could not parse structured review output from {record.model_id}. "
+                    f"Could not parse structured review output from {record.model_id}{cause_suffix}. "
                     "Full raw response preserved in triad_raw_results actor record."
                 ),
                 model=record.model_id,

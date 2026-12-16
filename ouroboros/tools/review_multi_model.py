@@ -324,9 +324,9 @@ def _actor_query_result(model, actor, slot_id):
                "prompt_ref": actor.get("prompt_ref") or {}, "response_ref": actor.get("response_ref") or {}}
     if actor.get("status") not in {"ok", "empty"}:
         payload.update(error=f"Error: {actor.get('error') or actor.get('status') or 'review failed'}")
-        payload.update({key: actor.get(key) for key in _rev().TYPED_FAILURE_FACT_KEYS if actor.get(key) not in (None, "")})
     else:
         payload["choices"] = [{"message": {"content": actor.get("raw_text") or ""}}]
+    payload.update({key: actor.get(key) for key in _rev().TYPED_FAILURE_FACT_KEYS if actor.get(key) not in (None, "")})
     return model, payload, None
 
 

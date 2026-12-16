@@ -575,16 +575,33 @@ class ReviewCoordinator:
                             msg, usage, raw_text = _last_msg, _last_usage, _last_text
                             break
                         raise
+                    from ouroboros.review_records import (
+                        empty_response_failure_facts,
+                        is_non_retryable_empty_response,
+                        native_response_failure_kind,
+                    )
+                    disp = native_response_failure_kind(usage, msg, ())
+                    if disp:
+                        partial = bool(str((msg or {}).get("content") or "").strip()) if isinstance(msg, dict) else False
+                        raw_text = ""
+                        _last_msg, _last_usage, _last_text, _has_prior = msg, usage, "", True
+                        # A terminal error after partial work is never replayed (the transport declined it too).
+                        if partial or actor_attempt + 1 >= actor_attempts or is_non_retryable_empty_response(usage, msg):
+                            break
+                        continue
                     _last_msg, _last_usage, _last_text, _has_prior = msg, usage, raw_text, True
                     if raw_text.strip():
                         break
-                    if actor_attempt + 1 >= actor_attempts:
+                    if actor_attempt + 1 >= actor_attempts or is_non_retryable_empty_response(usage, msg):
                         break
             if raw_text.strip() and not slot.retrieves:
                 executor.answer_observer()
+            empty_facts = {} if raw_text.strip() else empty_response_failure_facts(usage, msg)
             actor = ReviewActorRecord(
                 slot_id=slot.slot_id, model=slot.model,
                 status="ok" if raw_text.strip() else "empty", raw_text=raw_text,
+                failure_code=empty_facts.get("failure_code", ""),
+                reported_cause=empty_facts.get("reported_cause", ""),
                 usage=usage, prompt_ref=prompt_ref,
                 duration_sec=round(time.time() - start, 3),
                 recovery_binding={**binding, "pending_invocation_id": invocation["id"]},
@@ -604,6 +621,15 @@ class ReviewCoordinator:
             ) = _review_exception_projection(
                 exc, executor.failure_custody(), attempt_history, retry_state,
             )
+            from ouroboros.review_records import review_exception_failure_facts
+
+            eff_slot = getattr(getattr(executor, "assignment", None), "slot", None) or slot
+            exc_facts = review_exception_failure_facts(
+                exc, failure_custody=failure_custody, http_status=http_status,
+                error_msg=error_msg, slot=eff_slot, requested_max_tokens=int(request.max_tokens or 0),
+            )
+            failure_code = failure_code or exc_facts.get("failure_code", "")
+            reported_cause = exc_facts.get("reported_cause", "")
             actor = ReviewActorRecord(
                 slot_id=slot.slot_id,
                 model=slot.model,
@@ -613,7 +639,7 @@ class ReviewCoordinator:
                     exc, failure_phase=str(failure_custody.get("review_failure_phase") or "")),
                 failure_code=failure_code,
                 reset_at=str(getattr(exc, "reset_at", "") or ""),
-                reported_cause=str(getattr(exc, "reported_cause", "") or ""),
+                reported_cause=reported_cause,
                 failure_details=redact_projection(getattr(exc, "failure_details", {}) or {}).value,
                 http_status=http_status if isinstance(http_status, int) and http_status else None,
                 usage=failure_custody,
