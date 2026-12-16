@@ -378,3 +378,61 @@ def test_message_bus_to_ws_avoids_duplicate_partition_and_ignores_spoofed_stamp(
         ws._ws_clients = []
     assert [f.get('project_thread') for f in sorted(delivered, key=lambda x: (str(x.get('type') or ''), str(x.get('quiz_id') or '')))] == [None, None, True]
     assert len(calls) == 1  # Main quiz: 0; Project quiz: 1 WS partition check (plus 1 single project lookup for name)
+
+    # 5) Warm lens + new room creation on the same root: B's first frame carries project_thread=True.
+    from ouroboros import project_registry_recovery as prr
+
+    delivered.clear()
+    calls.clear()
+    cedar = projects_registry.create_project(tmp_path, 'cedar', name='Cedar')
+    cedar_chat = int(cedar['chat_id'])
+    read_calls = []
+    orig_read_primary = prr.read_primary
+
+    async def check_warm_create():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = [SimpleNamespace(send_text=send_text)]
+        bridge.send_message(cedar_chat, 'cedar first', task_id='t-cedar', is_progress=True)
+        await asyncio.sleep(0.05)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(prr, 'read_primary', lambda *a, **kw: (read_calls.append(1), orig_read_primary(*a, **kw))[1])
+            asyncio.run(check_warm_create())
+    finally:
+        ws._event_loop = None
+        ws._ws_clients = []
+    assert len(calls) == 1
+    assert read_calls == []
+    assert [f.get('project_thread') for f in delivered] == [True]
+
+    # 6) Concurrent Reset removing .seal during _publish drops warm lens and withholds project_thread on WS fan-out.
+    from supervisor.state_initialization import mark_pending
+
+    mark_pending(tmp_path, origin='boot')
+    delivered.clear()
+    calls.clear()
+    orig_publish = prr._publish
+
+    def publish_then_unlink_seal(root, **kwargs):
+        res = orig_publish(root, **kwargs)
+        prr.seal_path(root).unlink()
+        return res
+
+    monkeypatch.setattr(prr, '_publish', publish_then_unlink_seal)
+    birch = projects_registry.create_project(tmp_path, 'birch', name='Birch')
+    birch_chat = int(birch['chat_id'])
+
+    async def check_withheld_after_seal_loss():
+        ws._event_loop = asyncio.get_running_loop()
+        ws._ws_clients = [SimpleNamespace(send_text=send_text)]
+        bridge.send_message(birch_chat, 'birch withheld', task_id='t-birch', is_progress=True)
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(check_withheld_after_seal_loss())
+    finally:
+        ws._event_loop = None
+        ws._ws_clients = []
+    assert len(calls) == 1
+    assert delivered == []

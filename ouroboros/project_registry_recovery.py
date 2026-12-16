@@ -131,27 +131,26 @@ def _parse_registry_bytes(raw: bytes) -> Dict[str, Any]:
     return data
 
 
-def _identity_rows_valid(data: Dict[str, Any]) -> bool:
-    """Validate row-level identity without rejecting malformed routing fields on
-    unrelated neighbors (preserves ``project_admission`` neighbor isolation)."""
+def validated_row_chat_ids(data: Dict[str, Any]) -> Optional[frozenset]:
+    """Validate row-level identity and return effective reserved chat IDs, or ``None``."""
     rows = data.get("projects")
     if not isinstance(rows, list):
-        return False
+        return None
     seen_ids, seen_chats = set(), set()
     for raw in rows:
         if not isinstance(raw, dict):
-            return False
+            return None
         pid = raw.get("id")
         if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
-            return False
+            return None
         chat_id = raw.get("chat_id", project_chat_id(pid))
         if type(chat_id) is not int or chat_id <= 0:
-            return False
+            return None
         if pid in seen_ids or chat_id in seen_chats:
-            return False
+            return None
         seen_ids.add(pid)
         seen_chats.add(chat_id)
-    return True
+    return frozenset(seen_chats)
 
 
 def _root_identity_token(root: pathlib.Path) -> str:
@@ -258,7 +257,7 @@ def _read_envelope(path: pathlib.Path, *, allow_empty_witness: bool) -> Tuple[st
     if (
         parsed.get(REGISTRY_LINEAGE_KEY) != lineage
         or parsed.get(REGISTRY_REVISION_KEY) != revision
-        or not _identity_rows_valid(parsed)
+        or validated_row_chat_ids(parsed) is None
     ):
         return "corrupt", None
     return status, env
@@ -360,7 +359,7 @@ def _observe(root: pathlib.Path) -> _Observation:
     if p_state == "present":
         try:
             p_data = _parse_registry_bytes(p_raw)
-            p_rows_ok = _identity_rows_valid(p_data)
+            p_rows_ok = validated_row_chat_ids(p_data) is not None
         except RegistryUnavailableError:
             pass
 
@@ -696,17 +695,22 @@ def read_primary(drive_root: Any, *, allow_missing: bool = False) -> Tuple[Dict[
     raise RegistryUnavailableError(message, kind=kind)
 
 
-def save(drive_root: Any, data: Dict[str, Any]) -> None:
+def save(drive_root: Any, data: Dict[str, Any], *, return_lens: bool = False) -> Optional[Tuple[tuple, frozenset]]:
     """Atomically stage, publish, certify, and seal a new registry revision.
 
     Caller must hold ``projects_registry._file_write_lock(primary_path(drive_root))``.
+    When ``return_lens=True``, returns ``(authority_carrier_stamp, chat_ids)`` if
+    committed/seal carriers are present, staged is absent, and profile carrier stamps
+    remained unchanged across publish; otherwise returns ``None``.
     """
     root = pathlib.Path(drive_root)
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
         raise ValueError("Project registry payload must contain a projects list")
-    if not _identity_rows_valid(data):
+    chats = validated_row_chat_ids(data)
+    if chats is None:
         raise ValueError("Project registry payload has invalid or duplicate row identities")
 
+    pre_profile = _profile_carrier_stamps(root) if return_lens else None
     obs = _observe(root)
     if obs.profile_status != "ok":
         raise RegistryUnavailableError(
@@ -717,10 +721,12 @@ def save(drive_root: Any, data: Dict[str, Any]) -> None:
 
     if verdict == "in_flight_staged" and obs.staged_env is not None:
         _settle_staged_observation(root, obs, verdict)
+        pre_profile = _profile_carrier_stamps(root) if return_lens else None
         obs = _observe(root)
         verdict = _classify(obs)
     elif verdict in ("rolled_back_staged_certified", "rolled_back_staged_legacy"):
         _unlink_synced(staged_path(root))
+        pre_profile = _profile_carrier_stamps(root) if return_lens else None
         obs = _observe(root)
         verdict = _classify(obs)
 
@@ -748,15 +754,14 @@ def save(drive_root: Any, data: Dict[str, Any]) -> None:
         kind, message = _READ_ERRORS[verdict]
         raise RegistryUnavailableError(f"Cannot save: {message}", kind=kind)
 
-    payload_obj = {
-        **data,
-        REGISTRY_LINEAGE_KEY: lineage,
-        REGISTRY_REVISION_KEY: next_revision,
-    }
-    payload_text = machine_json(payload_obj)
+    payload_text = machine_json({**data, REGISTRY_LINEAGE_KEY: lineage, REGISTRY_REVISION_KEY: next_revision})
     root.mkdir(parents=True, exist_ok=True)
     _publish(root, identity=obs.profile_identity or _root_identity_token(root), lineage=lineage,
              revision=next_revision, payload_text=payload_text, legacy_base_digest=legacy_base_digest, mode="save")
+    stamp = authority_carrier_stamp(root) if return_lens else None
+    if stamp is None or stamp[1] is None or stamp[2] is None or stamp[3] is not None or pre_profile != stamp[-2:]:
+        return None
+    return (stamp, chats)
 
 
 def ensure_empty_registry_for_shelf(drive_root: Any, project_id: str) -> bool:
@@ -968,16 +973,22 @@ def recovery_notice(drive_root: Any) -> Optional[Dict[str, str]]:
     return {"kind": "exact_registry_restored"} if _sha256_bytes(raw) == receipt["digest"] else None
 
 
+def _profile_carrier_stamps(root: pathlib.Path) -> tuple:
+    from supervisor import state_initialization
+
+    return (
+        _identity_tuple(state_initialization.witness_path(root)),
+        _identity_tuple(root / install_identity.IDENTITY_PATH),
+    )
+
+
 def authority_carrier_stamp(drive_root: Any) -> Optional[tuple]:
     """Only memoize an existing primary. First-use has more inputs (including WAL
     and importable files); an empty result there is not a reusable partition."""
-    from supervisor import state_initialization
-
     root = pathlib.Path(drive_root)
     p_id = _identity_tuple(primary_path(root))
     if p_id is None:
         return None
     return (p_id, *(_identity_tuple(p) for p in (
         committed_path(root), seal_path(root), staged_path(root),
-        state_initialization.witness_path(root), root / install_identity.IDENTITY_PATH,
-    )))
+    )), *_profile_carrier_stamps(root))

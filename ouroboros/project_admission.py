@@ -99,6 +99,26 @@ def _strict_admission_snapshot(drive_root: Any, *, allow_missing: bool = False,
     folder census needs every room's routing. Raw rows are never normalized.
     """
     data, present = _registry_snapshot(drive_root, allow_missing=allow_missing)
+    if identity_only:
+        from ouroboros import project_registry_recovery
+
+        if project_registry_recovery.validated_row_chat_ids(data) is None:
+            raise ValueError("Project registry contains an invalid or duplicate row identity")
+        if preserve_raw:
+            return data, present
+        from ouroboros.projects_registry import PROJECT_ACTIVE
+
+        rows = [
+            {
+                "lifecycle": PROJECT_ACTIVE,
+                "routing_generation": 0,
+                "working_dir": "",
+                **({"chat_id": project_chat_id(raw["id"])} if "chat_id" not in raw else {}),
+                **raw,
+            }
+            for raw in data["projects"]
+        ]
+        return {**data, "projects": rows}, present
     rows, seen, chats = [], set(), set()
     for raw in data["projects"]:
         row = _routing_row(raw, identity_only=identity_only)

@@ -346,3 +346,68 @@ def test_pending_and_failed_mismatch_imports_are_distinguished(tmp_path):
     with pytest.raises(pr.RegistryUnavailableError) as failed_exc:
         pr.list_reserved_projects(tmp_path, strict=True)
     assert failed_exc.value.kind == "missing_with_evidence"
+
+
+def test_project_thread_lens_write_through_and_reset_races(monkeypatch, tmp_path):
+    """Warm lens writes through on certified saves (avoiding cold read_primary across
+    create, legacy omitted chat_id, and archive) and drops on Reset seal/witness races."""
+    mark_pending(tmp_path, origin="boot")
+    assert pr.project_thread_chat_ids(tmp_path) == frozenset()
+    first = int(pr.create_project(tmp_path, "one")["chat_id"])
+    assert pr.project_thread_partition(tmp_path) == frozenset({first})
+    key = str(pr._registry_path(tmp_path))
+    assert pr._THREAD_LENS_CACHE[key][0] == prr.authority_carrier_stamp(tmp_path)
+
+    read_calls = []
+    orig_read_primary = prr.read_primary
+    with monkeypatch.context() as m:
+        m.setattr(prr, "read_primary", lambda *a, **kw: (read_calls.append(1), orig_read_primary(*a, **kw))[1])
+        with pr._file_write_lock(pr._registry_path(tmp_path)):
+            raw = pr._load(tmp_path, strict=True)
+            raw["projects"].append({"id": "legacy-n", "name": "Legacy"})
+            pr._save(tmp_path, raw)
+        legacy_chat = project_chat_id("legacy-n")
+        read_calls.clear()
+        assert pr.project_thread_partition(tmp_path) == frozenset({first, legacy_chat})
+        assert read_calls == []
+        second = int(pr.create_project(tmp_path, "two")["chat_id"])
+        read_calls.clear()
+        assert pr.project_thread_partition(tmp_path) == frozenset({first, legacy_chat, second})
+        assert read_calls == []
+        pr.begin_project_deletion(tmp_path, "two")
+        pr.complete_project_deletion(tmp_path, "two")
+        read_calls.clear()
+        assert pr.project_thread_partition(tmp_path) == frozenset({first, legacy_chat, second})
+        assert read_calls == []
+        assert pr._THREAD_LENS_CACHE[key][0] == prr.authority_carrier_stamp(tmp_path)
+
+    assert key in pr._THREAD_LENS_CACHE
+    orig_publish = prr._publish
+
+    with monkeypatch.context() as m:
+        def publish_with_seal_unlink(root, **kwargs):
+            res = orig_publish(root, **kwargs)
+            prr.seal_path(root).unlink()
+            return res
+
+        m.setattr(prr, "_publish", publish_with_seal_unlink)
+        pr.create_project(tmp_path, "three")
+    assert key not in pr._THREAD_LENS_CACHE
+    assert pr.project_thread_partition(tmp_path) is None
+
+    r2 = tmp_path / "r2"
+    mark_pending(r2, origin="boot")
+    c2 = int(pr.create_project(r2, "alpha")["chat_id"])
+    assert pr.project_thread_partition(r2) == frozenset({c2})
+    k2 = str(pr._registry_path(r2))
+    assert k2 in pr._THREAD_LENS_CACHE
+
+    def publish_with_concurrent_reset(root, **kwargs):
+        res = orig_publish(root, **kwargs)
+        mark_pending(root, origin="owner_reset")
+        return res
+
+    monkeypatch.setattr(prr, "_publish", publish_with_concurrent_reset)
+    pr.create_project(r2, "beta")
+    assert k2 not in pr._THREAD_LENS_CACHE
+    assert pr.project_thread_partition(r2) is None

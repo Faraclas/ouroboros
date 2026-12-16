@@ -236,7 +236,7 @@ class TestReviewEnforcementModes:
         assert saved.count("material original finding") == 1
         assert saved.count("minor original finding") == 1
         assert saved.count("prior deterministic/preflight warning") == 1
-        assert saved.count("Note: 1 of 4 review models") == 1  # three seated answers + the failed row
+        assert saved.count("Note: 1 of 4 counted review models") == 1  # three seated answers + the failed row
 
     @pytest.mark.parametrize("enforcement", ["blocking", "advisory"])
     def test_w2_an_empty_pool_reviews_on_the_main_model_alone_never_a_key_problem(

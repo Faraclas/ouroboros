@@ -125,10 +125,18 @@ def _save(drive_root: Any, data: Dict[str, Any]) -> None:
 
     # Stamp the current schema version on every write (idempotent; old files that
     # never had it are treated as version 0 by read_schema_version).
-    project_registry_recovery.save(
+    key = str(_registry_path(drive_root))
+    warm = key in _THREAD_LENS_CACHE
+    lens = project_registry_recovery.save(
         drive_root,
         with_schema_version(dict(data), _REGISTRY_SCHEMA_VERSION),
+        return_lens=warm,
     )
+    if warm:
+        if lens is not None:
+            _THREAD_LENS_CACHE[key] = lens
+        else:
+            _THREAD_LENS_CACHE.pop(key, None)
 
 
 _NO_BINDINGS: Dict[str, Any] = {"bindings": {}}  # what a reader of an absent or unreadable store shares
@@ -812,9 +820,15 @@ def reserved_project_chat_ids(drive_root: Any, *, strict: bool = False) -> set:
     unreadable registry instead of answering "no Projects".
     """
     try:
-        projects = (_strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)[0]["projects"]
-                    if strict else list_reserved_projects(drive_root))
-        return {project["chat_id"] for project in projects} - {0}
+        if strict:
+            from ouroboros import project_registry_recovery
+
+            data, _ = project_registry_recovery.read_primary(drive_root, allow_missing=True)
+            chats = project_registry_recovery.validated_row_chat_ids(data)
+            if chats is None:
+                raise ValueError("Project registry contains invalid or duplicate row identities")
+            return set(chats)
+        return {project["chat_id"] for project in list_reserved_projects(drive_root)} - {0}
     except Exception:
         if strict:
             raise
@@ -832,7 +846,9 @@ def project_thread_partition(drive_root: Any) -> Optional[frozenset]:
     genuinely fresh or passes full certified strict validation. Returns ``None``
     when the registry is missing with evidence, corrupt, stale, unproven,
     ambiguous, revoked, or blocked by a pending dialogue import. Cached strictly
-    against all authority carrier identities so state changes invalidate immediately.
+    against all authority carrier identities so state changes invalidate immediately,
+    and written through on certified ``_save`` writes when carrier and profile
+    stamps remain consistent.
     """
     from ouroboros import project_registry_recovery
 
