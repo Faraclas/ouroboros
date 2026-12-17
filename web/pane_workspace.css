@@ -65,6 +65,17 @@ body.viper-workspace-open #project-panel-backdrop { display: none; }
 #content.viper-main-focused { box-shadow: inset 0 2px var(--accent); }
 .viper-project-info { padding: 4px 2px 12px; margin-bottom: 6px; border-bottom: 1px solid var(--divider); }
 .viper-project-info-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.viper-project-info-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.viper-discord-switch { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; font: inherit; font-size: var(--type-meta); color: var(--text-secondary); background: transparent; border: 1px solid var(--divider); border-radius: 999px; padding: 3px 8px 3px 10px; cursor: pointer; transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease; }
+.viper-discord-switch:hover:not(:disabled) { color: var(--text-primary); border-color: var(--text-secondary); }
+.viper-discord-switch:focus-visible { outline: none; border-color: var(--focus-accent-border); box-shadow: 0 0 0 2px var(--focus-accent-ring); }
+.viper-discord-switch:disabled { opacity: 0.6; cursor: wait; }
+.viper-discord-switch[aria-checked="true"] { color: var(--text-primary); border-color: var(--accent); }
+.viper-discord-switch-label { white-space: nowrap; }
+.viper-discord-switch-track { position: relative; display: inline-flex; align-items: center; width: 28px; height: 16px; border-radius: 999px; background: var(--divider); transition: background-color 140ms ease; flex-shrink: 0; }
+.viper-discord-switch[aria-checked="true"] .viper-discord-switch-track { background: var(--accent); }
+.viper-discord-switch-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--text-primary); transform: translateX(2px); transition: transform 140ms ease; }
+.viper-discord-switch[aria-checked="true"] .viper-discord-switch-thumb { background: #fff; transform: translateX(14px); }
 .viper-project-info h3 { margin: 0; font: inherit; font-weight: 500; color: var(--text-primary); }
 .viper-project-purpose { margin: 3px 0 10px; color: var(--text-secondary); }
 .viper-project-info dl { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; }

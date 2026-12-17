@@ -570,6 +570,22 @@
  */
 
 /**
+ * @typedef {Object} OwnerRouteToDiscordRequest
+ * @property {boolean} enabled
+ * @property {string=} project_id
+ */
+
+/**
+ * @typedef {Object} OwnerRouteToDiscordResponse
+ * @property {boolean} ok
+ * @property {boolean} enabled
+ * @property {boolean} route_to_discord
+ * @property {string} project_id
+ * @property {Array<string>=} updated_projects
+ * @property {import('./api_types.js').ProjectEntry=} project
+ */
+
+/**
  * @typedef {Object} OwnerSafetyModeRequest
  * @property {'your_work'|'consciousness'=} kind
  * @property {'full'|'light'|'off'} mode
@@ -782,6 +798,7 @@
  * @typedef {Object} ProjectUpdateRequest
  * @property {string=} name
  * @property {boolean=} pinned
+ * @property {boolean=} route_to_discord
  * @property {string=} parent_id
  * @property {string=} description
  * @property {string=} notes

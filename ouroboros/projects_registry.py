@@ -109,6 +109,7 @@ def _load(drive_root: Any, *, strict: bool = False,
             row["visible_revision"] = 0
         row["delete_error"] = str(row.get("delete_error") or "")
         row["pinned"] = row.get("pinned") is True
+        row["route_to_discord"] = row.get("route_to_discord") is True
         row.setdefault("parent_id", "")  # additive logical metadata; never routing authority
     return data
 
@@ -1103,6 +1104,7 @@ def create_project(
             "routing_incarnation": uuid.uuid4().hex,
             "visible_revision": 0,
             "pinned": False,
+            "route_to_discord": False,
             "delete_error": "",
         }
         if observation:
@@ -1134,7 +1136,7 @@ def update_project(
     target = str(updates.get("working_dir") or "")
     observation = first_observation(target, source="working_location_bound") if target else None
     allowed = {
-        "name", "pinned", "working_dir", "last_active_at", "provenance", "clone_url", "trusted_at",
+        "name", "pinned", "route_to_discord", "working_dir", "last_active_at", "provenance", "clone_url", "trusted_at",
         # Retained legacy activity fact; current activity comes from dialogue rooms.
         "thread_activity_seen",
         # Durable pointer to the project's newest finalized task result
@@ -1161,6 +1163,8 @@ def update_project(
                     value = _validated_name(value, str(entry.get("id") or ""))
                 if key == "pinned" and type(value) is not bool:
                     raise ValueError("pinned must be a boolean")
+                if key == "route_to_discord" and type(value) is not bool:
+                    raise ValueError("route_to_discord must be a boolean")
                 if key == "working_dir" and value != entry.get(key):
                     entry["routing_generation"] = int(entry.get("routing_generation") or 0) + 1
                 entry[key] = value
@@ -1278,6 +1282,15 @@ def complete_project_deletion(drive_root: Any, project_id: str) -> Optional[Dict
             maintenance.child.request()
         except Exception:
             log.debug("Maintenance request after tombstone failed for %s", pid, exc_info=True)
+        try:
+            from ouroboros.discord_routing import trigger_project_discord_thread_cleanup_async
+            from ouroboros.project_admission import project_incarnation
+
+            trigger_project_discord_thread_cleanup_async(
+                drive_root, pid, incarnation=project_incarnation(completed),
+            )
+        except Exception:
+            log.debug("Discord thread cleanup trigger after tombstone failed for %s", pid, exc_info=True)
         return completed
     return None
 
@@ -1490,6 +1503,7 @@ def projects_summary(drive_root: Any, *, limit: int = 50, chat_id: Any = None,
             "parent_id": project.get("parent_id", ""),
             "name": project.get("name"),
             "pinned": project.get("pinned") is True,
+            "route_to_discord": project.get("route_to_discord") is True,
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),

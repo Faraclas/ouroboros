@@ -398,7 +398,10 @@ def _finish_task_done_dispatch(
     try:
         from supervisor.queue_transitions import reconcile_terminal_task_projections
 
-        reconcile_terminal_task_projections(ctx.DRIVE_ROOT, str(task_id))
+        reconcile_terminal_task_projections(
+            ctx.DRIVE_ROOT, str(task_id),
+            task=task, final_task_result=final_task_result, task_done_event=task_done_event,
+        )
     except Exception:
         log.debug("terminal projection reconcile failed for %s", task_id, exc_info=True)
 

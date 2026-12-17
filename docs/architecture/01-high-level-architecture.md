@@ -224,7 +224,7 @@ ouroboros/ — agent core and shared runtime (§6)
   knowledge.py, memory_publication.py — linked-Markdown notes with shelf indexes and revision-checked writes, so concurrent cognition cannot silently overwrite a newer note; per-file revision-checked identity/world-map/registry publication, atomic source replacement and origin-stamped history (§6)
   project_facts.py — project_id resolution and per-project knowledge under `projects/<id>/knowledge`, isolated from `memory/knowledge`
   task_tree_ledger.py — append-only `data/task_trees/<root>/blackboard.jsonl`: ephemeral swarm coordination (`tree_note`/`tree_read`), mirrored into the project journal at root completion
-  projects_registry.py, project_admission.py, project_management.py, project_closure.py — Registry/admission; hierarchy, catalog, content, reopen/resources; structured `closure_brief.md` generation on close & tombstoned backfill (§6)
+  projects_registry.py, project_admission.py, project_management.py, project_closure.py, discord_routing.py — Registry/admission; hierarchy, catalog, content, reopen/resources; structured `closure_brief.md` generation on close & tombstoned backfill; Phase 1 Route to Discord state, alert outbox (`state/discord_alerts.sqlite`) and close thread cleanup (§6)
   project_registry_recovery.py, dialogue_history_evidence.py — exact local registry recovery under the registry lock; read-only evidence distinguishes first use from unknown Project history (§6 Project registry and lease)
   room_archive.py, room_archive_evidence.py, ouroboros/gateway/chat_archive.py — read-only fallback for positively evidenced saved dialogue, not Project authority (§3 History reads and the SSE v2 transport)
   project_footprint.py, repository_risk.py — Origins, outputs, local Git risks (§6)
@@ -474,6 +474,7 @@ ouroboros/ — agent core and shared runtime (§6)
     harness_maintenance.py — Owner maintenance HTTP over shared service (§6; routes: §4)
     host_service.py, host_notify.py — Loopback-only Host Service API; POST /notify beside it: a granted skill's sentence becomes one signed `skill_notice` System row in the owner's chat (§12)
     host_project_chat.py — Parent-owner input and exact addressed output in canonical projects (§12)
+    discord_routing.py — Owner `POST /api/owner/route-to-discord` toggle and Host Service `/chat/discord-alerts` outbox (§4, §12)
     history.py, history_deliveries.py — Shared Chat room/quiz/media/review/terminal/receipt projection, cost-breakdown factories; delivery rows' `msg_type`
     history_paging.py, history_chronology.py — a room's own pages over the dialogue store, frozen room-bound cursors, gaps, the import frontier, a Project's `latest_arrival`; no stored history copy (§3 History reads)
     cost_breakdown.py — Ledger-derived dashboard buckets and root-task detail over the same physical-attempt authority

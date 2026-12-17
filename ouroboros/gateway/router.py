@@ -171,6 +171,7 @@ def collect_routes(
     from ouroboros.gateway import desktop_autostart as desktop_host
     from ouroboros.gateway.onboarding_host import api_onboarding_attempt, api_onboarding_bootstrap, onboarding_page
     from ouroboros.gateway.owner_effort import api_owner_effort_range, api_owner_subagents_mode, api_owner_primary_model
+    from ouroboros.gateway.discord_routing import api_owner_route_to_discord
     from ouroboros.gateway.safety_settings import api_owner_safety_rules, api_owner_safety_model, api_owner_safety_mode
     from ouroboros.gateway.settings import (
         api_acknowledge_capability,
@@ -261,6 +262,7 @@ def collect_routes(
         Route("/api/owner/compact-context", endpoint=api_owner_compact_context, methods=["POST"]),
         Route("/api/owner/effort-range", endpoint=api_owner_effort_range, methods=["POST"]),
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
+        Route("/api/owner/route-to-discord", endpoint=api_owner_route_to_discord, methods=["POST"]),
         Route("/api/owner/primary-model", endpoint=api_owner_primary_model, methods=["GET", "POST"]),
         Route("/api/owner/safety-mode", endpoint=api_owner_safety_mode, methods=["POST"]),
         Route("/api/owner/safety-rules", endpoint=api_owner_safety_rules, methods=["POST"]),

@@ -253,6 +253,7 @@ from ouroboros.context_runtime_facts import (  # noqa: E402,F401 — re-exported
     snapshot_labelled,
     _delegation_capability_fact,
     _project_room_fact,
+    discord_routing_fact,
     _queue_context_fact,
     _runtime_budget_info,
     task_execution_clock_fact,
@@ -550,6 +551,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     _room_fact = _project_room_fact(task) if not declared or task.get("project_id") else None
     if _room_fact:
         runtime_data["project_room"] = _room_fact
+    if not declared:
+        runtime_data["discord_routing"] = discord_routing_fact(task)
     # v6.60.0 answer protocol (quiz 16b, C+B): the FINAL ANSWER marker doctrine moved
     # OUT of SYSTEM.md into a per-task contract field. Only a task whose contract
     # declares answer_protocol="final_answer_line" (bench adapters, exact-match

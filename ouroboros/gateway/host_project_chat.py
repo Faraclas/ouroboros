@@ -44,7 +44,8 @@ def project_view(root, project_id):
         raise ValueError('Unknown project')
     return {key: row[key] for key in ('id', 'chat_id', 'lifecycle')} | {
         'routing_incarnation': project_incarnation(row),
-        'external_conversation_name': conversation_name(row)}
+        'external_conversation_name': conversation_name(row),
+        'route_to_discord': row.get('route_to_discord') is True}
 
 
 def admit_project_input(root, skill, body):

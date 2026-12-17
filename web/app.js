@@ -18,6 +18,7 @@ import { startVoice } from './modules/voice_controls.js';
 import { createNotificationActivation, getNotifier } from './modules/notifications.js';
 import { showToast } from './modules/toast.js';
 import { apiClient } from './modules/api_client.js';
+import { createSidebarDiscordToggle } from './modules/discord_routing.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
 
 import { initLogs } from './modules/logs.js';
@@ -106,10 +107,10 @@ const primarySidebar = document.getElementById('primary-sidebar');
 // The phone shell's motion between places (shell_motion.js): presentation only.
 const shellMotion = createShellMotion({ content: document.getElementById('content'),
     isStack: () => isStackLayout() });
-// The places come from the one registry (pages.js): Main into the pinned head, the tools into the foot that
-// follows the Projects, before the version. Nothing below looks a row up before this.
+// Places from pages.js: Main in pinned head, tools + Route-to-Discord toggle in foot above art.
 primarySidebar?.querySelector('.sidebar-head')?.insertAdjacentHTML('beforeend', renderNavRows('head'));
 primarySidebar?.querySelector('.viper-sidebar-art')?.insertAdjacentHTML('beforebegin', renderNavRows('foot'));
+const sidebarDiscordToggle = createSidebarDiscordToggle({ sidebar: primarySidebar, api: apiClient, onChanged: () => refreshProjectsNav(true), showToast });
 measurePinnedBars(primarySidebar);  // a short window's row scroll margin under its pinned head and foot
 const navProjectsHeader = primarySidebar?.querySelector('.nav-projects-header');
 if (navProjectsHeader) navProjectsHeader.innerHTML = renderProjectsHeader();
@@ -529,6 +530,7 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     renderProjectsNav(data.projects || lastProjectRows,
         data.project_chat_ids ?? (data.projects ? undefined : Array.from(state.projectChatIds)), projectActivityIndex);
     if (data.task_bindings) applyTaskBindings(data.task_bindings);  // null: unchanged, never filled here
+    if (typeof data.route_to_discord === 'boolean') sidebarDiscordToggle?.update(data.route_to_discord);
     hydrateOpenChatsFromState(data, requestedAt, generation);
     evolution?.hydrateStateSnapshot(data);
     panes.update(data);
@@ -1560,9 +1562,7 @@ window.addEventListener('pagehide', (event) => {
     telegramHost.dispose();
     disposeDrawerDrag();
     disposeProjectRowGesture();
-    panes.destroy();
-    disposePanelSizing();
-    disposeMobileKeyboard();
+    panes.destroy(); sidebarDiscordToggle?.destroy(); disposePanelSizing(); disposeMobileKeyboard();
     for (const inst of projectInstances.values()) inst.destroy();
 });
 loadVersion();

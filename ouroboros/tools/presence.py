@@ -27,6 +27,18 @@ def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", **par
             result = {"place": place_view(root, get_place(root, place_id))}
         elif action == "connect":
             result = {"place": place_view(root, connect_declared_place(root, **params))}
+        elif action == "set_route_to_discord":
+            if not owner:
+                return _publish_tool_result(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED",
+                    text="Only your human switches Route to Discord, on the UI toggle or by a word in Main."))
+            from ouroboros.discord_routing import set_route_to_discord
+
+            result = set_route_to_discord(
+                root,
+                params.get("enabled"),
+                project_id=str(params.get("project_id") or "").strip(),
+                broadcast=True,
+            )
         else:
             saved = edit_place(root, place_id, action, author=author, **params)
             result = {"place": place_view(root, saved)} if saved else {}
@@ -67,12 +79,16 @@ def get_tools() -> list[ToolEntry]:
         "description": "Inspect places and their connector choices; edit state, wakes, notes, folder or model. "
                        "Only your human switches a place to Active, on its sheet or by a word in Main; propose it there. "
                        "Only an owner-door turn may confirm an owner account. A folder is an address, not a fence. "
-                       "Connect starts Silent using the installed connector's declaration; disconnect keeps room history.",
+                       "Connect starts Silent using the installed connector's declaration; disconnect keeps room history. "
+                       "Use set_route_to_discord(enabled=true|false, project_id?) to toggle Main (+ all active projects) "
+                       "or override a single project's Route-to-Discord flag.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "inspect", "connect", "disconnect", "set_state",
                 "add_wake", "remove_wake", "add_note", "remove_note", "set_working_folder", "set_model",
-                "confirm_owner_account", "revoke_owner_account"]},
+                "confirm_owner_account", "revoke_owner_account", "set_route_to_discord"]},
             "place_id": {"type": "string"}, "connector": {"type": "string"},
+            "enabled": {"type": "boolean", "description": "For set_route_to_discord: true or false."},
+            "project_id": {"type": "string", "description": "For set_route_to_discord: omit/empty to toggle Main and all active projects, or name one project to override independently."},
             "account_id": {"type": "string"}, "conversation_id": {"type": "string"},
             "state": {"type": "string", "enum": ["active", "silent", "paused"]},
             "fact": {"type": "string", "description": "A core wake fact or signal.<slug> declared by this live connector."},

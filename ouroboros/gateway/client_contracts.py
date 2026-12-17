@@ -315,6 +315,20 @@ class OwnerSubagentsModeRequest(TypedDict):
     project_id: NotRequired[str]
 
 
+class OwnerRouteToDiscordRequest(TypedDict):
+    enabled: bool
+    project_id: NotRequired[str]
+
+
+class OwnerRouteToDiscordResponse(TypedDict):
+    ok: bool
+    enabled: bool
+    route_to_discord: bool
+    project_id: str
+    updated_projects: NotRequired[List[str]]
+    project: NotRequired[ProjectEntry]
+
+
 class OwnerSafetyModeRequest(TypedDict):
     kind: NotRequired[Literal["your_work", "consciousness"]]
     mode: Literal["full", "light", "off"]
@@ -584,6 +598,7 @@ class ProjectEntry(TypedDict, total=False):
     deleting_at: str
     admission_closed_at: str
     pinned: bool  # absent on legacy rows means unpinned; no routing/activity effect
+    route_to_discord: bool  # default False; Main toggle updates all active projects, per-project overrides independently
     cognition: ProjectCognition
     provenance: str
     cleanup_allowed: NotRequired[bool]
@@ -782,6 +797,7 @@ class ProjectUpdateRequest(TypedDict, total=False):
 
     name: str  # 1 to 80 characters
     pinned: bool
+    route_to_discord: bool
     parent_id: str  # parent-only edit; empty moves to root
     description: str
     notes: str

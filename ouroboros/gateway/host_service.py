@@ -448,6 +448,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_wake_facts": list(WAKE_FACTS),
                          "presence_wake_signals": 1,
                          "presence_identity": 1,
+                         "discord_alerts_version": 1,
                          "notify_version": NOTIFY_VERSION})
 
 
@@ -1305,6 +1306,7 @@ def create_host_service_app(
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
     from ouroboros.gateway.host_project_chat import project_lookup, project_input
+    from ouroboros.gateway.discord_routing import api_host_discord_alerts
 
     app = Starlette(
         routes=[
@@ -1314,6 +1316,7 @@ def create_host_service_app(
             Route("/chat/inject", _api_chat_inject, methods=["POST"]),
             Route("/chat/projects/{project_id}", project_lookup, methods=["GET"]),
             Route("/chat/project", project_input, methods=["POST"]),
+            Route("/chat/discord-alerts", api_host_discord_alerts, methods=["GET", "POST"]),
             Route("/chat/operations/{operation_ref:path}", _api_chat_operation, methods=["GET"]),
             Route("/chat/cancel", _api_chat_cancel, methods=["POST"]),
             Route("/chat/decision", _api_chat_decision, methods=["POST"]),

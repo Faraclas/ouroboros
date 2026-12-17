@@ -139,11 +139,12 @@ def test_pin_contract_is_optional_partial_and_mirrored_in_jsdoc(pin_client):
     assert len(answered) == 1
     update = schemas["ProjectUpdateRequest"]
     assert set(update["properties"]) == {
-        "name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
+        "name", "pinned", "route_to_discord", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
         "external_conversation_name", "expected_conversation_name",
     }
     assert update["properties"]["name"] == {"type": "string"}
     assert update["properties"]["pinned"] == {"type": "boolean"}
+    assert update["properties"]["route_to_discord"] == {"type": "boolean"}
     assert update["properties"]["working_dir"] == {"type": "string"}
     assert update["properties"]["expected_location"] == {
         "type": "object", "properties": {"working_dir": {"type": "string"},
@@ -172,13 +173,13 @@ def test_pin_contract_is_optional_partial_and_mirrored_in_jsdoc(pin_client):
     assert re.search(r"@typedef \{Object\} ProjectEntry\b(?:(?!\n \*/).)*?@property \{boolean=\} pinned\b", rows, re.S)
     twin = (WEB_MODULES / "client_contract_types.js").read_text(encoding="utf-8")
     assert _js_typedef_properties(twin, "ProjectUpdateRequest") == {
-        ("string=", "name"), ("boolean=", "pinned"), ("string=", "description"),
+        ("string=", "name"), ("boolean=", "pinned"), ("boolean=", "route_to_discord"), ("string=", "description"),
         ("string=", "notes"), ("ProjectContent=", "expected_content"), ("string=", "parent_id"),
         ("string=", "working_dir"), ("ProjectLocation=", "expected_location"),
         ("string=", "external_conversation_name"), ("string=", "expected_conversation_name"),
     }
     assert set(typing.get_type_hints(ProjectUpdateRequest)) == {
-        "name", "pinned", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
+        "name", "pinned", "route_to_discord", "parent_id", "description", "notes", "expected_content", "working_dir", "expected_location",
         "external_conversation_name", "expected_conversation_name",
     }
     assert not ProjectUpdateRequest.__required_keys__

@@ -337,7 +337,58 @@ def _project_room_fact(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     fact["working_dir_warning"] = _room_note
     except Exception:
         log.debug("Failed to inject project_room working_dir fact", exc_info=True)
+    try:
+        from ouroboros.projects_registry import get_project as _get_project
+
+        _proj_row = _get_project(_DATA_DIR, _room_pid) or {}
+        fact["route_to_discord"] = _proj_row.get("route_to_discord") is True
+    except Exception:
+        log.debug("Failed to inject project_room route_to_discord fact", exc_info=True)
     return fact
+
+
+def discord_routing_fact(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Live Route-to-Discord state for Main or the active Project room."""
+    from ouroboros.config import DATA_DIR as _DATA_DIR, get_route_to_discord
+
+    global_enabled = get_route_to_discord()
+    pid = str(task.get("project_id") or "").strip()
+    if pid:
+        try:
+            from ouroboros.projects_registry import get_project as _get_project
+
+            row = _get_project(_DATA_DIR, pid) or {}
+            project_enabled = row.get("route_to_discord") is True
+        except Exception:
+            project_enabled = False
+        return {
+            "scope": "project",
+            "project_id": pid,
+            "route_to_discord": project_enabled,
+            "global_route_to_discord": global_enabled,
+            "rule": (
+                "Route to Discord is ON for this project: blocking questions and completion/failure alerts "
+                "route to Discord. Use discord-presence project_send (which creates a project thread if none exists) "
+                "when communicating over Discord. Toggle via configure_presence(action='set_route_to_discord', ...)."
+                if project_enabled
+                else "Route to Discord is OFF for this project: stay in regular Ouroboros chat unless asked. "
+                     "Toggle via configure_presence(action='set_route_to_discord', enabled=True, project_id=...) or Main."
+            ),
+        }
+    return {
+        "scope": "main",
+        "route_to_discord": global_enabled,
+        "global_route_to_discord": global_enabled,
+        "rule": (
+            "Route to Discord is ON globally: blocking questions and completion/failure alerts route to Discord. "
+            "Toggling Main via configure_presence(action='set_route_to_discord', enabled=...) updates all active projects; "
+            "pass project_id to override a single project."
+            if global_enabled
+            else "Route to Discord is OFF by default. Toggling Main via "
+                 "configure_presence(action='set_route_to_discord', enabled=True) turns it on globally and for all "
+                 "active projects; pass project_id to toggle a single project."
+        ),
+    }
 
 
 def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dict[str, Any]:

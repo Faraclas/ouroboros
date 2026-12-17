@@ -162,7 +162,9 @@ export function createRoomWork({
     note.hidden = true;
     // The commands a narrow bar keeps in its list (Main's Restart and budget: page_header.js); empty, it takes no room.
     const extras = element('div', 'rw-extras');
-    const projectInfo = asPanel && projectId ? createProjectInfo({ projectId, doc }) : null;
+    const projectInfo = asPanel && projectId
+        ? createProjectInfo({ projectId, doc, stateSnapshots, onRouteChanged: () => void refresh(), showToast })
+        : null;
     if (projectInfo) surface.append(projectInfo.element);
     const composition = element('p', 'rac-composition');
     const historyNote = element('p', 'rac-history-note');
@@ -775,6 +777,7 @@ export function createRoomWork({
         paintTrigger();
         paintNote();
         const snapshot = stateSnapshots?.latest?.();
+        projectInfo?.sync(snapshot);
         const trail = waitTrail.map(target => {
             const current = snapshot?.works?.find(work => work.members?.ids?.includes(target.task_id));
             return { ...target, work_id: current?.work_id || target.work_id,

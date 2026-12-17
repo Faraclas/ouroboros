@@ -879,7 +879,7 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # and its ``task_results/artifacts/<id>/**`` row are unchanged.
 # 436 -> 439: the registry adds staged, seal and restore records. Its committed
 # path was already visible; the existing writer derives its lock from the target.
-EXPECTED_SCAN_PATHS = 439
+EXPECTED_SCAN_PATHS = 441
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

@@ -1548,18 +1548,8 @@ def _close_campaign_after_owner_stop(exclude_task_id: str = "") -> None:
         log.debug("owner-stop campaign close backstop failed", exc_info=True)
 
 
-def reconcile_terminal_task_projections(drive_root, task_id: str) -> None:
-    """One task-done seam for the per-task owner-control projections.
-
-    Each domain keeps its own ``reconcile_terminal`` in its own module
-    (owner_hurry, owner_quiz); this thin coordinator exists so
-    ``supervisor/events.py`` — far past the module size gate — carries one
-    call instead of one try/except block per domain. Every leg is fail-soft:
-    a projection that cannot reconcile never blocks the terminal dispatch.
-    """
-    import logging
-
-    log = logging.getLogger(__name__)
+def reconcile_terminal_task_projections(drive_root, task_id: str, *, task: Any = None, final_task_result: Any = None, task_done_event: Any = None) -> None:
+    """One fail-soft task-done seam for owner-control projections (owner_hurry, owner_quiz, discord alerts)."""
     try:
         # §19.7.2 item 5: a hurry the worker never drained loses the terminal
         # race honestly — not_applied_before_terminal.
@@ -1584,6 +1574,11 @@ def reconcile_terminal_task_projections(drive_root, task_id: str) -> None:
                     wait_for_answer=False)
     except Exception:
         log.debug("owner_quiz terminal reconcile failed for %s", task_id, exc_info=True)
+    try:
+        from ouroboros.discord_routing import maybe_enqueue_root_task_alert
+        maybe_enqueue_root_task_alert(drive_root, str(task_id), task=task, final_task_result=final_task_result, task_done_event=task_done_event)
+    except Exception:
+        log.debug("discord root-task alert enqueue failed for %s", task_id, exc_info=True)
 
 
 # The exact-continuation grant lifecycle (#1196) lives in its own owner module;

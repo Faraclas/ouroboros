@@ -394,17 +394,15 @@ def _settings_flag_enabled(key: str) -> bool:
 
 
 def get_auto_grant_enabled() -> bool:
-    """Return whether reviewed skills should receive requested grants."""
     return _settings_flag_enabled("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS")
 
+def get_route_to_discord() -> bool:
+    return _settings_flag_enabled("OUROBOROS_ROUTE_TO_DISCORD")
 
 def get_trust_native_seeded_skills() -> bool:
-    """Whether built-ins install trusted when the source list has no built-in row (the derived row reads it too)."""
     return _settings_flag_enabled("OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS")
 
-
 def get_starter_skills_turn_on() -> bool:
-    """Whether the build's starter installs request first enablement when ready."""
     return _settings_flag_enabled("OUROBOROS_STARTER_SKILLS_TURN_ON")
 
 

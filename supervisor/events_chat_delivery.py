@@ -757,6 +757,23 @@ def _handle_send_quiz(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "publication_send_failed")
             _log_error(ctx, "send_quiz_error", chat_id=chat_id, error=err)
+        elif evt.get("wait_for_answer") is True:
+            try:
+                from ouroboros.discord_routing import maybe_enqueue_blocking_quiz_alert
+
+                maybe_enqueue_blocking_quiz_alert(
+                    ctx.DRIVE_ROOT,
+                    chat_id=chat_id,
+                    task_id=tid,
+                    quiz_id=qid,
+                    question=str(evt.get("question") or ""),
+                    options=options,
+                    stake=str(evt.get("stake") or ""),
+                    assumption=str(evt.get("assumption") or ""),
+                    wait_for_answer=True,
+                )
+            except Exception:
+                log.debug("Discord blocking-quiz alert enqueue failed for %s/%s", tid, qid, exc_info=True)
     except Exception as exc:
         record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "publication_write_failed")
         _log_error(ctx, "send_quiz_event_error", error=repr(exc))

@@ -781,6 +781,7 @@ class StateResponse(WorkStateFields):
     context_mode_auto_low: bool  # frozen compatibility field, always False (persistent auto-Low is retired)
     effort_range: EffortRange  # the owner's effort range (POST /api/owner/effort-range), the tolerant read
     safety_mode: str
+    route_to_discord: bool
     skills_repo_configured: bool
     github_token_configured: bool
     accounting: Dict[str, Any]

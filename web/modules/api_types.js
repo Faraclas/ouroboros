@@ -43,6 +43,7 @@
  * @property {boolean} context_mode_auto_low  // frozen compatibility field; always false
  * @property {EffortRange} effort_range  // the owner's effort range (POST /api/owner/effort-range), the tolerant read
  * @property {string} safety_mode
+ * @property {boolean} route_to_discord
  * @property {boolean} skills_repo_configured
  * @property {boolean} github_token_configured
  * @property {Object} accounting  // physical-attempt ledger projection
@@ -763,6 +764,7 @@
  * @property {string=} description
  * @property {string=} notes
  * @property {boolean=} pinned  // absent on legacy rows means unpinned
+ * @property {boolean=} route_to_discord  // default false; Main toggle updates all active projects
  * @property {number=} chat_id
  * @property {string=} working_dir
  * @property {import('./client_contract_types.js').ProjectLocation=} location

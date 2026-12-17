@@ -273,6 +273,7 @@ def _view(row: dict, *, include_notes: bool = True, projects: list[dict] | None 
     view = {**row, **_content(row), "external_conversation_name": conversation_name(row), "parent_id": row.get("parent_id", ""), **hierarchy,
             "lifecycle_label": {"active": "active", "deleting": "closing",
                                 "tombstoned": "closed"}[row["lifecycle"]],
+            "route_to_discord": row.get("route_to_discord") is True,
             "resources": resources_for_project(row), "location": project_location(row)}
     view.pop("footprint", None)  # history is opt-in, never catalog/context bulk
     from ouroboros.project_cleanup_context import MANAGED_PROJECT_IDS

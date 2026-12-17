@@ -249,6 +249,7 @@ _SAFETY_MODE_RANK = {"full": 2, "light": 1, "off": 0}
 IMMEDIATE_SETTINGS = frozenset({
     "TOTAL_BUDGET",
     "OUROBOROS_SUBAGENTS_MODE",  # live room rounds/admissions; never a task snapshot authority
+    "OUROBOROS_ROUTE_TO_DISCORD",  # live Discord alert & routing toggle
     # The interface language is read live by the gateway (every /api/ui/i18n read) and by
     # the Telegram skill; a running task's runtime block keeps the tag it started with.
     "OUROBOROS_UI_LANGUAGE",

@@ -625,7 +625,7 @@ async def api_project_update(request: Request) -> JSONResponse:
             from ouroboros import project_management as management
             from ouroboros.gateway._helpers import run_sync_to_completion
 
-            if any(key in body for key in ("name", "pinned", "description", "notes", "expected_content", "working_dir", "expected_location")):
+            if any(key in body for key in ("name", "pinned", "route_to_discord", "description", "notes", "expected_content", "working_dir", "expected_location")):
                 return JSONResponse(
                     {"error": "Save parent_id separately from other Project fields",
                      "reason_code": "invalid_project_parent"}, status_code=400)
@@ -659,7 +659,7 @@ async def api_project_update(request: Request) -> JSONResponse:
             from ouroboros.gateway.client_contracts import ProjectUpdateRequest
             from ouroboros.gateway.schema import validate_ingress
 
-            if "name" in body or "pinned" in body:
+            if "name" in body or "pinned" in body or "route_to_discord" in body:
                 return JSONResponse(
                     {"error": "Save description/notes separately from name or pinned",
                      "reason_code": "invalid_project_content"}, status_code=400)
@@ -693,8 +693,12 @@ async def api_project_update(request: Request) -> JSONResponse:
             if type(body["pinned"]) is not bool:
                 return JSONResponse({"error": "pinned must be a boolean"}, status_code=400)
             updates["pinned"] = body["pinned"]
+        if "route_to_discord" in body:
+            if type(body["route_to_discord"]) is not bool:
+                return JSONResponse({"error": "route_to_discord must be a boolean"}, status_code=400)
+            updates["route_to_discord"] = body["route_to_discord"]
         if not updates:
-            return JSONResponse({"error": "name or pinned is required"}, status_code=400)
+            return JSONResponse({"error": "name, pinned, or route_to_discord is required"}, status_code=400)
         entry = update_project(drive_root, project_id, **updates)
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)

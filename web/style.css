@@ -257,6 +257,17 @@ body.resizing-panels { user-select: none; }
 html[data-layout="stack"] .resize-handle { display: none; }
 
 /* The version is a readable fact in the meta ink (owner Q6=A), beside the update capsule. */
+.sidebar-discord-route {
+    display: flex;
+    align-items: center;
+    padding: var(--space-1) var(--space-2) var(--space-2);
+}
+.sidebar-discord-route .viper-discord-switch {
+    width: 100%;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: var(--radius-inner);
+}
 #nav-version {
     display: block;
     font-size: var(--type-meta);

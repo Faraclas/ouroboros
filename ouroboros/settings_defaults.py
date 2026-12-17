@@ -225,11 +225,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUBAGENT_PRESET_RECEIPT": "",
     "OUROBOROS_ONBOARDING_COMPLETED_AT": "",
     "OUROBOROS_ONBOARDING_ATTEMPT_ID": "",
-    # Pre-commit review enforcement: advisory | blocking
-    "OUROBOROS_REVIEW_ENFORCEMENT": "advisory",
-    # Auto-grant reviewed-skill requests by default; grants stay bound to the
-    # reviewed content hash and editing a skill still invalidates them.
+    "OUROBOROS_REVIEW_ENFORCEMENT": "advisory",  # advisory | blocking
+    # Auto-grant reviewed-skill requests by default; grants stay bound to the reviewed content hash.
     "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true",
+    "OUROBOROS_ROUTE_TO_DISCORD": "false",  # Phase 1 Route to Discord: global default (False)
     # Trust of the built-in source while no source list is saved (its derived row): true installs the bundled
     # skills with basis trusted (exact bytes only; any edit leaves the release), false reviews them like a
     # review-each source. A saved list's built-in row decides instead (skill_builtin.builtin_trust).

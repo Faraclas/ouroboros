@@ -1037,6 +1037,7 @@ async def api_state(request: Request) -> JSONResponse:
     try:
         from ouroboros.config import (
             get_context_mode,
+            get_route_to_discord,
             get_runtime_mode,
             get_safety_mode,
             get_skills_repo_path,
@@ -1104,6 +1105,7 @@ async def api_state(request: Request) -> JSONResponse:
             "context_mode_auto_low": False,
             "effort_range": effort_range(),  # the owner's range, the tolerant read
             "safety_mode": get_safety_mode(),
+            "route_to_discord": get_route_to_discord(),
             "skills_repo_configured": bool(get_skills_repo_path()),
             "github_token_configured": snap["github_token_configured"],
             "accounting": {
