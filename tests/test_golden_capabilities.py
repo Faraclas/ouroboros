@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import types
 
 import pytest
@@ -230,6 +231,239 @@ def test_vcs_restore_directory_with_only_unprotected_dirty_files_restores(repo_c
     assert "RESTORE_BLOCKED" not in result and "RESTORE_ERROR" not in result
     assert (repo / "docs" / "guide.md").read_text(encoding="utf-8") == "original\n"
     assert not (repo / "docs" / "scratch.tmp").exists()
+
+
+def test_scoped_undo_mixed_paths_leaves_unselected_index_and_worktree_alone(repo_ctx):
+    from ouroboros.tools import git as git_mod
+
+    repo = pathlib.Path(repo_ctx.repo_dir)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo)
+
+    tracked = repo / "tracked.txt"
+    outside = repo / "outside.txt"
+    added = repo / "added.txt"
+    outside_added = repo / "outside_added.txt"
+    loose = repo / "loose.txt"
+    ignored = repo / "keep.log"
+    protected = repo / "BIBLE.md"
+    (repo / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    for path in (tracked, outside, protected):
+        path.write_bytes(b"committed")
+    git("add", ".")
+    git("commit", "-qm", "baseline")
+    for path in (tracked, outside, added, outside_added):
+        path.write_bytes(b"staged")
+    git("add", ".")
+    for path in (tracked, outside, added, outside_added, loose, ignored, protected):
+        path.write_bytes(b"working")
+    selected = [tracked.name, added.name, loose.name, ignored.name]
+    before = git("write-tree")
+    preview = git_mod._restore_to_head(repo_ctx, paths=selected)
+    assert "confirm=true" in preview
+    assert added.name in preview and loose.name in preview
+    assert outside.name not in preview and outside_added.name not in preview
+    blocked = git_mod._restore_to_head(repo_ctx, confirm=True, paths=[*selected, protected.name])
+    assert "RESTORE_BLOCKED" in blocked
+    assert git("write-tree") == before
+    assert all(p.read_bytes() == b"working" for p in (tracked, outside, added, outside_added, loose, ignored, protected))
+
+    result = git_mod._restore_to_head(repo_ctx, confirm=True, paths=selected)
+    assert "Restored" in result, result
+    assert tracked.read_bytes() == git("show", ":tracked.txt") == b"committed"
+    assert git("ls-files", "--", added.name, loose.name) == b""
+    assert not added.exists() and not loose.exists()
+    assert ignored.read_bytes() == b"working"
+    assert outside.read_bytes() == outside_added.read_bytes() == protected.read_bytes() == b"working"
+    assert git("show", ":outside.txt") == git("show", ":outside_added.txt") == b"staged"
+
+    # Changing ignore rules via a staged .gitignore must NOT expose files that
+    # were ignored during preview/protection checks to deletion by git clean.
+    (repo / ".gitignore").write_text("*.log\nnotes.tmp\n", encoding="utf-8")
+    git("add", ".gitignore")
+    notes = repo / "notes.tmp"
+    notes.write_bytes(b"ignored-during-preview")
+    drop = repo / "drop.tmp"
+    drop.write_bytes(b"untracked-drop")
+    ig_preview = git_mod._restore_to_head(repo_ctx, confirm=False, paths=[".gitignore", "notes.tmp", "drop.tmp"])
+    assert ".gitignore" in ig_preview and "drop.tmp" in ig_preview and "notes.tmp" not in ig_preview
+    ig_res = git_mod._restore_to_head(repo_ctx, confirm=True, paths=[".gitignore", "notes.tmp", "drop.tmp"])
+    assert "Restored 3 path(s)" in ig_res, ig_res
+    assert notes.read_bytes() == b"ignored-during-preview"
+    assert not drop.exists()
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == "*.log\n"
+
+
+def test_scoped_and_full_undo_handle_staged_new_only_untracked_only_and_empty_head(repo_ctx):
+    from ouroboros.tools import git as git_mod
+
+    repo = pathlib.Path(repo_ctx.repo_dir)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo)
+
+    # Empty root commit + untracked file: full restore must succeed without error.
+    git("commit", "--allow-empty", "-qm", "empty-root")
+    untracked_only = repo / "solo_untracked.txt"
+    untracked_only.write_bytes(b"u")
+    res_empty = git_mod._restore_to_head(repo_ctx, confirm=True)
+    assert "Working directory matches HEAD." in res_empty, res_empty
+    assert not untracked_only.exists()
+
+    # Baseline tracked file + staged-new-only + untracked-only + AD/AM staged-new + full restore with staged-new.
+    base = repo / "base.txt"
+    base.write_bytes(b"base")
+    git("add", "base.txt")
+    git("commit", "-qm", "base")
+
+    # 1. Scoped restore of ONLY a newly staged file (and AD staged-new deleted on disk),
+    # confirming preview shows the AD index-only entry without mutating the index.
+    staged_only = repo / "new_only.txt"
+    staged_deleted = repo / "new_ad.txt"
+    staged_only.write_bytes(b"s1")
+    staged_deleted.write_bytes(b"s2")
+    git("add", "new_only.txt", "new_ad.txt")
+    staged_deleted.unlink()
+    ad_preview = git_mod._restore_to_head(repo_ctx, confirm=False, paths=["new_ad.txt"])
+    assert "AD new_ad.txt" in ad_preview and "confirm=true" in ad_preview, ad_preview
+    assert git("show", ":new_ad.txt") == b"s2"
+    res_staged = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["new_only.txt", "new_ad.txt"])
+    assert "Restored 2 path(s)" in res_staged, res_staged
+    assert not staged_only.exists() and not staged_deleted.exists()
+    assert git("ls-files", "--", "new_only.txt", "new_ad.txt") == b""
+
+    # 2. Scoped restore of ONLY an untracked file, plus unmatched typo path stays honest
+    solo = repo / "only_loose.txt"
+    solo.write_bytes(b"loose")
+    unmatched = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["does_not_exist.txt"])
+    assert "Nothing to restore" in unmatched, unmatched
+    assert solo.exists()
+    res_loose = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["only_loose.txt"])
+    assert "Restored 1 path(s)" in res_loose, res_loose
+    assert not solo.exists()
+
+    # 3. Full restore (paths=None) removes a newly staged file too
+    full_new = repo / "full_staged.txt"
+    full_new.write_bytes(b"staged")
+    git("add", "full_staged.txt")
+    res_full = git_mod._restore_to_head(repo_ctx, confirm=True)
+    assert "Working directory matches HEAD." in res_full, res_full
+    assert not full_new.exists()
+    assert git("status", "--porcelain") == b""
+
+
+def test_scoped_undo_keeps_pathspec_selector_semantics_and_honest_nested_repo_skip(repo_ctx):
+    from ouroboros.tools import git as git_mod
+
+    repo = pathlib.Path(repo_ctx.repo_dir)
+
+    def git(*args, cwd=repo):
+        return subprocess.check_output(["git", *args], cwd=cwd)
+
+    (repo / "doc1").mkdir()
+    (repo / "doc1" / "keep.txt").write_bytes(b"committed-descendant")
+    git("add", ".")
+    git("commit", "-qm", "dir-baseline")
+
+    # Stage replacing directory doc1/ with regular file doc1.
+    git("rm", "-rq", "doc1")
+    (repo / "doc1").write_bytes(b"staged-file")
+    git("add", "doc1")
+
+    # Wildcard doc? matches only staged file doc1, NOT HEAD descendant doc1/keep.txt.
+    res_glob = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["doc?"])
+    assert "Restored 1 path(s)" in res_glob, res_glob
+    assert not (repo / "doc1").exists()
+    assert git("status", "--porcelain=v1").decode("utf-8").strip() == "D  doc1/keep.txt"
+
+    # Explicit doc1 still restores the directory and its committed descendant.
+    (repo / "doc1").write_bytes(b"staged-file")
+    git("add", "doc1")
+    res_dir = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["doc1"])
+    assert "Restored 1 path(s)" in res_dir, res_dir
+    assert (repo / "doc1" / "keep.txt").read_bytes() == b"committed-descendant"
+    assert git("status", "--porcelain=v1") == b""
+
+    # Untracked nested Git repository is preserved by git clean -fd and reported as RESTORE_PARTIAL.
+    nested = repo / "nested_repo"
+    nested.mkdir()
+    git("init", "-q", cwd=nested)
+    git("config", "user.email", "t@example.com", cwd=nested)
+    git("config", "user.name", "T", cwd=nested)
+    (nested / "child.txt").write_bytes(b"nested-work")
+    git("add", ".", cwd=nested)
+    git("commit", "-qm", "nested-init", cwd=nested)
+
+    ordinary = repo / "plain_untracked.txt"
+    ordinary.write_bytes(b"plain")
+    res_ordinary = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["plain_untracked.txt"])
+    assert "Restored 1 path(s)" in res_ordinary, res_ordinary
+    assert not ordinary.exists() and (nested / "child.txt").exists()
+
+    res_nested = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["nested_repo"])
+    assert "RESTORE_PARTIAL" in res_nested and "nested_repo/" in res_nested, res_nested
+    assert (nested / "child.txt").read_bytes() == b"nested-work"
+
+    # Staging the nested checkout as a gitlink and restoring it removes the
+    # gitlink from the index and still reports RESTORE_PARTIAL for the surviving checkout.
+    git("add", "nested_repo")
+    res_gitlink = git_mod._restore_to_head(repo_ctx, confirm=True, paths=["nested_repo"])
+    assert "RESTORE_PARTIAL" in res_gitlink and "nested_repo/" in res_gitlink, res_gitlink
+    assert git("ls-files", "--cached", "--", "nested_repo") == b""
+    assert (nested / "child.txt").read_bytes() == b"nested-work"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames are UTF-16, not arbitrary POSIX bytes")
+def test_vcs_restore_preview_renders_non_utf8_filename_bytes(repo_ctx):
+    import os
+    from ouroboros.tools import git as git_mod
+
+    repo = pathlib.Path(repo_ctx.repo_dir)
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "root"], cwd=repo, check=True)
+    raw_path = os.path.join(os.fsencode(str(repo)), b"bad\xffbyte.txt")
+    try:
+        with open(raw_path, "wb") as fh:
+            fh.write(b"raw")
+    except OSError as exc:
+        pytest.skip(f"filesystem rejects non-UTF-8 filename bytes: {exc}")
+    try:
+        byte_preview = git_mod._restore_to_head(repo_ctx, confirm=False)
+        assert "bad\\377byte.txt" in byte_preview and "confirm=true" in byte_preview, byte_preview
+        assert "RESTORE_ERROR" not in byte_preview
+    finally:
+        if os.path.exists(raw_path):
+            os.unlink(raw_path)
+
+
+def test_scoped_undo_blocks_newly_staged_protected_path_before_mutating_batch(repo_ctx):
+    from ouroboros.tools import git as git_mod
+
+    repo = pathlib.Path(repo_ctx.repo_dir)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo)
+
+    ordinary = repo / "ordinary.txt"
+    ordinary.write_bytes(b"committed")
+    git("add", "ordinary.txt")
+    git("commit", "-qm", "baseline")
+
+    ordinary.write_bytes(b"edited")
+    (repo / "ouroboros" / "contracts").mkdir(parents=True)
+    staged_contract = repo / "ouroboros" / "contracts" / "new_contract.py"
+    staged_contract.write_bytes(b"CONTRACT = 1\n")
+    git("add", "ouroboros/contracts/new_contract.py")
+    before_tree = git("write-tree")
+
+    blocked = git_mod._restore_to_head(
+        repo_ctx, confirm=True, paths=["ordinary.txt", "ouroboros/contracts"],
+    )
+    assert "RESTORE_BLOCKED" in blocked
+    assert "ouroboros/contracts/new_contract.py" in blocked
+    assert ordinary.read_bytes() == b"edited"
+    assert staged_contract.read_bytes() == b"CONTRACT = 1\n"
+    assert git("write-tree") == before_tree
 
 
 # ---------------------------------------------------------------------------

@@ -223,7 +223,16 @@ def test_cherry_pick_conflict_keeps_earlier_effects(invoke, monkeypatch, earlier
 
 
 @pytest.mark.parametrize("paths", [None, ["changed.txt"]])
-def test_restore_partial_keeps_checkout_effect_and_target_receipt(invoke, tmp_path, monkeypatch, paths):
+@pytest.mark.parametrize(
+    ("clean_stdout", "expected_marker", "expected_code"),
+    [
+        ("Removing scratch.tmp\n", "RESTORE_PARTIAL", "TOOL_ERROR"),
+        ("Skipping repository sub/nested\n", "RESTORE_ERROR", "LEGACY_TOOL_ERROR"),
+    ],
+)
+def test_restore_partial_keeps_checkout_effect_and_target_receipt(
+    invoke, tmp_path, monkeypatch, paths, clean_stdout, expected_marker, expected_code,
+):
     from ouroboros.tools import git, git_vcs_ops
     # repository_path is ResolvedResourceBinding's default: no nested repository was selected.
     binding = SimpleNamespace(root="active_workspace", base_path=tmp_path, repository_path=None)
@@ -232,17 +241,26 @@ def test_restore_partial_keeps_checkout_effect_and_target_receipt(invoke, tmp_pa
     monkeypatch.setattr("ouroboros.tools.review_helpers.list_changed_paths_from_git_status", lambda *a, **k: ["changed.txt"])
     calls = []
 
-    def command(args, **kwargs):
-        calls.append(args)
-        if args[1] == "clean":
-            raise RuntimeError("cleanup failed")
-        assert args[1] == "checkout"
-        return ""
+    def resolve_specs(repo_dir, pathspecs=None):
+        return pathspecs or ["."]
 
+    def command(args, **kwargs):
+        calls.append(("cmd", args))
+        assert args[1] == "clean"
+        return clean_stdout
+
+    def restore_specs(repo_dir, specs):
+        calls.append(("restore", specs))
+        raise RuntimeError("restore failed")
+
+    monkeypatch.setattr(git_vcs_ops, "_resolve_tracked_restore_specs", resolve_specs)
+    monkeypatch.setattr(git_vcs_ops, "_restore_tracked_specs", restore_specs)
     monkeypatch.setattr(git, "run_cmd", command)
     result = invoke(git_vcs_ops._restore_to_head, confirm=True, paths=paths, root="active_workspace")
-    assert result.code == "TOOL_ERROR" and len(calls) == 2
-    assert "RESTORE_PARTIAL" in result.text and "VCS target: root=active_workspace" in result.text
+    assert result.code == expected_code and len(calls) == 2
+    assert expected_marker in result.text and "VCS target: root=active_workspace" in result.text
+    if expected_marker == "RESTORE_ERROR":
+        assert "untracked files removed" not in result.text
     assert "operation_outcome" not in result.meta
 
 

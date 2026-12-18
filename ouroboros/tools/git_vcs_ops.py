@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import pathlib
 import posixpath
+import subprocess
 from typing import List, Optional
 
 from ouroboros.git_observation import numstat_paths
@@ -248,6 +249,114 @@ def _pull_from_remote(
         return f"⚠️ PULL_ERROR: {_sanitize_git_error(str(e))}"
 
 
+def _resolve_tracked_restore_specs(
+    repo_dir: pathlib.Path,
+    pathspecs: Optional[List[str]] = None,
+) -> List[str]:
+    """Return the caller pathspecs (or ``["."]`` when unscoped) that match HEAD or index.
+
+    Preserves the caller's original pathspec semantics (instead of replaying
+    expanded file names as recursive pathspecs), validates HEAD before any
+    mutation, and uses ``"."`` for unscoped whole-repo restore so Git scans
+    linearly. Returns ``[]`` when no HEAD/index entry matches (e.g., an
+    untracked-only scope or an empty-tree HEAD).
+    """
+    from ouroboros.git_observation import host_git_env
+
+    env = host_git_env()
+
+    def _ls_files(specs: Optional[List[str]]) -> bytes:
+        cmd = ["git", "ls-files", "--cached", "--with-tree=HEAD", "-z"]
+        if specs:
+            cmd.extend(["--", *specs])
+        proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, timeout=60, env=env)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"git ls-files failed (exit {proc.returncode})")
+        return proc.stdout
+
+    raw = _ls_files(pathspecs)
+    if not raw:
+        return []
+    if not pathspecs:
+        return ["."]
+    if len(pathspecs) == 1:
+        return list(pathspecs)
+    matched_paths = {p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p}
+    restore_specs: List[str] = []
+    for spec in pathspecs:
+        if (
+            spec == "."
+            or spec in matched_paths
+            or any(p.startswith(spec + "/") for p in matched_paths)
+            or bool(_ls_files([spec]))
+        ):
+            restore_specs.append(spec)
+    return restore_specs
+
+
+def _restore_tracked_specs(
+    repo_dir: pathlib.Path,
+    restore_specs: List[str],
+) -> None:
+    """Restore *restore_specs* in both index and worktree to match HEAD."""
+    from ouroboros.git_observation import host_git_env
+
+    if not restore_specs:
+        return
+    restore_proc = subprocess.run(
+        ["git", "restore", "--source=HEAD", "--staged", "--worktree", "--", *restore_specs],
+        cwd=str(repo_dir),
+        capture_output=True,
+        timeout=120,
+        env=host_git_env(),
+    )
+    if restore_proc.returncode != 0:
+        err = (restore_proc.stderr or restore_proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or f"git restore failed (exit {restore_proc.returncode})")
+
+
+def _surviving_untracked_gitlinks(
+    repo_dir: pathlib.Path,
+    candidate_gitlinks: List[str],
+) -> List[str]:
+    """Return paths from *candidate_gitlinks* that left the index and still exist on disk."""
+    from ouroboros.git_observation import host_git_env
+
+    existing = [p for p in candidate_gitlinks if (repo_dir / p).exists()]
+    if not existing:
+        return []
+    proc = subprocess.run(
+        ["git", "ls-files", "--cached", "-z", "--", *existing],
+        cwd=str(repo_dir),
+        capture_output=True,
+        timeout=60,
+        env=host_git_env(),
+    )
+    if proc.returncode != 0:
+        return [p.rstrip("/") + "/" for p in existing]
+    still_indexed = {p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\0") if p}
+    return [p.rstrip("/") + "/" for p in existing if p not in still_indexed]
+
+
+def _porcelain_preview(
+    repo_dir: pathlib.Path,
+    pathspecs: Optional[List[str]] = None,
+) -> List[str]:
+    """Return byte-safe C-quoted two-column porcelain lines (staged + worktree + untracked)."""
+    from ouroboros.git_observation import host_git_env
+
+    cmd = ["git", "-c", "core.quotePath=true", "status", "--porcelain=v1", "--untracked-files=all"]
+    if pathspecs:
+        cmd.extend(["--", *pathspecs])
+    proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, timeout=60, env=host_git_env())
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or f"git status failed (exit {proc.returncode})")
+    decoded = proc.stdout.decode("utf-8", errors="backslashreplace")
+    return [line for line in decoded.splitlines() if line]
+
+
 def _restore_to_head(ctx: ToolContext, confirm: bool = False,
                      paths: Optional[List[str]] = None,
                      root: str = "system_repo",
@@ -288,32 +397,9 @@ def _restore_to_head(ctx: ToolContext, confirm: bool = False,
     if paths and not normalized_paths:
         return _vcs_validation_refusal(ctx, _git()._vcs_result("⚠️ RESTORE_ERROR: No valid paths provided.", binding))
     repo_dir = binding.base_path
-    try:
-        # NUL-delimited porcelain via the shared review helper: run_cmd() strips
-        # its stdout, and a worktree-only modification renders as " M path", so
-        # the stripped first line lost its leading space and the column-based
-        # line parser dropped the first CHARACTER of that path — the protected
-        # gate then judged "IBLE.md" while the restore acted on BIBLE.md.
-        from ouroboros.tools.review_helpers import list_changed_paths_from_git_status
-
-        dirty_files = list_changed_paths_from_git_status(
-            pathlib.Path(repo_dir), include_sources_for_renames=True,
-        )
-    except Exception as e:
-        return _git()._vcs_result(f"⚠️ RESTORE_ERROR: git status failed: {e}", binding)
-    if not dirty_files:
-        return _git()._vcs_result("Nothing to restore — working directory is already clean.", binding)
     targets_system = _git().binding_targets_system_repo(ctx, binding)
-    affected_protected = _git().protected_paths_in(dirty_files) if targets_system else []
     if normalized_paths and targets_system:
-        # A pathspec is not a path: git expands directories, fnmatch wildcards,
-        # and "." to a FILE SET, so judging the requested string alone let
-        # `paths=["."]`, `["ouroboros"]`, or `["ouroboros/safety.*"]` reach dirty
-        # protected files past a gate that only knew exact names. Judge the
-        # damage set instead: the files this restore would actually mutate —
-        # dirty tracked matches (checkout reverts them) and untracked matches
-        # (`git clean -fd` deletes them) — resolved by git itself from the SAME
-        # pathspecs the action below consumes.
+        # Judge exact protected pathspecs immediately, before scanning status.
         for norm in normalized_paths:
             if _git().is_protected_runtime_path(norm):
                 return _git()._vcs_result(
@@ -321,97 +407,153 @@ def _restore_to_head(ctx: ToolContext, confirm: bool = False,
                     "Protected core/contract/release paths must be changed through reviewed commits.",
                     binding,
                 )
-        try:
-            # The SAME pathspec-scoped porcelain the dirty set came from — not
-            # `git ls-files`, which resolves against the index and so cannot see
-            # a STAGED deletion or rename-away of a protected file (the path is
-            # gone from the index but `checkout HEAD -- .` would resurrect it,
-            # discarding the protected staged change). Porcelain lists staged
-            # deletes, rename sources, and untracked files alike.
-            from ouroboros.tools.review_helpers import list_changed_paths_from_git_status
+    try:
+        # NUL-delimited porcelain via the shared review helper: run_cmd() strips
+        # its stdout, and a worktree-only modification renders as " M path", so
+        # the stripped first line lost its leading space and the column-based
+        # line parser dropped the first CHARACTER of that path — the protected
+        # gate then judged "IBLE.md" while the restore acted on BIBLE.md.
+        # Scope directly to normalized_paths when provided (avoiding an
+        # unnecessary whole-checkout scan on single-file restores).
+        from ouroboros.tools.review_helpers import list_changed_paths_from_git_status
 
-            scoped_dirty = list_changed_paths_from_git_status(
-                pathlib.Path(repo_dir), normalized_paths,
-                include_sources_for_renames=True,
-            )
-        except Exception as e:
+        dirty_files = list_changed_paths_from_git_status(
+            pathlib.Path(repo_dir),
+            normalized_paths or None,
+            include_sources_for_renames=True,
+        )
+    except Exception as e:
+        return _git()._vcs_result(f"⚠️ RESTORE_ERROR: git status failed: {e}", binding)
+    if not dirty_files:
+        if normalized_paths:
             return _git()._vcs_result(
-                f"⚠️ RESTORE_ERROR: could not resolve pathspec matches: {e}", binding,
-            )
-        damage_protected = sorted({
-            f for f in scoped_dirty if f and _git().is_protected_runtime_path(f)
-        })
-        if damage_protected:
-            return _git()._vcs_result(
-                f"⚠️ RESTORE_BLOCKED: pathspec matches protected file(s) with uncommitted "
-                f"changes: {format_protected_paths(damage_protected)}. "
-                "Protected core/contract/release paths must be changed through reviewed commits.",
+                "Nothing to restore — selected path(s) have no uncommitted changes.",
                 binding,
             )
-    elif affected_protected:
-        return _git()._vcs_result(
-            f"⚠️ RESTORE_BLOCKED: Uncommitted changes touch protected file(s): "
-            f"{format_protected_paths(affected_protected)}. "
-            f"Use paths= to restore specific non-critical files, or resolve manually.",
-            binding,
-        )
+        return _git()._vcs_result("Nothing to restore — working directory is already clean.", binding)
+    if targets_system:
+        if normalized_paths:
+            # A pathspec is not a path: git expands directories, fnmatch wildcards,
+            # and "." to a FILE SET. Judge the resolved damage set from the SAME
+            # pathspecs the restore and clean steps below consume.
+            damage_protected = sorted({
+                f for f in dirty_files if f and _git().is_protected_runtime_path(f)
+            })
+            if damage_protected:
+                return _git()._vcs_result(
+                    f"⚠️ RESTORE_BLOCKED: pathspec matches protected file(s) with uncommitted "
+                    f"changes: {format_protected_paths(damage_protected)}. "
+                    "Protected core/contract/release paths must be changed through reviewed commits.",
+                    binding,
+                )
+        else:
+            affected_protected = _git().protected_paths_in(dirty_files)
+            if affected_protected:
+                return _git()._vcs_result(
+                    f"⚠️ RESTORE_BLOCKED: Uncommitted changes touch protected file(s): "
+                    f"{format_protected_paths(affected_protected)}. "
+                    f"Use paths= to restore specific non-critical files, or resolve manually.",
+                    binding,
+                )
     if not confirm:
         try:
-            diff_stat = _git().run_cmd(["git", "diff", "--stat"], cwd=repo_dir).strip()
-        except Exception:
-            diff_stat = "(could not generate diff)"
-        try:
-            untracked = _git().run_cmd(
-                ["git", "ls-files", "--others", "--exclude-standard"], cwd=repo_dir,
-            ).strip()
-        except Exception:
-            untracked = ""
-        preview = ["Uncommitted changes that will be lost:", "", diff_stat]
-        if untracked:
-            preview.append("")
-            preview.append("Untracked files that will be removed:")
-            for f in untracked.splitlines()[:15]:
-                preview.append(f"  {f}")
+            status_lines = _porcelain_preview(pathlib.Path(repo_dir), normalized_paths or None)
+        except Exception as e:
+            return _git()._vcs_result(
+                f"⚠️ RESTORE_ERROR: preview unavailable: {_sanitize_git_error(str(e))}",
+                binding,
+            )
+        if not status_lines:
+            return _git()._vcs_result(
+                "⚠️ RESTORE_ERROR: preview unavailable (git status returned no entries for dirty scope).",
+                binding,
+            )
+        preview = ["Uncommitted changes that will be lost (staged/worktree status):", ""]
+        limit = 50
+        for line in status_lines[:limit]:
+            preview.append(f"  {line}")
+        if len(status_lines) > limit:
+            preview.append(
+                f"  ... ({len(status_lines) - limit} more path(s) omitted; narrow with paths=)"
+            )
         preview.append("")
         preview.append("Call again with confirm=true to proceed.")
         return _git()._vcs_result("\n".join(preview), binding)
-    if normalized_paths:
-        # Reuse the exact contained, normalized paths the gate above judged.
-        try:
-            _git().run_cmd(["git", "checkout", "HEAD", "--"] + normalized_paths, cwd=repo_dir)
-        except Exception as e:
-            return _git()._vcs_result(f"⚠️ RESTORE_ERROR: git checkout failed: {e}", binding)
-        try:
-            _git().run_cmd(["git", "clean", "-fd", "--"] + normalized_paths, cwd=repo_dir)
-        except Exception as e:
-            # Do not swallow: the checkout landed but untracked cleanup did not,
-            # so the working tree does NOT fully match HEAD. Report it.
-            return _git()._vcs_result(
-                f"⚠️ RESTORE_PARTIAL: checked out {len(normalized_paths)} path(s), "
-                f"but `git clean` failed and untracked files may remain: {e}",
-                binding,
-            )
-        return _git()._vcs_result(f"Restored {len(normalized_paths)} path(s) to HEAD.", binding)
-    else:
-        try:
-            _git().run_cmd(["git", "checkout", "HEAD", "--", "."], cwd=repo_dir)
-        except Exception as e:
-            return _git()._vcs_result(f"⚠️ RESTORE_ERROR: git checkout failed: {e}", binding)
-        try:
-            _git().run_cmd(["git", "clean", "-fd"], cwd=repo_dir)
-        except Exception as e:
-            # A swallowed failure previously let this claim "matches HEAD" while
-            # untracked files survived. Surface it instead of asserting a state
-            # that was not verified.
-            return _git()._vcs_result(
-                f"⚠️ RESTORE_PARTIAL: tracked changes discarded, but `git clean` "
-                f"failed and untracked files may remain: {e}",
-                binding,
-            )
+    # Reuse the exact contained, normalized paths the gate above judged.
+    repo_path = pathlib.Path(repo_dir)
+    scope_paths = normalized_paths or None
+    # Validate HEAD and resolve matching tracked/staged pathspecs BEFORE any
+    # filesystem mutation (so an unborn HEAD fails cleanly without deleting files).
+    try:
+        restore_specs = _resolve_tracked_restore_specs(repo_path, scope_paths)
+    except Exception as e:
         return _git()._vcs_result(
-            "All uncommitted changes discarded. Working directory matches HEAD.",
+            f"⚠️ RESTORE_ERROR: git restore failed: {_sanitize_git_error(str(e))}",
             binding,
         )
+    # Record any staged gitlink checkouts in scope before restore removes them
+    # from the index (where exact-path `git clean -fd` skips them silently).
+    candidate_gitlinks = [
+        p for p in dirty_files
+        if p and not p.endswith("/") and (repo_path / p / ".git").exists()
+    ]
+    # Clean untracked files BEFORE restoring tracked/staged files so cleanup
+    # runs under the exact .gitignore rules observed by the protection gate and
+    # preview (e.g., removing a staged .gitignore cannot expose previously
+    # ignored files to deletion).
+    clean_cmd = ["git", "clean", "-fd", "--", *normalized_paths] if normalized_paths else ["git", "clean", "-fd"]
+    try:
+        clean_out = _git().run_cmd(clean_cmd, cwd=repo_dir)
+    except Exception as e:
+        return _git()._vcs_result(
+            f"⚠️ RESTORE_ERROR: git clean failed: {_sanitize_git_error(str(e))}",
+            binding,
+        )
+    if restore_specs:
+        try:
+            _restore_tracked_specs(repo_path, restore_specs)
+        except Exception as e:
+            detail = _sanitize_git_error(str(e))
+            removed_untracked = any(
+                line.startswith("Removing ")
+                for line in str(clean_out or "").splitlines()
+            )
+            if removed_untracked:
+                return _git()._vcs_result(
+                    f"⚠️ RESTORE_PARTIAL: untracked files removed by `git clean`, "
+                    f"but `git restore` failed and tracked/staged changes may remain: {detail}",
+                    binding,
+                )
+            return _git()._vcs_result(f"⚠️ RESTORE_ERROR: git restore failed: {detail}", binding)
+    # Git's single-`-f` clean deliberately preserves untracked nested Git
+    # repositories while exiting 0 (and may print nothing when the nested repo
+    # itself is the pathspec). Also catch staged-new gitlinks whose index entry
+    # was removed by `git restore`, leaving the populated nested checkout on disk.
+    skipped_nested = sorted({
+        *(
+            p for p in dirty_files
+            if p.endswith("/") and (repo_path / p).exists()
+        ),
+        *(
+            line[len("Skipping repository "):].strip().rstrip("/") + "/"
+            for line in str(clean_out or "").splitlines()
+            if line.startswith("Skipping repository ")
+        ),
+        *(_surviving_untracked_gitlinks(repo_path, candidate_gitlinks) if restore_specs else []),
+    })
+    if skipped_nested:
+        listed = ", ".join(skipped_nested)
+        return _git()._vcs_result(
+            f"⚠️ RESTORE_PARTIAL: preserved untracked nested Git repository path(s) "
+            f"not removed by `git clean -fd`: {listed}. Clean or remove them explicitly if intended.",
+            binding,
+        )
+    if normalized_paths:
+        return _git()._vcs_result(f"Restored {len(normalized_paths)} path(s) to HEAD.", binding)
+    return _git()._vcs_result(
+        "All uncommitted changes discarded. Working directory matches HEAD.",
+        binding,
+    )
 
 
 def _revert_commit(
