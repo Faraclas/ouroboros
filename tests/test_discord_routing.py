@@ -107,6 +107,9 @@ def test_context_runtime_facts_and_configure_presence_action(env):
     assert main_fact["scope"] == "main" and main_fact["route_to_discord"] is False
     room_fact = context_runtime_facts._project_room_fact({"id": "t-proj", "project_id": "alpha"})
     assert room_fact["route_to_discord"] is False
+    proj_fact_off = context_runtime_facts.discord_routing_fact({"id": "t-proj", "project_id": "alpha"})
+    assert proj_fact_off["route_to_discord"] is False
+    assert "project_send" in proj_fact_off["rule"]
 
     # Tool configure_presence(action='set_route_to_discord') requires owner provenance
     non_owner_ctx = SimpleNamespace(

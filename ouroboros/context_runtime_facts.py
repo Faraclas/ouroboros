@@ -361,18 +361,24 @@ def discord_routing_fact(task: Dict[str, Any]) -> Dict[str, Any]:
             project_enabled = row.get("route_to_discord") is True
         except Exception:
             project_enabled = False
+        project_send_rule = (
+            "ALWAYS use discord-presence project_send (which creates a per-project thread named after this project "
+            "if none exists) when communicating over Discord—never 'send' to a DM or a guild channel unless the "
+            "owner explicitly asks for a DM or guild channel."
+        )
         return {
             "scope": "project",
             "project_id": pid,
             "route_to_discord": project_enabled,
             "global_route_to_discord": global_enabled,
             "rule": (
-                "Route to Discord is ON for this project: blocking questions and completion/failure alerts "
-                "route to Discord. Use discord-presence project_send (which creates a project thread if none exists) "
-                "when communicating over Discord. Toggle via configure_presence(action='set_route_to_discord', ...)."
+                f"Route to Discord is ON for this project: blocking questions and completion/failure alerts "
+                f"route to Discord. {project_send_rule} Toggle via "
+                f"configure_presence(action='set_route_to_discord', ...)."
                 if project_enabled
-                else "Route to Discord is OFF for this project: stay in regular Ouroboros chat unless asked. "
-                     "Toggle via configure_presence(action='set_route_to_discord', enabled=True, project_id=...) or Main."
+                else f"Route to Discord is OFF for this project: stay in regular Ouroboros chat unless asked. "
+                     f"If asked to message or update on Discord, {project_send_rule[0].lower()}{project_send_rule[1:]} "
+                     f"Toggle via configure_presence(action='set_route_to_discord', enabled=True, project_id=...) or Main."
             ),
         }
     return {
