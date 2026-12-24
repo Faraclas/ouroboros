@@ -131,6 +131,118 @@ def test_ui_control_scan_lists_a_modules_own_button_factory_by_its_literal_calls
     assert interpolated == 1, "a call whose label is computed is counted, not invented"
 
 
+def test_ui_control_scan_counts_owner_document_aliases_and_translated_text_content():
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        """
+        const doc = historyButton.ownerDocument;
+        const button = doc.createElement('button');
+        button.className = historyButton.className;
+        const sync = () => { button.textContent = tr('history.archive.open', 'Open read-only archive'); };
+        const direct = host.ownerDocument.createElement('button');
+        direct.className = 'btn btn-default';
+        direct.textContent = tr('action.retry', 'Retry');
+        const summary = doc.createElement('summary');
+        summary.textContent = tr('details.recorded', 'Recorded details');
+        remove = document.createElement('button');
+        remove.className = 'btn btn-xs';
+        remove.textContent = tr('quiz.remove_unknown', 'Remove from pending');
+        const translated = doc.createElement('button');
+        translated.className = 'btn';
+        translated.textContent = tx('Refresh');
+        const first = doc.createElement('button');
+        first.textContent = labelFor(row);
+        const concat = doc.createElement('button');
+        concat.textContent = 'Items: ' + count;
+        let reused = doc.createElement('button');
+        reused.textContent = dynamicLabel;
+        reused = doc.createElement('button');
+        reused.className = 'btn btn-primary';
+        reused.textContent = 'Save';
+        """
+    )
+    assert rows == [
+        ("Open read-only archive", "…"),
+        ("Retry", "btn btn-default"),
+        ("Recorded details", "(no class)"),
+        ("Remove from pending", "btn btn-xs"),
+        ("Refresh", "btn"),
+        ("Save", "btn btn-primary"),
+    ]
+    assert interpolated == 3
+
+
+def test_ui_control_scan_counts_translated_dom_button_factories_and_element_helpers():
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        """
+        function mount(host, titleText) {
+            const doc = host.ownerDocument;
+            const headerBtn = doc.createElement('button');
+            headerBtn.textContent = titleText;
+
+            function make(tag, className = '', text) {
+                const node = doc.createElement(tag);
+                node.className = className;
+                if (text !== undefined) node.textContent = text;
+                return node;
+            }
+            function control(text) {
+                const node = make('button', 'btn btn-default', text);
+                node.type = 'button';
+                return node;
+            }
+            const quick = text => make('button', 'btn btn-ghost', text);
+            function action(label, primary = false) {
+                const node = doc.createElement('button');
+                node.className = `btn ${primary ? 'btn-primary' : 'btn-default'}`;
+                node.textContent = label;
+                return node;
+            }
+            function trBtn(key, fallback) {
+                const node = doc.createElement('button');
+                node.className = 'btn btn-sm';
+                node.textContent = tr(key, fallback);
+                return node;
+            }
+            const tpl = (act, label) => `<button type="button" class="btn btn-sm">${label}</button>`;
+
+            const title = make('h2', 'reader-title', tr('history.archive.title', 'Incomplete chat archive'));
+            const directBtn = make('button', 'btn btn-primary', tr('item.save', 'Save item'));
+            const directSummary = make('summary', '', 'More details');
+            const deferred = make('button', 'btn btn-default');
+            deferred.textContent = tr('campaign.start', 'Start campaign');
+            const closeBtn = control(tr('history.archive.close', 'Close archive'));
+            const olderBtn = control(tr('history.archive.older', 'Older saved messages'));
+            const dynCtrl = control(labelFor(row));
+            const emptyCtrl = control('');
+            const quickBtn = quick(tr('quick.go', 'Quick'));
+            const primaryAct = action(tr('open.now', 'Open'), true);
+            const defaultAct = action(tr('cancel.now', 'Cancel'));
+            const keyAct = trBtn('notice.dismiss', 'Dismiss');
+            const htmlBtn = `${tpl('open', tr('places.open', 'Open place'))}`;
+            return { title, directBtn, directSummary, deferred, closeBtn, olderBtn, dynCtrl, emptyCtrl, quickBtn, primaryAct, defaultAct, keyAct, htmlBtn };
+        }
+        """
+    )
+    assert rows == [
+        ("Save item", "btn btn-primary"),
+        ("More details", "(no class)"),
+        ("Start campaign", "btn btn-default"),
+        ("Open place", "btn btn-sm"),
+        ("Quick", "btn btn-ghost"),
+        ("Close archive", "btn btn-default"),
+        ("Older saved messages", "btn btn-default"),
+        ("Open", "btn btn-primary"),
+        ("Cancel", "btn btn-default"),
+        ("Dismiss", "btn btn-sm"),
+    ]
+    # headerBtn (dynamic titleText) + dynCtrl + emptyCtrl; factory bodies and h2 are not counted.
+    assert interpolated == 3
+
+
 def test_ui_control_inventory_keeps_siblings_adjacent_and_names_the_one_raiser():
     rendered = inv.build_ui_control_inventory()[0]
     table = [line for line in rendered.splitlines() if line.startswith("| ") and not line.startswith("| text")]
@@ -139,6 +251,16 @@ def test_ui_control_inventory_keeps_siblings_adjacent_and_names_the_one_raiser()
     assert len(refresh) >= 2 and refresh == list(range(refresh[0], refresh[0] + len(refresh)))
     # An owner intent with a door is raised by exactly one module.
     assert "| `ouro:open-project` | modules/project_reference.js |" in rendered
+    # DOM-created translated controls in room_archive.js appear without rewriting the module into markup.
+    for expected in (
+        "| Open read-only archive | `…` | modules/room_archive.js | 1 |",
+        "| Close archive | `btn btn-default` | modules/room_archive.js | 1 |",
+        "| Newest saved messages | `btn btn-default` | modules/room_archive.js | 1 |",
+        "| Older saved messages | `btn btn-default` | modules/room_archive.js | 1 |",
+        "| Retry archive page | `btn btn-default` | modules/room_archive.js | 1 |",
+    ):
+        assert expected in rendered
+    assert "| Incomplete chat archive |" not in rendered
 
 
 # ---------------------------------------------------------------------------
