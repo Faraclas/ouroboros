@@ -223,3 +223,202 @@ def test_missing_registry_does_not_revive_saved_project_questions(tmp_path):
     assert address not in snap['rooms'] and snap['rooms']['1']['amber']
     assert {'reason': 'awaiting_reply_registry_unavailable'} in snap['works_gaps']
     assert address in obligations.members(tmp_path, 'awaiting_reply')
+
+
+# --- WI fb5406dc: the mark follows a deliverable question; only a stored, fresh reply clears it ---
+
+class _Crash(BaseException):
+    """A worker death at a chosen point (not an Exception: nothing fail-soft swallows it)."""
+
+
+def _emit_question(tmp_path, task_id, chat_id, *, event_queue=None):
+    from ouroboros.agent_task_pipeline import emit_task_results
+
+    env = SimpleNamespace(repo_dir=tmp_path, drive_root=tmp_path, budget_drive_root=None)
+    drive_logs = tmp_path / "logs"
+    drive_logs.mkdir(parents=True, exist_ok=True)
+    emit_task_results(
+        env=env, task={"id": task_id, "chat_id": chat_id, "type": "task", "project_id": "p"},
+        text="Option A or B?", usage={"awaiting_reply": True, "terminal_origin": "model_final"},
+        llm_trace={"tool_calls": [], "reasoning_notes": []}, start_time=0.0, drive_logs=drive_logs,
+        memory=None, llm=None, event_queue=event_queue if event_queue is not None else queue.Queue(),
+        pending_events=[], ctx=None,
+    )
+
+
+def _owed_rows(tmp_path, task_id):
+    from supervisor.terminal_delivery import pending_deliveries
+    return [row for row in pending_deliveries(tmp_path) if row.get("task_id") == task_id]
+
+
+def test_crash_before_outbox_registration_leaves_no_awaiting_reply(tmp_path, monkeypatch):
+    import pytest
+    from ouroboros import agent_task_pipeline, obligations
+    from ouroboros.store_import import ensure_current_store
+
+    ensure_current_store(tmp_path, with_children=False)
+
+    def _die(*_args, **_kwargs):
+        raise _Crash("worker died before the answer was owed")
+
+    monkeypatch.setattr(agent_task_pipeline, "register_final_answer_owed", _die)
+    with pytest.raises(_Crash):
+        _emit_question(tmp_path, "t-crash-a", 91)
+    assert "91" not in obligations.members(tmp_path, "awaiting_reply")
+    assert _owed_rows(tmp_path, "t-crash-a") == []
+
+
+def test_unregistered_answer_marks_room_only_after_live_send(tmp_path, monkeypatch):
+    from ouroboros import agent_task_pipeline, obligations
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_finalization import OWED_UNREGISTERED
+
+    ensure_current_store(tmp_path, with_children=False)
+    monkeypatch.setattr(agent_task_pipeline, "register_final_answer_owed", lambda *a, **k: OWED_UNREGISTERED)
+    monkeypatch.setattr(agent_task_pipeline, "_deliver_answer_first", lambda *a, **k: False)
+    _emit_question(tmp_path, "t-unowed", 92)
+    assert "92" not in obligations.members(tmp_path, "awaiting_reply"), "neither owed nor sent: no mark"
+
+    monkeypatch.setattr(agent_task_pipeline, "_deliver_answer_first", lambda *a, **k: True)
+    _emit_question(tmp_path, "t-live", 93)
+    assert obligations.members(tmp_path, "awaiting_reply")["93"]["task_id"] == "t-live"
+
+
+def test_crash_after_outbox_registration_is_restored_by_replay(tmp_path, monkeypatch):
+    import pytest
+    from ouroboros import obligations, task_finalization
+    from ouroboros.store_import import ensure_current_store
+    from supervisor.terminal_delivery import replay_pending_deliveries
+
+    ensure_current_store(tmp_path, with_children=False)
+
+    def _die(*_args, **_kwargs):
+        raise _Crash("worker died after owing the answer")
+
+    monkeypatch.setattr(task_finalization, "record_awaiting_reply", _die)
+    with pytest.raises(_Crash):
+        _emit_question(tmp_path, "t-crash-b", 94)
+    monkeypatch.undo()
+    assert "94" not in obligations.members(tmp_path, "awaiting_reply")
+    (row,) = _owed_rows(tmp_path, "t-crash-b")
+    assert row["awaiting_reply"]["task_id"] == "t-crash-b" and row["awaiting_reply"]["chat_id"] == 94
+
+    replay_pending_deliveries(tmp_path, event_queue=queue.Queue())
+    members = obligations.members(tmp_path, "awaiting_reply")
+    assert members["94"] == row["awaiting_reply"], "replay restores exactly the facts the turn would record"
+    replay_pending_deliveries(tmp_path, event_queue=queue.Queue())  # idempotent
+    assert obligations.members(tmp_path, "awaiting_reply")["94"] == row["awaiting_reply"]
+
+
+def test_replay_does_not_restore_a_question_already_answered(tmp_path, monkeypatch):
+    from ouroboros import obligations, task_finalization
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import message_bus, message_ingress
+    from supervisor.terminal_delivery import replay_pending_deliveries
+
+    ensure_current_store(tmp_path, with_children=False)
+    monkeypatch.setattr(task_finalization, "record_awaiting_reply", lambda *a, **k: False)  # the mark was lost
+    _emit_question(tmp_path, "t-answered", 95)
+    monkeypatch.undo()
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    assert _owed_rows(tmp_path, "t-answered")
+    message_ingress.accept_chat(95, 1, "A", client_message_id="msg-95", source="web")
+
+    replay_pending_deliveries(tmp_path, event_queue=queue.Queue())
+    assert "95" not in obligations.members(tmp_path, "awaiting_reply")
+
+
+def test_delivered_question_then_accepted_owner_reply(tmp_path, monkeypatch):
+    from ouroboros import obligations
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import message_bus, message_ingress
+    from supervisor.terminal_delivery import register_delivery, replay_pending_deliveries
+
+    ensure_current_store(tmp_path, with_children=False)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    _emit_question(tmp_path, "t-delivered", 96)
+    (row,) = _owed_rows(tmp_path, "t-delivered")
+    assert obligations.members(tmp_path, "awaiting_reply")["96"]["task_id"] == "t-delivered"
+
+    register_delivery(tmp_path, row["delivery_id"])  # the send handler's receipt retires the owed row
+    assert _owed_rows(tmp_path, "t-delivered") == []
+    assert "96" in obligations.members(tmp_path, "awaiting_reply"), "delivery keeps the room waiting"
+
+    message_ingress.accept_chat(96, 1, "Option A", client_message_id="msg-96", source="web")
+    assert "96" not in obligations.members(tmp_path, "awaiting_reply")
+    replay_pending_deliveries(tmp_path, event_queue=queue.Queue())
+    assert "96" not in obligations.members(tmp_path, "awaiting_reply"), "a delivered row is never replayed"
+
+
+def test_duplicate_or_failed_ingress_never_clears_awaiting_reply(tmp_path, monkeypatch):
+    import pytest
+    from ouroboros import dialogue_store, obligations
+    from ouroboros.store import StoreError
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import message_bus, message_ingress
+
+    ensure_current_store(tmp_path, with_children=False)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+
+    def _ask(task_id):
+        obligations.add(tmp_path, "awaiting_reply", "97", {"task_id": task_id, "chat_id": 97, "at": "2026-12-24T00:00:00+00:00"})
+
+    # accept_chat: the first acceptance clears; its redelivery (duplicate receipt) does not.
+    _ask("q1")
+    first = message_ingress.accept_chat(97, 1, "A", client_message_id="dup-1", source="web")
+    assert not first.duplicate and "97" not in obligations.members(tmp_path, "awaiting_reply")
+    _ask("q2")
+    again = message_ingress.accept_chat(97, 1, "A", client_message_id="dup-1", source="web")
+    assert again.duplicate and obligations.members(tmp_path, "awaiting_reply")["97"]["task_id"] == "q2"
+
+    # log_chat's named acceptance: same rule.
+    message_ingress.log_chat("in", 97, 1, "B", require_write=True, client_message_id="dup-2", source="web")
+    assert "97" not in obligations.members(tmp_path, "awaiting_reply")
+    _ask("q3")
+    message_ingress.log_chat("in", 97, 1, "B", require_write=True, client_message_id="dup-2", source="web")
+    assert obligations.members(tmp_path, "awaiting_reply")["97"]["task_id"] == "q3"
+
+    # A row that was not stored is no reply: the mark stays.
+    def _refuse(*_args, **_kwargs):
+        raise StoreError("dialogue store unavailable")
+
+    monkeypatch.setattr(dialogue_store, "append", _refuse)
+    with pytest.raises(RuntimeError):
+        message_ingress.accept_chat(97, 1, "C", client_message_id="lost-1", source="web")
+    with pytest.raises(RuntimeError):
+        message_ingress.log_chat("in", 97, 1, "C", require_write=True, client_message_id="lost-2", source="web")
+    assert obligations.members(tmp_path, "awaiting_reply")["97"]["task_id"] == "q3"
+
+
+def test_awaiting_reply_keeps_the_latest_question(tmp_path):
+    from ouroboros import obligations
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_finalization import record_awaiting_reply, restore_awaiting_reply
+
+    ensure_current_store(tmp_path, with_children=False)
+    older = {"task_id": "old", "chat_id": 98, "at": "2026-12-24T01:00:00+00:00", "project_id": ""}
+    newer = {"task_id": "new", "chat_id": 98, "at": "2026-12-24T02:00:00+00:00", "project_id": ""}
+    assert record_awaiting_reply(tmp_path, newer)
+    assert not restore_awaiting_reply(tmp_path, older), "a replayed older question never replaces a newer one"
+    assert not record_awaiting_reply(tmp_path, older)
+    assert obligations.members(tmp_path, "awaiting_reply")["98"]["task_id"] == "new"
+    newest = {**newer, "task_id": "newest", "at": "2026-12-24T03:00:00+00:00"}
+    assert restore_awaiting_reply(tmp_path, newest)
+    assert obligations.members(tmp_path, "awaiting_reply")["98"]["task_id"] == "newest"
+
+
+def test_restore_with_unreadable_replies_keeps_debt_unmarked(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store, obligations
+    from ouroboros.store import StoreError
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_finalization import restore_awaiting_reply
+
+    ensure_current_store(tmp_path, with_children=False)
+
+    def _unreadable(*_args, **_kwargs):
+        raise StoreError("dialogue store unavailable")
+
+    monkeypatch.setattr(dialogue_store, "inbound_since", _unreadable)
+    facts = {"task_id": "q", "chat_id": 99, "at": "2026-12-24T01:00:00+00:00"}
+    assert not restore_awaiting_reply(tmp_path, facts), "unknown replies never resurrect a mark"
+    assert "99" not in obligations.members(tmp_path, "awaiting_reply")

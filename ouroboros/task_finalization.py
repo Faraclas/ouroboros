@@ -30,7 +30,7 @@ import logging
 import os
 import pathlib
 import stat
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
 from ouroboros.observability import stamp_finalization_enqueue
@@ -270,21 +270,42 @@ def prepare_terminal_send_event(
     )
 
 
-def record_awaiting_reply(drive_root: Any, task: Dict[str, Any], usage: Dict[str, Any]) -> None:
-    """Persist a room-level awaiting_reply obligation before final answer delivery."""
+def awaiting_reply_facts(task: Dict[str, Any], usage: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if usage.get("awaiting_reply") is not True or task.get("chat_id") is None:
-        return
+        return None
+    from ouroboros.utils import utc_now_iso
+    return {"task_id": str(task.get("id") or ""), "chat_id": int(task["chat_id"]),
+            "at": utc_now_iso(), "project_id": str(task.get("project_id") or "")}
+
+def record_awaiting_reply(drive_root: Any, facts: Optional[Dict[str, Any]]) -> bool:
+    """Persist awaiting_reply once owed/delivered; keeps the latest question in one transaction."""
+    if not isinstance(facts, dict) or facts.get("chat_id") is None:
+        return False
     try:
-        from ouroboros import obligations
-        from ouroboros.utils import utc_now_iso
-        obligations.add(drive_root, "awaiting_reply", str(task["chat_id"]), {
-            "task_id": str(task.get("id") or ""),
-            "chat_id": int(task["chat_id"]),
-            "at": utc_now_iso(),
-            "project_id": str(task.get("project_id") or ""),
-        })
+        from ouroboros import obligations, store
+        key = str(facts["chat_id"])
+        with store.open_store(drive_root, write=True) as txn:
+            current = obligations.members_in(txn, "awaiting_reply").get(key)
+            if isinstance(current, dict) and str(current.get("at") or "") > str(facts.get("at") or ""):
+                return False
+            if current != facts:
+                txn.put_row("awaiting_reply", key, dict(facts))
+        return True
     except Exception:
-        log.warning("Failed to record awaiting_reply obligation for chat %s", task.get("chat_id"), exc_info=True)
+        log.warning("Failed to record awaiting_reply obligation for chat %s", facts.get("chat_id"), exc_info=True)
+        return False
+
+def restore_awaiting_reply(drive_root: Any, facts: Any) -> bool:
+    if not isinstance(facts, dict) or facts.get("chat_id") is None:
+        return False
+    try:
+        from ouroboros import dialogue_store
+        if dialogue_store.inbound_since(drive_root, int(facts["chat_id"]), str(facts.get("at") or "")):
+            return False
+    except Exception:
+        log.warning("awaiting_reply restore for chat %s deferred", facts.get("chat_id"), exc_info=True)
+        return False
+    return record_awaiting_reply(drive_root, facts)
 
 
 def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | None = None,

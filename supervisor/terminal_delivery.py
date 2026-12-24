@@ -731,6 +731,7 @@ def replay_pending_deliveries(drive_root: Any, *, event_queue: Any = None) -> Li
     from supervisor.events_chat_delivery import replay_deferred_deliveries
     from supervisor.terminal_supersession import supersede_recorded_stops
     rows = supersede_recorded_stops(drive_root, pending_deliveries(drive_root, disclose_corruption=True))
+    _restore_owed_questions(drive_root, rows)
     continued = replay_deferred_deliveries(drive_root, rows + _kept_send_facts(drive_root), event_queue=event_queue)
     rows = [row for row in rows if not row.get("delivery_deferred")]
     # Cached Main debt goes through its settlement (supervisor queue): the canonical claim is its one retry clock.
@@ -782,6 +783,15 @@ def replay_pending_deliveries(drive_root: Any, *, event_queue: Any = None) -> Li
         _stamp_replay_queued(drive_root, replayed)
         log.info("Replayed %d undelivered terminal answer(s): %s", len(replayed), replayed)
     return continued + replayed
+
+
+def _restore_owed_questions(drive_root: Any, rows: List[Dict[str, Any]]) -> None:
+    """An owed question keeps its room's awaiting_reply mark: the pipeline marks the room only
+    after owing the row, so a crash between the two leaves the facts on the row alone."""
+    from ouroboros.task_finalization import restore_awaiting_reply
+    for row in rows:
+        if isinstance(row.get("awaiting_reply"), dict):
+            restore_awaiting_reply(drive_root, row["awaiting_reply"])
 
 
 def _put_unless_outstanding(event_queue: Any, event: Dict[str, Any]) -> Optional[bool]:

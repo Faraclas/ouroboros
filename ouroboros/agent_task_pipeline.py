@@ -916,10 +916,16 @@ def emit_task_results(
     # lane. After a crash, boot replays the owed row without scanning
     # task_results; reversing these writes could strand a terminal result with
     # no delivery. Registration and deduplication share ouroboros/task_finalization.py.
-    if not _presence and not quiet and not failed_or_forced:
-        from ouroboros.task_finalization import record_awaiting_reply
-        record_awaiting_reply(custody_root, task, usage)
+    # A question's awaiting_reply mark follows its answer, never precedes it: the facts ride
+    # on the owed row (replay restores them after a crash before the mark) and the room is
+    # marked once the row is durably owed or the live send left without one.
+    from ouroboros.task_finalization import OWED_REGISTERED, awaiting_reply_facts, record_awaiting_reply
+    awaiting = (awaiting_reply_facts(task, usage)
+                if not _presence and not quiet and not failed_or_forced else None)
+    owed = ""
     if _root_outbox and not _presence and not quiet:
+        if awaiting:
+            send_event["awaiting_reply"] = dict(awaiting)
         # The answer-time debt rides beside the cause it never replaces (#1583); replay
         # overlays the row's current list (gateway.history terminal truth).
         debt = list(custody_audit.get("unreconciled") or []) if isinstance(custody_audit, dict) else []
@@ -931,10 +937,14 @@ def emit_task_results(
             send_event, task, terminal_status=terminal_status,
             post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
         )
-        register_final_answer_owed(task, send_event, env_drive_root=env.drive_root)
+        owed = register_final_answer_owed(task, send_event, env_drive_root=env.drive_root)
+    if awaiting and owed == OWED_REGISTERED:
+        record_awaiting_reply(custody_root, awaiting)
     # Answer first (owner 1A(1)): the owner's answer is on the live bus before
     # the heavy tail below (cost ledger, evidence capture, the result store).
     _live_delivered = _root_outbox and not quiet and _deliver_answer_first(env, task, event_queue, pending_events, register=_presence)
+    if awaiting and owed != OWED_REGISTERED and _live_delivered:
+        record_awaiting_reply(custody_root, awaiting)  # no crash insurance: the live send is the evidence
     # A failed live put keeps its owed/buffered answer and skips optional annotation.
     # Children and silent runs retain their existing buffered/no-chat lifecycle.
     if _live_delivered or not _root_outbox or quiet:

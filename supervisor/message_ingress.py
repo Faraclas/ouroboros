@@ -345,9 +345,17 @@ def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: boo
         return None
     from ouroboros.notice_receipts import record as record_notice_receipt
     record_notice_receipt(root, record)  # idempotent: a duplicate also repairs a receipt its first write lost
-    if direction == "in" and fields.get("source") != "presence":
-        _clear_awaiting_reply(root, chat_id)
+    if direction == "in":
+        _owner_reply_stored(root, chat_id, receipt, fields.get("source"))
     return receipt.row
+
+
+def _owner_reply_stored(root: Path, chat_id: int, receipt: "dialogue_store.Receipt", source: Any) -> None:
+    """An owner's reply discharges its room's awaiting_reply only once its row is stored: a failed
+    write leaves the mark, and a duplicate receipt (a redelivered frame) is no new reply. ``log_chat``
+    passes its row's source: Presence participants' rows written there are not the owner's."""
+    if not receipt.duplicate and source != "presence":
+        _clear_awaiting_reply(root, chat_id)
 
 
 def _clear_awaiting_reply(root: Path, chat_id: int) -> None:
@@ -374,7 +382,7 @@ def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dic
     if not receipt.duplicate:
         from ouroboros.notice_receipts import record as record_notice_receipt
         record_notice_receipt(root, record)
-        _clear_awaiting_reply(root, chat_id)
+    _owner_reply_stored(root, chat_id, receipt, None)  # every accepted source counts here, as before
     return receipt
 
 

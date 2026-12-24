@@ -775,6 +775,17 @@ def last_inbound(root: Any, chat_id: Optional[int], *, before: Optional[int] = N
     return None if record is None else _row(record)
 
 
+def inbound_since(root: Any, chat_id: Optional[int], ts: str) -> bool:
+    """Whether the chat holds an inbound row stamped after ``ts`` (any source: a reply may have
+    arrived). A missing store holds none; store failures propagate."""
+    if not present(root):
+        return False
+    with transaction(root, write=False, existing_only=True) as conn:
+        return conn.execute(
+            "SELECT 1 FROM dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' AND chat_id IS ? AND ts>? "
+            "AND direction='in' LIMIT 1", (chat_id, str(ts or ""))).fetchone() is not None
+
+
 def newest(root: Any, stream: str, *, limit: int, before: Optional[int] = None) -> List[Row]:
     """The stream's newest rows below ``before`` (its end when None), oldest first."""
     with transaction(root, write=False) as conn:
