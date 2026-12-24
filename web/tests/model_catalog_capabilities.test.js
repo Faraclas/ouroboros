@@ -11,6 +11,8 @@ import { mount } from './composer_controls_fixture.js';
 import {
     MODEL_CATALOG_REFRESH_TIMEOUT_MS,
     formatCatalogRefreshStatus,
+    formatCatalogRefreshTimeoutStatus,
+    isCatalogProbeRefreshRunning,
     mergeModelCatalog,
     refreshModelCatalog,
 } from '../modules/settings_catalog.js';
@@ -367,7 +369,7 @@ test('clicking 200K input preset in model_roles sets Window to 265536 total (200
     }
 });
 
-test('composer Effort capsule dims unsupported primary tiers, preserves helper bounds, and explains levels in hint', async () => {
+test('composer Effort capsule keeps actionable labels at readable contrast, preserves helper bounds, and explains levels in hint', async () => {
     const m = mount();
     m.control.syncState({
         effort_range: { min: 'low', recommended: 'high', max: 'ultra' },
@@ -388,7 +390,7 @@ test('composer Effort capsule dims unsupported primary tiers, preserves helper b
     assert.match(hintText(), /Primary supports: Low–High\./);
     assert.doesNotMatch(hintText(), /does not advertise/);
 
-    // Helper bounds stay 100% interactive across all 7 tiers even on dimmed segments.
+    // Helper bounds stay 100% interactive across all 7 tiers.
     m.headClick(0);
     m.key('max', 'End');
     assert.equal(m.control.shown().max, 6);
@@ -404,14 +406,229 @@ test('composer Effort capsule dims unsupported primary tiers, preserves helper b
     assert.match(hintText(), /Primary supports: Low–High\./);
     assert.match(hintText(), /Primary model does not advertise Max \(adapts on send\)\./);
 
-    // Clearing capabilities removes data-primary-supported so no model is falsely dimmed.
+    // Clearing capabilities removes data-primary-supported.
     m.control.syncState({ effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
     assert.deepEqual(m.segs.map((seg) => seg.dataset.primarySupported), Array(7).fill(undefined));
     assert.equal(hintText(), 'Primary effort; helpers between Low and High.');
 
     const css = await readFile(new URL('../style.css', import.meta.url), 'utf8');
-    assert.match(css, /\.chat-effort-seg\[data-in="false"\]\[data-primary-supported="false"\]\s+\.chat-effort-seg-text\s*\{[^}]*opacity:\s*0\.42/);
-    assert.doesNotMatch(css, /\.chat-effort-seg\[data-primary-supported="false"\]\s+\.chat-effort-seg-text\s*\{/);
+    // Operable Effort labels must not be dimmed with low opacity; selected pill uses soft-crimson tone pair.
+    assert.doesNotMatch(css, /\.chat-effort-seg\[[^\]]*data-primary-supported="false"[^\]]*\][^{]*\{[^}]*opacity\s*:/);
+    assert.match(css, /\.chat-effort-seg\[data-rec="true"\]\s*\{[^}]*color:\s*var\(--tone-crimson-soft-ink\)/);
+    assert.match(css, /\.chat-effort-rec\s*\{[^}]*background:\s*var\(--tone-crimson-soft\)/);
+});
+
+test('Effort capsule labels meet WCAG AA 4.5:1 across dark and light themes in default and Viper palettes', async () => {
+    const uiCss = await readFile(new URL('../ui.css', import.meta.url), 'utf8');
+    const viperCss = await readFile(new URL('../viper-palette.css', import.meta.url), 'utf8');
+    const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '');
+    const parseBlock = (src, selector) => {
+        const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, 'm');
+        const match = stripComments(src).match(re);
+        assert.ok(match, `expected CSS block ${selector}`);
+        const vars = {};
+        for (const [, name, val] of match[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
+            vars[name] = val.trim();
+        }
+        return vars;
+    };
+    const resolveVar = (vars, expr, depth = 0) => {
+        assert.ok(depth < 10, `circular var: ${expr}`);
+        return expr.replace(/var\(\s*(--[a-z0-9-]+)\s*\)/g, (_, name) => {
+            assert.ok(name in vars, `missing token ${name}`);
+            return resolveVar(vars, vars[name], depth + 1);
+        });
+    };
+    const parseColor = (raw) => {
+        const s = raw.trim();
+        if (s.startsWith('#')) {
+            const h = s.slice(1);
+            return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 1];
+        }
+        const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+        assert.ok(m, `unsupported color: ${raw}`);
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    };
+    const over = (fg, bg) => {
+        const a = fg[3] + bg[3] * (1 - fg[3]);
+        return [
+            (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
+            (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
+            (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
+            a,
+        ];
+    };
+    const lum = ([r, g, b]) => {
+        const c = (v) => { const n = v / 255; return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b);
+    };
+    const contrast = (fg, bg) => {
+        const l1 = lum(over(fg, bg));
+        const l2 = lum(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const uiDark = parseBlock(uiCss, ':root');
+    const uiLight = { ...uiDark, ...parseBlock(uiCss, ':root[data-theme="light"]') };
+    const viperDark = { ...uiDark, ...parseBlock(viperCss, ':root:root') };
+    const viperLight = { ...uiLight, ...parseBlock(viperCss, ':root:root'), ...parseBlock(viperCss, ':root:root[data-theme="light"]') };
+
+    for (const [name, vars] of [
+        ['default-dark', uiDark],
+        ['default-light', uiLight],
+        ['viper-dark', viperDark],
+        ['viper-light', viperLight],
+    ]) {
+        const tok = (k) => parseColor(resolveVar(vars, `var(${k})`));
+        const capsuleBg = over(tok('--surface-capsule'), tok('--bg-primary'));
+        const bandBg = over(tok('--accent-10'), capsuleBg);
+        const recOutBg = over(tok('--tone-crimson-soft'), capsuleBg);
+        const recInBg = over(tok('--tone-crimson-soft'), bandBg);
+
+        assert.ok(contrast(tok('--text-secondary'), capsuleBg) >= 4.5, `${name} default/out-of-band seg below 4.5:1`);
+        assert.ok(contrast(tok('--text-primary'), bandBg) >= 4.5, `${name} in-band seg below 4.5:1`);
+        assert.ok(contrast(tok('--tone-crimson-soft-ink'), recOutBg) >= 4.5, `${name} rec outside band below 4.5:1`);
+        assert.ok(contrast(tok('--tone-crimson-soft-ink'), recInBg) >= 4.5, `${name} rec inside band below 4.5:1`);
+    }
+});
+
+test('slow catalog refresh reports unconfirmed on timeout, rejoins without a second POST, and updates both controls on completion', async () => {
+    const prevDoc = globalThis.document;
+    const prevFetch = globalThis.fetch;
+    const prevCustomEvent = globalThis.CustomEvent;
+    const doc = makeDoc();
+    const statusEl = doc.register('settings-model-catalog-status', new ElementStub('span', doc));
+    const listEl = doc.register('settings-model-catalog', new ElementStub('datalist', doc));
+    listEl.options = [];
+    const btn = new ElementStub('button', doc);
+    const broadcasted = [];
+    doc.addEventListener('settings-model-catalog:updated', (ev) => broadcasted.push(ev.detail));
+    globalThis.document = doc;
+    globalThis.CustomEvent = class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } };
+
+    let resolvePost;
+    const posts = [];
+    globalThis.fetch = (url, init = {}) => {
+        posts.push({ url, init });
+        return new Promise((resolve) => { resolvePost = resolve; });
+    };
+
+    try {
+        // 1) Settings starts a slow refresh that exceeds the local wait budget.
+        const firstOutcome = await refreshModelCatalog({ button: btn, probe: true, timeoutMs: 20 });
+        assert.equal(posts.length, 1);
+        assert.equal(firstOutcome.unconfirmed, true);
+        assert.equal(firstOutcome.in_flight, true);
+        assert.equal(isCatalogProbeRefreshRunning(), true);
+        assert.equal(btn.disabled, false);
+        assert.equal(statusEl.dataset.tone, 'warn');
+        assert.match(statusEl.textContent, /still running/i);
+        assert.match(statusEl.textContent, /unconfirmed/i);
+        assert.doesNotMatch(statusEl.textContent, /failed/i);
+        assert.equal(broadcasted.length, 0, 'unconfirmed timeout must not broadcast a fake transport failure');
+
+        // 2) Room model opened while refresh is running sees it and rejoins without sending a second POST.
+        let rmRefreshed = 0;
+        const rm = createRoomModel({
+            projectId: '', doc, catalogRefreshTimeoutMs: 200,
+            onCatalogRefreshed() { rmRefreshed += 1; },
+        });
+        doc.body.appendChild(rm.root);
+        rm.sync(
+            { model: 'openai-compatible@azure-openai::gpt-6.2-sol', use_local: false, credential_profile_id: '' },
+            { context_window: 400000, capability_source: 'foundry_registry' },
+        );
+        const rmBtn = rm.root.querySelector('[data-room-model-update-catalog]');
+        const rmStatus = rm.root.children.find((el) => el.getAttribute?.('role') === 'status');
+        assert.equal(rmBtn.textContent, 'Join catalog update');
+
+        // Both Settings and Room Model rejoin the existing in-flight refresh.
+        const rejoinedSettings = refreshModelCatalog({ button: btn, probe: true, timeoutMs: 500 });
+        rmBtn.click();
+        assert.equal(posts.length, 1, 'rejoining from both controls must not queue a second POST');
+        assert.match(statusEl.textContent, /Rejoining/i);
+        assert.match(rmStatus.textContent, /Rejoining/i);
+
+        // 3) Single backend POST finally completes: both controls settle cleanly.
+        resolvePost({
+            ok: true,
+            status: 200,
+            async json() {
+                return {
+                    items: [{
+                        value: 'openai-compatible@azure-openai::gpt-6.2-sol',
+                        id: 'gpt-6.2-sol',
+                        context_window: 400000,
+                        max_output_tokens: 128000,
+                        reasoning_efforts: ['low', 'medium', 'high'],
+                        capability_source: 'foundry_registry+probe',
+                    }],
+                    errors: [],
+                    model_sources: [],
+                    refresh_summary: { ok: true, updated: 1, probed: 1, probed_confirmed: 1, probed_failed: 0 },
+                };
+            },
+        });
+        const settled = await rejoinedSettings;
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(posts.length, 1);
+        assert.equal(isCatalogProbeRefreshRunning(), false);
+        assert.equal(settled.items.length, 1);
+        assert.equal(statusEl.dataset.tone, 'ok');
+        assert.match(statusEl.textContent, /Updated catalog: 1 models \(1 probed\)/);
+        assert.equal(broadcasted.length, 1);
+        assert.equal(rmRefreshed, 1);
+        assert.equal(rmBtn.textContent, 'Update catalog');
+        assert.equal(rmStatus.dataset.tone, 'ok');
+        assert.match(rm.root.querySelector('[data-room-model-capabilities]').textContent, /Thinking: Low–High/);
+
+        // 4) Room model hitting its own timeout reports unconfirmed and still applies completion automatically.
+        let resolveSecond;
+        globalThis.fetch = (url, init = {}) => {
+            posts.push({ url, init });
+            return new Promise((resolve) => { resolveSecond = resolve; });
+        };
+        const rm2 = createRoomModel({
+            projectId: '', doc, catalogRefreshTimeoutMs: 20,
+            onCatalogRefreshed() { rmRefreshed += 1; },
+        });
+        doc.body.appendChild(rm2.root);
+        const rm2Btn = rm2.root.querySelector('[data-room-model-update-catalog]');
+        const rm2Status = rm2.root.children.find((el) => el.getAttribute?.('role') === 'status');
+        rm2Btn.click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(posts.length, 2);
+        assert.equal(rm2Status.dataset.tone, 'warn');
+        assert.match(rm2Status.textContent, /unconfirmed/i);
+        assert.doesNotMatch(rm2Status.textContent, /failed/i);
+        assert.equal(rm2Btn.disabled, false);
+        assert.equal(rm2Btn.textContent, 'Join catalog update');
+
+        resolveSecond({
+            ok: true,
+            status: 200,
+            async json() {
+                return {
+                    items: [{ value: 'openai-compatible::m2', id: 'm2' }],
+                    errors: [],
+                    model_sources: [],
+                    refresh_summary: { ok: true, updated: 1, probed: 0, probed_confirmed: 0, probed_failed: 0 },
+                };
+            },
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(isCatalogProbeRefreshRunning(), false);
+        assert.equal(rm2Status.dataset.tone, 'ok');
+        assert.match(rm2Status.textContent, /Updated catalog: 1 models/);
+        assert.equal(rm2Btn.textContent, 'Update catalog');
+        rm.destroy();
+        rm2.destroy();
+    } finally {
+        globalThis.document = prevDoc;
+        globalThis.fetch = prevFetch;
+        globalThis.CustomEvent = prevCustomEvent;
+    }
 });
 
 test('room_model displays 1-line capability summary, Not probed yet for unprobed Foundry, and Update catalog POSTs refresh', async () => {

@@ -642,3 +642,87 @@ def test_model_catalog_capability_contracts_and_js_mirrors_match():
     assert _js_typedef_fields(client_js, "PrimaryModelCapabilities") == set(
         get_type_hints(management_contracts.PrimaryModelCapabilities, include_extras=True)
     )
+
+
+def test_api_model_catalog_refresh_coalesces_concurrent_and_rejoined_calls(monkeypatch, tmp_path):
+    import threading
+    from starlette.requests import Request
+
+    import ouroboros.foundry_model_catalog as fmc
+
+    started = threading.Event()
+    release = threading.Event()
+    call_count = 0
+
+    def _slow_refresh(drive_root, *, settings, connection="", model="", probe_thinking=True, force_probe=False):
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        assert release.wait(timeout=5.0)
+        return {
+            "ok": True, "saved": True, "origins": [], "discovered": 1, "pruned": [],
+            "probed": 1, "probed_attempted": 1, "probed_confirmed": 1, "probed_failed": 0, "errors": [],
+        }
+
+    monkeypatch.setattr(fmc, "refresh_foundry_catalog", _slow_refresh)
+    monkeypatch.setattr(model_catalog_api, "load_settings", lambda: {})
+    monkeypatch.setattr(model_catalog_api, "_subscription_model_catalog",
+                        lambda _s, _p: {"items": [], "errors": [], "model_sources": []})
+    monkeypatch.setattr(model_catalog_api, "_provider_specs", lambda *_a, **_k: [])
+
+    def _make_request(payload_bytes: bytes) -> Request:
+        sent = False
+
+        async def _receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            return {"type": "http.request", "body": payload_bytes, "more_body": False}
+
+        app = types.SimpleNamespace(state=types.SimpleNamespace(drive_root=tmp_path))
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/model-catalog/refresh",
+            "headers": [(b"content-type", b"application/json")],
+            "app": app,
+        }
+        return Request(scope, _receive)
+
+    async def _run():
+        # First client starts refresh, then disconnects/cancels mid-flight (simulating client timeout).
+        req1 = asyncio.create_task(model_catalog_api.api_model_catalog_refresh(_make_request(b'{"probe_thinking": true}')))
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+
+        req1.cancel()
+        try:
+            await req1
+        except asyncio.CancelledError:
+            pass
+
+        # Second and third callers arrive while the shielded refresh is still running: both rejoin it.
+        req2 = asyncio.create_task(model_catalog_api.api_model_catalog_refresh(_make_request(b'{"probe_thinking": true}')))
+        req3 = asyncio.create_task(model_catalog_api.api_model_catalog_refresh(_make_request(b'{"probe_thinking": true}')))
+        await asyncio.sleep(0.02)
+        assert call_count == 1
+
+        release.set()
+        resp2, resp3 = await asyncio.gather(req2, req3)
+        assert resp2.status_code == 200
+        assert resp3.status_code == 200
+        assert json.loads(resp2.body)["refresh_summary"]["probed_confirmed"] == 1
+        assert json.loads(resp3.body)["refresh_summary"]["probed_confirmed"] == 1
+        assert call_count == 1
+
+        # Once settled, a subsequent refresh runs fresh.
+        resp4 = await model_catalog_api.api_model_catalog_refresh(_make_request(b'{"probe_thinking": true}'))
+        assert resp4.status_code == 200
+        assert call_count == 2
+
+    asyncio.run(_run())
+

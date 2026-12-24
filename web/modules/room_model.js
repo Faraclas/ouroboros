@@ -1,7 +1,15 @@
 /** One saved room primary, shared by the composer and Project details. No model is inferred from a catalog. */
 import { apiClient, fetchJson } from './api_client.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelCapabilitiesLine } from './model_roles.js';
-import { MODEL_CATALOG_REFRESH_TIMEOUT_MS, formatCatalogRefreshStatus, mergeModelCatalog } from './settings_catalog.js';
+import {
+    MODEL_CATALOG_REFRESH_TIMEOUT_MS,
+    formatCatalogRefreshStatus,
+    formatCatalogRefreshTimeoutStatus,
+    isCatalogProbeRefreshRunning,
+    mergeModelCatalog,
+    runOrJoinCatalogProbeRefresh,
+    subscribeCatalogProbeRefresh,
+} from './settings_catalog.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { bindPopoverPosition } from './ui_interactions.js';
@@ -11,7 +19,10 @@ const same = (a, b) => !!a && !!b && ['model', 'use_local', 'credential_profile_
 const node = (doc, tag, cls = '', text = '') => { const el = doc.createElement(tag); el.className = cls; el.textContent = text; return el; };
 export const primaryModelLabel = value => value ? `${parseModelSource(value.model).model || value.model}${value.use_local ? ' · Local' : ''}` : 'Model not read';
 
-export function createRoomModel({ projectId = '', doc = document, onSaved = () => {}, onRead = () => {}, onCancel = () => {}, onCatalogRefreshed = () => {} } = {}) {
+export function createRoomModel({
+    projectId = '', doc = document, onSaved = () => {}, onRead = () => {}, onCancel = () => {},
+    onCatalogRefreshed = () => {}, catalogRefreshTimeoutMs = MODEL_CATALOG_REFRESH_TIMEOUT_MS,
+} = {}) {
     const root = node(doc, 'section', 'room-model-editor');
     const saved = node(doc, 'p', 'ui-field-help'), status = node(doc, 'p', 'ui-field-help'); status.setAttribute('role', 'status');
     const capsLine = node(doc, 'p', 'ui-field-help room-model-capabilities'); capsLine.dataset.roomModelCapabilities = ''; capsLine.hidden = true;
@@ -20,6 +31,7 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
     const make = (text, run) => { const b = node(doc, 'button', 'btn btn-default', text); b.type = 'button'; b.addEventListener('click', run); return b; };
     let stored = null, base = null, editor = null, dirty = false, dead = false, pending = null, blocked = false;
     let loadSequence = 0, editorSettings = null, editorCatalog = null, primaryCapabilities = null, updatingCatalog = false;
+    let observingCatalogRefresh = isCatalogProbeRefreshRunning(), lastAppliedRefreshSeq = 0;
     const abort = new AbortController();
     const read = (url, init = {}, timeoutMs = 30000) => fetchJson(url, {
         cache: 'no-store', ...init, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)]),
@@ -62,7 +74,9 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
         apply.disabled = !editor || !stored || !!pending || blocked || !dirty || !draft().model;
         check.disabled = !!pending || updatingCatalog; apply.textContent = pending ? 'Applying…' : 'Apply';
         updateCatalog.disabled = !!pending || updatingCatalog;
-        updateCatalog.textContent = updatingCatalog ? 'Updating catalog…' : 'Update catalog';
+        updateCatalog.textContent = updatingCatalog
+            ? 'Updating catalog…'
+            : (observingCatalogRefresh ? 'Join catalog update' : 'Update catalog');
         paintCapabilities();
     }
     function sync(value, capabilities) {
@@ -139,27 +153,71 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
     });
     apply.className = 'btn btn-primary'; apply.dataset.roomModelApply = '';
     const check = make('Check current model', () => void load()); check.dataset.roomModelCheck = '';
+    function applyRefreshedCatalog(data, seq = 0) {
+        if (dead || !data) return;
+        if (seq && seq === lastAppliedRefreshSeq) return;
+        if (seq) lastAppliedRefreshSeq = seq;
+        editorCatalog = mergeModelCatalog(editorCatalog || {}, data);
+        editor?.adoptCatalog(data);
+        const matched = stored?.model ? findCatalogItem(stored.model, stored.credential_profile_id || '') : null;
+        if (matched) primaryCapabilities = matched;
+        const { text, tone } = formatCatalogRefreshStatus(data, { probe: true });
+        setInlineStatus(status, text, tone);
+        onCatalogRefreshed(data);
+        paint();
+    }
+    const unsubscribeCatalogRefresh = subscribeCatalogProbeRefresh((event) => {
+        if (dead) return;
+        if (event.state === 'running') {
+            observingCatalogRefresh = true;
+            if (!updatingCatalog && !pending && !dirty) {
+                setInlineStatus(status, 'Model catalog refresh is running…', 'muted');
+            }
+            paint();
+            return;
+        }
+        observingCatalogRefresh = false;
+        if (event.state === 'done') {
+            applyRefreshedCatalog(event.data, event.seq);
+            return;
+        }
+        if (event.state === 'error') {
+            if (event.seq && event.seq === lastAppliedRefreshSeq) return;
+            if (event.seq) lastAppliedRefreshSeq = event.seq;
+            setInlineStatus(status, `Catalog update failed: ${event.message}`, 'warn');
+            paint();
+        }
+    });
     async function refreshCatalogOnDemand() {
         if (updatingCatalog || pending || dead) return;
+        const joining = isCatalogProbeRefreshRunning();
         updatingCatalog = true;
-        setInlineStatus(status, 'Updating model catalog & probing thinking levels…', 'muted');
+        setInlineStatus(
+            status,
+            joining ? 'Rejoining in-flight model catalog refresh…' : 'Updating model catalog & probing thinking levels…',
+            'muted',
+        );
         paint();
         try {
-            const data = await read('/api/model-catalog/refresh', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ probe_thinking: true }),
-            }, MODEL_CATALOG_REFRESH_TIMEOUT_MS);
-            if (dead) return;
-            editorCatalog = mergeModelCatalog(editorCatalog || {}, data);
-            editor?.adoptCatalog(data);
-            const matched = stored?.model ? findCatalogItem(stored.model, stored.credential_profile_id || '') : null;
-            if (matched) primaryCapabilities = matched;
-            const { text, tone } = formatCatalogRefreshStatus(data, { probe: true });
-            setInlineStatus(status, text, tone);
-            onCatalogRefreshed(data);
-        } catch (error) {
-            if (!dead) setInlineStatus(status, `Catalog update failed: ${error.message}`, 'warn');
+            const outcome = await runOrJoinCatalogProbeRefresh({
+                timeoutMs: catalogRefreshTimeoutMs,
+                signal: abort.signal,
+            });
+            if (dead || outcome.status === 'aborted') return;
+            if (outcome.status === 'ok') {
+                observingCatalogRefresh = false;
+                applyRefreshedCatalog(outcome.data, outcome.seq);
+                return;
+            }
+            if (outcome.status === 'unconfirmed') {
+                observingCatalogRefresh = isCatalogProbeRefreshRunning();
+                const { text, tone } = formatCatalogRefreshTimeoutStatus(outcome.timeout_ms);
+                setInlineStatus(status, text, tone);
+                return;
+            }
+            observingCatalogRefresh = false;
+            if (outcome.seq) lastAppliedRefreshSeq = outcome.seq;
+            setInlineStatus(status, `Catalog update failed: ${outcome.error?.message || outcome.error}`, 'warn');
         } finally {
             updatingCatalog = false;
             if (!dead) paint();
@@ -176,7 +234,7 @@ export function createRoomModel({ projectId = '', doc = document, onSaved = () =
     paint();
     return { root, load, sync, cancelDraft, hasPendingSave: () => !!pending || blocked,
         pendingSave: () => pending || Promise.resolve(!blocked),
-        destroy() { dead = true; ++loadSequence; abort.abort(); editor?.destroy(); } };
+        destroy() { dead = true; ++loadSequence; abort.abort(); unsubscribeCatalogRefresh(); editor?.destroy(); } };
 }
 
 /** A selectable current-model capsule; its larger source/model editor floats above, never lifts the message field. */

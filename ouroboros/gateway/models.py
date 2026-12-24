@@ -669,6 +669,39 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
     return JSONResponse(await _build_model_catalog_payload(_request))
 
 
+_INFLIGHT_CATALOG_REFRESHES: dict[tuple[int, str, str, str, bool, bool], asyncio.Task[dict]] = {}
+
+
+async def _run_model_catalog_refresh(
+    drive_root, *, settings: dict, connection: str, model: str, probe_thinking: bool, force_probe: bool,
+) -> dict:
+    try:
+        import ouroboros.foundry_model_catalog as fmc
+        summary = await asyncio.to_thread(
+            fmc.refresh_foundry_catalog, drive_root, settings=settings,
+            connection=connection, model=model, probe_thinking=probe_thinking, force_probe=force_probe,
+        )
+    except (ImportError, OSError, TimeoutError) as exc:
+        summary = {"ok": False, "saved": False, "error": str(exc), "errors": [str(exc)],
+                   "probed": 0, "probed_confirmed": 0, "probed_failed": 0}
+    copilot_status: dict = {"attempted": False, "saved": True, "stored": 0, "errors": []}
+    payload = await _build_model_catalog_payload(
+        None, settings=settings, drive_root=drive_root,
+        persist_copilot_snapshot=True, copilot_snapshot_status=copilot_status,
+    )
+    final_summary = dict(summary) if isinstance(summary, dict) else {}
+    if copilot_status.get("attempted"):
+        final_summary["copilot_saved"] = bool(copilot_status.get("saved", True))
+        final_summary["copilot_stored"] = int(copilot_status.get("stored") or 0)
+        if not copilot_status.get("saved", True):
+            final_summary["saved"] = False
+            final_summary["ok"] = False
+            existing_errs = list(final_summary.get("errors") or [])
+            existing_errs.extend(copilot_status.get("errors") or [])
+            final_summary["errors"] = existing_errs
+    return {**payload, "refresh_summary": final_summary}
+
+
 async def api_model_catalog_refresh(request: Request) -> JSONResponse:
     from ouroboros.gateway.widget_assets import _from_parent_page
     if not _from_parent_page(request):
@@ -686,32 +719,25 @@ async def api_model_catalog_refresh(request: Request) -> JSONResponse:
     if schema_errors := validate_ingress(body, ModelCatalogRefreshRequest):
         return json_error(f"invalid request body: {schema_errors[0]}", 400, schema_errors=schema_errors[:8])
     drive_root, settings = request_drive_root(request), load_settings()
-    try:
-        import ouroboros.foundry_model_catalog as fmc
-        summary = await asyncio.to_thread(
-            fmc.refresh_foundry_catalog, drive_root, settings=settings,
-            connection=str(body.get("connection") or "").strip(), model=str(body.get("model") or "").strip(),
-            probe_thinking=bool(body.get("probe_thinking", True)), force_probe=bool(body.get("force_probe", False)),
-        )
-    except (ImportError, OSError, TimeoutError) as exc:
-        summary = {"ok": False, "saved": False, "error": str(exc), "errors": [str(exc)],
-                   "probed": 0, "probed_confirmed": 0, "probed_failed": 0}
-    copilot_status: dict = {"attempted": False, "saved": True, "stored": 0, "errors": []}
-    payload = await _build_model_catalog_payload(
-        request, settings=settings, drive_root=drive_root,
-        persist_copilot_snapshot=True, copilot_snapshot_status=copilot_status,
-    )
-    final_summary = dict(summary) if isinstance(summary, dict) else {}
-    if copilot_status.get("attempted"):
-        final_summary["copilot_saved"] = bool(copilot_status.get("saved", True))
-        final_summary["copilot_stored"] = int(copilot_status.get("stored") or 0)
-        if not copilot_status.get("saved", True):
-            final_summary["saved"] = False
-            final_summary["ok"] = False
-            existing_errs = list(final_summary.get("errors") or [])
-            existing_errs.extend(copilot_status.get("errors") or [])
-            final_summary["errors"] = existing_errs
-    return JSONResponse({**payload, "refresh_summary": final_summary})
+    connection, model = str(body.get("connection") or "").strip(), str(body.get("model") or "").strip()
+    probe_thinking, force_probe = bool(body.get("probe_thinking", True)), bool(body.get("force_probe", False))
+    key = (id(asyncio.get_running_loop()), str(drive_root), connection, model, probe_thinking, force_probe)
+    task = _INFLIGHT_CATALOG_REFRESHES.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_run_model_catalog_refresh(
+            drive_root, settings=settings, connection=connection, model=model,
+            probe_thinking=probe_thinking, force_probe=force_probe,
+        ))
+        _INFLIGHT_CATALOG_REFRESHES[key] = task
+
+        def _cleanup(done: asyncio.Task[dict], _k=key) -> None:
+            if _INFLIGHT_CATALOG_REFRESHES.get(_k) is done:
+                _INFLIGHT_CATALOG_REFRESHES.pop(_k, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+    return JSONResponse(await asyncio.shield(task))
 
 
 async def api_local_model_start(request: Request) -> JSONResponse:

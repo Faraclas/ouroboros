@@ -4960,14 +4960,12 @@ textarea.chat-input::placeholder { color: var(--text-muted); }
     color: var(--text-primary);
 }
 .chat-effort-seg[data-rec="true"] {
-    color: var(--accent-light);
+    color: var(--tone-crimson-soft-ink);
 }
 .chat-effort-seg-text {
     display: block;
 }
-.chat-effort-seg[data-in="false"][data-primary-supported="false"] .chat-effort-seg-text {
-    opacity: 0.42;
-}
+/* Operable out-of-band levels stay at readable secondary contrast; the Effort hint communicates primary-model support. */
 /* Handles: the pill is the recommended level, the brackets are min and max. A tap or a key
    moves every handle with the same short transition, so a pushed bracket keeps pace. */
 .chat-effort-handle {
@@ -5002,7 +5000,7 @@ textarea.chat-input::placeholder { color: var(--text-muted); }
     z-index: 1;
     border: 1px solid var(--accent-55);
     border-radius: 999px;
-    background: var(--accent-22);
+    background: var(--tone-crimson-soft);
 }
 .chat-effort-rec[data-dragging="true"] {
     box-shadow: 0 0 0 4px var(--accent-18);

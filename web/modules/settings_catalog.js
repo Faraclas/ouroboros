@@ -5,6 +5,8 @@ export const MODEL_CATALOG_TIMEOUT_MS = 25000;
 export const MODEL_CATALOG_REFRESH_TIMEOUT_MS = 60000;
 let catalogRefreshSeq = 0;
 const buttonRefreshes = new WeakMap();
+let activeProbeRefresh = null;
+const probeRefreshListeners = new Set();
 
 // Account login/status is the authority for subscription model discovery. Keep
 // one small signature of the confirmed account facts so a newly settled login
@@ -216,18 +218,43 @@ export function formatCatalogRefreshStatus(data = {}, { probe = false } = {}) {
     return { text: 'No provider catalogs available yet. This is optional.', tone: 'muted' };
 }
 
+export function formatCatalogRefreshTimeoutStatus(timeoutMs = MODEL_CATALOG_REFRESH_TIMEOUT_MS) {
+    const seconds = Math.max(1, Math.round(Number(timeoutMs || MODEL_CATALOG_REFRESH_TIMEOUT_MS) / 1000));
+    return {
+        text: `Catalog refresh is still running after ${seconds}s (outcome unconfirmed). Existing suggestions are kept; press again to rejoin or wait for completion.`,
+        tone: 'warn',
+    };
+}
+
+export function isCatalogProbeRefreshRunning() {
+    return Boolean(activeProbeRefresh);
+}
+
+export function subscribeCatalogProbeRefresh(listener) {
+    if (typeof listener !== 'function') return () => {};
+    probeRefreshListeners.add(listener);
+    return () => { probeRefreshListeners.delete(listener); };
+}
+
+function notifyProbeRefresh(event) {
+    for (const listener of [...probeRefreshListeners]) {
+        try { listener(event); } catch { /* listener errors must not break sibling observers */ }
+    }
+}
+
 function setCatalogStatus(statusEl, text, tone = 'muted') {
     setInlineStatus(statusEl, text, tone);
 }
 
 function broadcastCatalog(data) {
+    if (typeof document === 'undefined' || typeof document.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return;
     document.dispatchEvent(new CustomEvent('settings-model-catalog:updated', {
         detail: data,
     }));
 }
 
 function fillCatalogDatalist(data) {
-    const list = document.getElementById('settings-model-catalog');
+    const list = typeof document !== 'undefined' ? document.getElementById?.('settings-model-catalog') : null;
     if (list) {
         const { items } = mergeModelCatalog({ items: [...list.options].map((option) => ({ value: option.value, label: option.label })) }, data);
         list.innerHTML = '';
@@ -241,14 +268,116 @@ function fillCatalogDatalist(data) {
     broadcastCatalog(data);
 }
 
-export async function refreshModelCatalog({ button } = {}) {
-    const probe = Boolean(arguments[0]?.probe);
+function ensureActiveProbeRefresh() {
+    if (activeProbeRefresh) {
+        return { entry: activeProbeRefresh, joined: true };
+    }
     const refreshSeq = ++catalogRefreshSeq;
-    const statusEl = document.getElementById('settings-model-catalog-status');
-    const timeoutMs = probe ? MODEL_CATALOG_REFRESH_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS;
+    const entry = { seq: refreshSeq, promise: null };
+    entry.promise = (async () => {
+        const resp = await apiFetch('/api/model-catalog/refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ probe_thinking: true }),
+            cache: 'no-store',
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        if (!Array.isArray(data?.items)) throw new Error(data?.error || 'Model catalog response has no model list');
+
+        const items = Array.isArray(data.items) ? data.items : [];
+        const errors = Array.isArray(data.errors) ? data.errors : [];
+        const read_state = catalogReadState(data);
+        const result = { ...data, items, errors, read_state };
+        catalogRefreshSeq += 1;
+        fillCatalogDatalist(result);
+        const statusEl = typeof document !== 'undefined' ? document.getElementById?.('settings-model-catalog-status') : null;
+        if (statusEl) {
+            const { text, tone } = formatCatalogRefreshStatus(result, { probe: true });
+            setCatalogStatus(statusEl, text, tone);
+        }
+        return result;
+    })();
+    activeProbeRefresh = entry;
+    notifyProbeRefresh({ state: 'running', seq: refreshSeq });
+    entry.promise.then(
+        (data) => {
+            if (activeProbeRefresh === entry) activeProbeRefresh = null;
+            notifyProbeRefresh({ state: 'done', seq: refreshSeq, data });
+        },
+        (err) => {
+            if (activeProbeRefresh === entry) activeProbeRefresh = null;
+            const message = String(err?.message || err || 'unknown error');
+            fillCatalogDatalist({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: message }] });
+            const statusEl = typeof document !== 'undefined' ? document.getElementById?.('settings-model-catalog-status') : null;
+            if (statusEl) {
+                setCatalogStatus(statusEl, `Model catalog failed: ${message}. This is optional.`, 'warn');
+            }
+            notifyProbeRefresh({ state: 'error', seq: refreshSeq, error: err, message });
+        },
+    );
+    return { entry, joined: false };
+}
+
+/**
+ * Start or rejoin the single in-flight probe refresh (`POST /api/model-catalog/refresh`).
+ * Exceeding `timeoutMs` stops this caller's wait and reports the outcome as unconfirmed
+ * without aborting the running server refresh, so either control can observe or rejoin it.
+ */
+export async function runOrJoinCatalogProbeRefresh({ timeoutMs = MODEL_CATALOG_REFRESH_TIMEOUT_MS, signal = null } = {}) {
+    const { entry, joined } = ensureActiveProbeRefresh();
+    let timeoutId = 0;
+    let onAbort = null;
+    const waiters = [
+        entry.promise.then(
+            (data) => ({ status: 'ok', data, joined, seq: entry.seq }),
+            (error) => ({ status: 'error', error, joined, seq: entry.seq }),
+        ),
+    ];
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        waiters.push(new Promise((resolve) => {
+            timeoutId = setTimeout(() => resolve({
+                status: 'unconfirmed',
+                unconfirmed: true,
+                in_flight: activeProbeRefresh === entry,
+                joined,
+                timeout_ms: timeoutMs,
+                seq: entry.seq,
+            }), timeoutMs);
+        }));
+    }
+    if (signal) {
+        if (signal.aborted) {
+            if (timeoutId) clearTimeout(timeoutId);
+            return { status: 'aborted', in_flight: activeProbeRefresh === entry, joined, seq: entry.seq };
+        }
+        waiters.push(new Promise((resolve) => {
+            onAbort = () => resolve({ status: 'aborted', in_flight: activeProbeRefresh === entry, joined, seq: entry.seq });
+            signal.addEventListener('abort', onAbort, { once: true });
+        }));
+    }
+    try {
+        return await Promise.race(waiters);
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+}
+
+export async function refreshModelCatalog({ button } = {}) {
+    const options = arguments[0] && typeof arguments[0] === 'object' ? arguments[0] : {};
+    const probe = Boolean(options.probe);
+    const refreshSeq = ++catalogRefreshSeq;
+    const statusEl = typeof document !== 'undefined' ? document.getElementById?.('settings-model-catalog-status') : null;
+    const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : (probe ? MODEL_CATALOG_REFRESH_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS);
+    const joining = probe && isCatalogProbeRefreshRunning();
     setCatalogStatus(
         statusEl,
-        probe ? 'Updating model catalog & probing thinking levels...' : 'Refreshing model catalog...',
+        probe
+            ? (joining ? 'Rejoining in-flight model catalog refresh...' : 'Updating model catalog & probing thinking levels...')
+            : 'Refreshing model catalog...',
         'muted',
     );
     if (button) {
@@ -256,22 +385,38 @@ export async function refreshModelCatalog({ button } = {}) {
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
     }
+
+    if (probe) {
+        try {
+            const outcome = await runOrJoinCatalogProbeRefresh({ timeoutMs });
+            if (outcome.status === 'ok') {
+                return outcome.data;
+            }
+            if (outcome.status === 'unconfirmed') {
+                const { text, tone } = formatCatalogRefreshTimeoutStatus(outcome.timeout_ms);
+                setCatalogStatus(statusEl, text, tone);
+                return { items: [], errors: [], unconfirmed: true, in_flight: true, timeout_ms: outcome.timeout_ms };
+            }
+            const message = String(outcome.error?.message || outcome.error || 'unknown error');
+            return { items: [], errors: [{ provider_id: 'catalog', error: message }] };
+        } finally {
+            // Global freshness governs data, not a particular button's busy lease.
+            if (button && buttonRefreshes.get(button) === refreshSeq) {
+                buttonRefreshes.delete(button);
+                button.disabled = false;
+                button.removeAttribute('aria-busy');
+            }
+        }
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-        const resp = probe
-            ? await apiFetch('/api/model-catalog/refresh', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ probe_thinking: true }),
-                cache: 'no-store',
-                signal: controller.signal,
-            })
-            : await apiFetch('/api/model-catalog', {
-                cache: 'no-store',
-                signal: controller.signal,
-            });
+        const resp = await apiFetch('/api/model-catalog', {
+            cache: 'no-store',
+            signal: controller.signal,
+        });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         if (!Array.isArray(data?.items)) throw new Error(data?.error || 'Model catalog response has no model list');
@@ -284,7 +429,7 @@ export async function refreshModelCatalog({ button } = {}) {
         const read_state = catalogReadState(data);
         fillCatalogDatalist({ ...data, read_state });
 
-        const { text, tone } = formatCatalogRefreshStatus({ ...data, read_state }, { probe });
+        const { text, tone } = formatCatalogRefreshStatus({ ...data, read_state }, { probe: false });
         setCatalogStatus(statusEl, text, tone);
         return { ...data, items, errors, read_state };
     } catch (err) {
