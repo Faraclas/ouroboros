@@ -126,9 +126,37 @@ def _access(ctx, operation, path):
         return str(exc)
 
 
+def _confirmation_map(confirmations, entries):
+    """Translate the tool's fixed-field wire format; the cleanup engine still checks token freshness."""
+    if entries is None:
+        return confirmations  # Preserve legacy validation in cleanup_execute.
+    if not isinstance(entries, list):
+        raise ValueError('confirmation_entries must be a list of {id, token} objects')
+    if confirmations is not None and not isinstance(confirmations, dict):
+        raise ValueError('confirmations must map target ids to current warning tokens')
+    merged = dict(confirmations or {})
+    seen = set()
+    for index, entry in enumerate(entries):
+        label = f'confirmation_entries[{index}]'
+        if not isinstance(entry, dict) or entry.keys() - {'id', 'token'}:
+            raise ValueError(f'{label} must be an object with only id and token fields')
+        for field in ('id', 'token'):
+            if not isinstance(entry.get(field), str) or not entry[field]:
+                raise ValueError(f'{label}.{field} must be a non-empty string')
+        target_id, token = entry['id'], entry['token']
+        if target_id in seen:
+            raise ValueError(f'{label} has a duplicate target id')
+        if target_id in merged and merged[target_id] != token:
+            raise ValueError(f'{label} conflicts with a token in confirmations')
+        seen.add(target_id)
+        merged[target_id] = token
+    return merged
+
+
 def _project_cleanup(ctx: ToolContext, project_id: str, action: str = 'plan', mode: str = 'complete',
                      selections: list | None = None, confirmations: dict | None = None, paths: list | None = None,
-                     offset: int = 0, limit: int = 25, query: str = '', plan_sha256: str = '') -> str:
+                     offset: int = 0, limit: int = 25, query: str = '', plan_sha256: str = '',
+                     confirmation_entries: list | None = None) -> str:
     from ouroboros.project_cleanup import cleanup_plan, cleanup_plan_page, cleanup_execute
     from ouroboros.project_management import ProjectManagementError
     from ouroboros.tools.project_journal import _resolve_project_id
@@ -155,7 +183,8 @@ def _project_cleanup(ctx: ToolContext, project_id: str, action: str = 'plan', mo
                 expected.update(t['risk']['facts']['common_dir'] for t in selected if t['risk'].get('arrangement') == 'linked')
                 if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths) or set(paths) != expected:
                     raise ProjectManagementError('cleanup_paths_required', 'Execute requires paths listing exactly the selected operand/resolved paths (and linked Git common_dir). These explicit paths are shown to Safety; refresh the plan and resubmit.', 409)
-                result = cleanup_execute(root, pid, mode, selections, confirmations, 'agent', system,
+                tokens = _confirmation_map(confirmations, confirmation_entries)
+                result = cleanup_execute(root, pid, mode, selections, tokens, 'agent', system,
                                          authorize=write_auth, read_authorize=read_auth,
                                          common_dir_authorize=partial(_common_dir_access, ctx))
             else:
@@ -170,7 +199,7 @@ def _project_cleanup(ctx: ToolContext, project_id: str, action: str = 'plan', mo
 def cleanup_tool_entries():
     return [ToolEntry('project_cleanup', {
         'name': 'project_cleanup',
-        'description': 'Plan or execute scoped recorded-target cleanup after a Project is fully closed. Ordinary roots only. No container scan. Plan returns bounded current pages (default25, max100), exact total/matched/structurally-protected counts and next_offset. Unconditionally-protected internal runtime/artifact paths under the data root are omitted from paged rows and counted in omitted_internal_total (managed in Dashboard -> Storage -> Temporary space, never removable here). Use offset/query and the returned plan_sha256 to inspect every target without mixing changed facts. A page is not the whole plan; unseen targets are not selected. Plan exposes recorded targets, selection_token and warnings; caller-inaccessible targets stay explicitly retained and loss-uninspected, with the physical denial explained. Protected targets are loss-uninspected, not known clean. For execute, paths MUST explicitly list every selected target path and resolved identity path plus the common_dir for linked worktrees; the handler refuses mismatches so Safety sees the actual effects before admission. selections contains recorded target ids, confirmations maps every selected id to its current selection_token (or warning.token). Unique work and unknown coverage require an explicit loss warning and extra confirmation: a human OR agent decides by judgment within authorized scope, not an absolute veto. An agent may supply the token after that judgment. Host protections and physical tool rights still apply, except ordinary roots may inspect and retire recorded subagent_worktrees copies (and matching common_dir) via retire_copy while light mode blocks serving .git writes; habitat/runtime/shared/live targets are refused. Reopen never restores deleted files; reconstructable repositories are recorded before removal. This is separate from association-only project_resources.detach and is Safety-checked.',
+        'description': 'Plan or execute scoped recorded-target cleanup after a Project is fully closed. Ordinary roots only. No container scan. Plan returns bounded current pages (default25, max100), exact total/matched/structurally-protected counts and next_offset. Unconditionally-protected internal runtime/artifact paths under the data root are omitted from paged rows and counted in omitted_internal_total (managed in Dashboard -> Storage -> Temporary space, never removable here). Use offset/query and the returned plan_sha256 to inspect every target without mixing changed facts. A page is not the whole plan; unseen targets are not selected. Plan exposes recorded targets, selection_token and warnings; caller-inaccessible targets stay explicitly retained and loss-uninspected, with the physical denial explained. Protected targets are loss-uninspected, not known clean. For execute, paths MUST explicitly list every selected target path and resolved identity path plus the common_dir for linked worktrees; the handler refuses mismatches so Safety sees the actual effects before admission. selections contains recorded target ids. Prefer confirmation_entries: one {id, token} per selected target, copying the full id and its current selection_token (or warning.token). The legacy confirmations map is still accepted. Unique work and unknown coverage require an explicit loss warning and extra confirmation: a human OR agent decides by judgment within authorized scope, not an absolute veto. An agent may supply the token after that judgment. Host protections and physical tool rights still apply, except ordinary roots may inspect and retire recorded subagent_worktrees copies (and matching common_dir) via retire_copy while light mode blocks serving .git writes; habitat/runtime/shared/live targets are refused. Reopen never restores deleted files; reconstructable repositories are recorded before removal. This is separate from association-only project_resources.detach and is Safety-checked.',
         'parameters': {'type': 'object', 'properties': {
             'project_id': {'type': 'string'}, 'action': {'type': 'string', 'enum': ['plan', 'execute'], 'default': 'plan'},
             'mode': {'type': 'string', 'enum': ['complete', 'reopen_friendly'], 'default': 'complete'},
@@ -180,6 +209,12 @@ def cleanup_tool_entries():
             'plan_sha256': {'type': 'string', 'description': 'Pass the prior page digest on subsequent current rereads; changed facts refuse with cleanup_plan_changed.'},
             'paths': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Execute: exact selected paths, resolved paths and linked common_dir, exposed to Safety before effects. Plan may omit.'},
             'selections': {'type': 'array', 'items': {'type': 'string'}},
-            'confirmations': {'type': 'object', 'additionalProperties': {'type': 'string'}},
+            'confirmation_entries': {
+                'type': 'array', 'description': 'Preferred for execute. Copy each selected target id verbatim into id (including the colon) and its current confirmation token into token. Do not repeat ids.',
+                'items': {'type': 'object', 'properties': {
+                    'id': {'type': 'string', 'minLength': 1}, 'token': {'type': 'string', 'minLength': 1},
+                }, 'required': ['id', 'token'], 'additionalProperties': False},
+            },
+            'confirmations': {'type': 'object', 'additionalProperties': {'type': 'string'}, 'description': 'Legacy id-to-token map; use confirmation_entries instead. If both include the same id, the tokens must agree.'},
         }, 'required': ['project_id'], 'additionalProperties': False},
     }, _project_cleanup, safety_policy='check', result_selection={"arguments": ["limit", "offset"]})]

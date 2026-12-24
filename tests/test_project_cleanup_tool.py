@@ -1,24 +1,96 @@
 """Root-only, Safety-checked cleanup uses normal physical binding authority."""
 import json
+
+import pytest
+
 from ouroboros import projects_registry as r
 from ouroboros.tools.project_cleanup import _project_cleanup, cleanup_tool_entries
 from tests.test_project_resource_context_tools import world  # shared disposable tool-world fixture
 
 
-def test_root_plan_execute_requires_extra_confirmation(world):
-    data, repos, ctx, tools = world
-    entry = tools._entries['project_cleanup']
-    assert entry.safety_policy == 'check'
-    plan = json.loads(_project_cleanup(ctx, 'room'))
-    target = plan['targets'][0]
+def test_cleanup_confirmation_schema_prefers_static_entry_fields(world):
+    _, _, _, tools = world
+    assert tools._entries['project_cleanup'].safety_policy == 'check'
+    schema = tools.get_schema_by_name('project_cleanup')['function']
+    assert 'Prefer confirmation_entries' in schema['description']
+    props = schema['parameters']['properties']
+    entries = props['confirmation_entries']
+    assert entries['type'] == 'array'
+    assert entries['items']['type'] == 'object'
+    assert entries['items']['additionalProperties'] is False
+    assert set(entries['items']['required']) == set(entries['items']['properties']) == {'id', 'token'}
+    assert all(field['type'] == 'string' for field in entries['items']['properties'].values())
+    assert props['confirmations']['additionalProperties'] == {'type': 'string'}
+
+
+@pytest.mark.parametrize('encoding', ['legacy', 'entries', 'both'])
+def test_root_plan_execute_requires_extra_confirmation(world, encoding):
+    data, repos, _, tools = world
+
+    def call(**kwargs):
+        # Exercise the same JSON wire shape and registered dispatch used by model calls.
+        args = json.loads(json.dumps({'project_id': 'room', **kwargs}))
+        reply = tools.execute_result('project_cleanup', args)
+        assert reply.status == 'ok', reply.text
+        return json.loads(reply.text)
+
+    target = call()['targets'][0]
+    assert target['id'].startswith('cleanup:')
     assert target['warning'] and not target['default_selected']
     r.begin_project_deletion(data, 'room'); r.complete_project_deletion(data, 'room')
-    result = json.loads(_project_cleanup(ctx, 'room', 'execute', selections=[target['id']], paths=[target['path']], confirmations={}))
-    assert result['results'][0]['status'] == 'refused' and repos[0].exists()
-    result = json.loads(_project_cleanup(ctx, 'room', 'execute', selections=[target['id']], paths=[target['path']], confirmations={target['id']: target['warning']['token']}))
+    args = {'action': 'execute', 'selections': [target['id']], 'paths': [target['path']]}
+
+    def confirmations(token):
+        result = {}
+        if encoding in {'legacy', 'both'}:
+            result['confirmations'] = {target['id']: token} if token else {}
+        if encoding in {'entries', 'both'}:
+            result['confirmation_entries'] = [{'id': target['id'], 'token': token}] if token else []
+        return result
+
+    for token in (None, 'stale-token'):
+        result = call(**args, **confirmations(token))
+        assert result['results'][0]['status'] == 'refused' and repos[0].exists()
+        assert result['results'][0]['reason'] == 'current_warning_confirmation_required'
+    result = call(**args, **confirmations(target['warning']['token']))
     assert result['results'][0]['status'] == 'removed', result
     assert not repos[0].exists() and repos[1].exists()
     assert r.get_reserved_project(data, 'room')['cleanup_history'][-1]['decided_by'] == 'agent-confirmed'
+
+
+@pytest.mark.parametrize('case, message', [
+    ('not_array', 'must be a list'),
+    ('not_object', 'must be an object'),
+    ('unexpected_field', 'only id and token fields'),
+    ('missing_id', '.id must be a non-empty string'),
+    ('missing_token', '.token must be a non-empty string'),
+    ('empty_token', '.token must be a non-empty string'),
+    ('nonstring_token', '.token must be a non-empty string'),
+    ('duplicate', 'duplicate target id'),
+    ('conflict', 'conflicts with a token in confirmations'),
+])
+def test_invalid_confirmation_entries_do_not_execute(world, case, message):
+    data, repos, ctx, _ = world
+    target = json.loads(_project_cleanup(ctx, 'room'))['targets'][0]
+    tid, token = target['id'], target['warning']['token']
+    entry = {'id': tid, 'token': token}
+    entries = {
+        'not_array': entry,
+        'not_object': [tid],
+        'unexpected_field': [{**entry, 'path': target['path']}],
+        'missing_id': [{'token': token}],
+        'missing_token': [{'id': tid}],
+        'empty_token': [{**entry, 'token': ''}],
+        'nonstring_token': [{**entry, 'token': 1}],
+        'duplicate': [entry, entry.copy()],
+        'conflict': [{**entry, 'token': 'different-token'}],
+    }[case]
+    r.begin_project_deletion(data, 'room'); r.complete_project_deletion(data, 'room')
+    # A usable legacy token must not override malformed or conflicting entries.
+    reply = _project_cleanup(ctx, 'room', 'execute', selections=[tid], paths=[target['path']],
+                             confirmations={tid: token}, confirmation_entries=entries)
+    assert message in reply and repos[0].exists()
+    assert not r.get_reserved_project(data, 'room').get('cleanup_history')
 
 
 def test_child_and_physical_denial_do_not_inspect_or_remove(world, monkeypatch):
@@ -39,12 +111,13 @@ def test_execute_cannot_hide_actual_paths_from_safety(world):
     data, repos, ctx, tools = world
     target = json.loads(_project_cleanup(ctx, 'room'))['targets'][0]
     r.begin_project_deletion(data, 'room'); r.complete_project_deletion(data, 'room')
+    entries = [{'id': target['id'], 'token': target['warning']['token']}]
     reply = _project_cleanup(ctx, 'room', 'execute', selections=[target['id']],
-                             confirmations={target['id']: target['warning']['token']})
+                             confirmation_entries=entries)
     assert 'requires paths' in reply and repos[0].exists()
     for paths in ([], ['/pretend/safe']):
         reply = _project_cleanup(ctx, 'room', 'execute', selections=[target['id']],
-                                 confirmations={target['id']: target['warning']['token']}, paths=paths)
+                                 confirmation_entries=entries, paths=paths)
         assert 'requires paths' in reply and repos[0].exists()
     entry = cleanup_tool_entries()[0]
     assert 'paths' in entry.schema['parameters']['properties']
